@@ -423,3 +423,14 @@ export interface MusicEvents {
   'music-state': { channel_id: string; state: MusicRoomState; server_ms: number };
   'music-error': { message: string };
 }
+
+export type ActivityPeriod = '7' | '30' | 'all';
+
+export interface MemberActivitySummary {
+  user_id: string;
+  username: string;
+  display_name: string;
+  online_seconds: number;
+  voice_seconds: number;
+  message_count: number;
+}

@@ -13,7 +13,7 @@ export type Block =
   | { type: 'quote'; children: Inline[] }
   | { type: 'code'; text: string; language: string };
 
-/** Longest text parsed; the rest is shown as it is (the server allows 4000 characters). */
+/** Longest text parsed; the rest is displayed as plain text. */
 const MAX_PARSED = 8000;
 const MAX_DEPTH = 4;
 
@@ -127,7 +127,9 @@ export function parseInline(text: string, depth = 0): Inline[] {
 }
 
 export function parseMarkdown(source: string): Block[] {
-  const text = source.length > MAX_PARSED ? source.slice(0, MAX_PARSED) : source;
+  const splitsCodePoint = (source.codePointAt(MAX_PARSED - 1) ?? 0) > 0xffff;
+  const cut = splitsCodePoint ? MAX_PARSED - 1 : MAX_PARSED;
+  const text = source.slice(0, cut);
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const blocks: Block[] = [];
   let paragraph: string[] = [];
@@ -164,6 +166,6 @@ export function parseMarkdown(source: string): Block[] {
   }
   endParagraph();
   endQuote();
-  if (source.length > MAX_PARSED) blocks.push({ type: 'paragraph', children: [{ type: 'text', text: source.slice(MAX_PARSED) }] });
+  if (source.length > cut) blocks.push({ type: 'paragraph', children: [{ type: 'text', text: source.slice(cut) }] });
   return blocks.length > 0 ? blocks : [{ type: 'paragraph', children: [{ type: 'text', text: source }] }];
 }

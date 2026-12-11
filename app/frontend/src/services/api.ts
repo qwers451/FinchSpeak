@@ -1,6 +1,7 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel as IpcChannel, invoke } from '@tauri-apps/api/core';
 import { disable, enable, isEnabled } from '@tauri-apps/plugin-autostart';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { ActivityPeriod, MemberActivitySummary } from '../types';
 import type { Notice, AuditEntry, DeviceSession, Role, SearchHit, ServerHealth, ServerOverview,UserStatus, AdminUser, Channel, IncomingMessage, Invite, MessageHistory, ScreenSources, User, AudioDevices, VoiceSettings, VoiceParticipant, SessionEvents, SessionSnapshot, MusicCommand, MusicEvents, MusicTrack, SoundInfo, AttachmentInfo, VoiceNote } from '../types';
 
 const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -8,6 +9,8 @@ const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in 
 let browserToken: string | null = null;
 let browserServerUrl = 'https://127.0.0.1:8443';
 let browserUser: User | null = null;
+
+export type DownloadProgress = { received: number; total: number | null };
 
 export const api = {
   setActivitySharing: async (sessionGeneration: number, peerId: number, enabled: boolean, revision: number): Promise<void> => {
@@ -98,6 +101,21 @@ export const api = {
   getSessionSnapshot: async (): Promise<SessionSnapshot | null> => {
     if (isTauri()) return invoke('get_session_snapshot');
     return null;
+  },
+
+  browserFeatures: async (): Promise<string[] | null> => {
+    if (isTauri() || !browserToken) return null;
+    const response = await fetch(`${browserServerUrl}/api/state`, { headers: { Authorization: `Bearer ${browserToken}` } });
+    if (!response.ok) return null;
+    const state: { features?: string[] } = await response.json();
+    return state.features ?? [];
+  },
+
+  memberActivity: async (period: ActivityPeriod): Promise<MemberActivitySummary[]> => {
+    if (isTauri()) return invoke('member_activity', { period });
+    const response = await fetch(`${browserServerUrl}/api/activity?period=${period}`, { headers: { Authorization: `Bearer ${browserToken}` } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json();
   },
 
   trustFingerprint: async (hostname: string, fingerprint: string): Promise<void> => {
@@ -261,13 +279,40 @@ export const api = {
     return resp.arrayBuffer();
   },
 
-  downloadFile: async (id: string): Promise<ArrayBuffer> => {
+  downloadFile: async (id: string, onProgress?: (progress: DownloadProgress) => void): Promise<ArrayBuffer> => {
     if (isTauri()) {
-      return invoke('download_file', { id });
+      if (!onProgress) return invoke('download_file', { id });
+      const progress = new IpcChannel<[number, number | null]>();
+      progress.onmessage = ([received, total]) => onProgress({ received, total });
+      return invoke('download_file_with_progress', { id, onProgress: progress });
     }
     const resp = await fetch(`${browserServerUrl}/api/files/${id}`, { headers: { Authorization: `Bearer ${browserToken}` } });
     if (!resp.ok) throw new Error(`Download failed: ${resp.status}`);
-    return resp.arrayBuffer();
+    if (!onProgress || !resp.body) return resp.arrayBuffer();
+
+    const total = Number(resp.headers.get('Content-Length')) || null;
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    onProgress({ received, total });
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.byteLength;
+        onProgress({ received, total });
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const data = new Uint8Array(received);
+    let offset = 0;
+    for (const chunk of chunks) {
+      data.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return data.buffer;
   },
 
   editMessage: async (messageId: string, content: string): Promise<void> => {

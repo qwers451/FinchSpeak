@@ -3,7 +3,7 @@
 use finch_client_core::api::ApiClient;
 pub use finch_client_core::api::{ChannelInfoDto, MessagesHistoryDto};
 use finch_protocol::messages::ClientMessage;
-use finch_protocol::models::{AttachmentInfo, UserStatus};
+use finch_protocol::models::{AttachmentInfo, MemberActivitySummary, UserStatus};
 use tauri::State;
 use tracing::info;
 use uuid::Uuid;
@@ -177,17 +177,34 @@ pub async fn download_thumb(id: String, state: State<'_, AppState>) -> Result<ta
 
 #[tauri::command]
 pub async fn download_file(id: String, state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
-    let id = Uuid::parse_str(&id).map_err(|e| format!("Invalid file id: {}", e))?;
-    let bytes = api_client(&state)
-        .await?
-        .download_file(id)
+    let id = parse_id(&id)?;
+    let bytes = api_client(&state).await?.download_file(id).await.map_err(|e| format!("Download failed: {e}"))?;
+    Ok(tauri::ipc::Response::new(bytes.to_vec()))
+}
+
+#[tauri::command]
+pub async fn download_file_with_progress(
+    id: String,
+    on_progress: tauri::ipc::Channel<(usize, Option<u64>)>,
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let id = parse_id(&id)?;
+    let bytes = api_client(&state).await?
+        .download_file_with_progress(id, |received, total| {
+            let _ = on_progress.send((received, total));
+        })
         .await
-        .map_err(|e| format!("Download failed: {}", e))?;
+        .map_err(|e| format!("Download failed: {e}"))?;
     Ok(tauri::ipc::Response::new(bytes.to_vec()))
 }
 
 fn parse_id(id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(id).map_err(|e| format!("Invalid id: {}", e))
+}
+
+#[tauri::command]
+pub async fn member_activity(period: String, state: State<'_, AppState>) -> Result<Vec<MemberActivitySummary>, String> {
+    api_client(&state).await?.member_activity(&period).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]

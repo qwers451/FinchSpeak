@@ -6,6 +6,7 @@ import { setAppError } from './notificationStore';
 import { outboxForChannel, removeFromOutbox, saveToOutbox, type OutboxEntry } from './outbox';
 import { t } from '../i18n';
 import { describeError } from '../i18n/errors';
+import { serverFeatures } from './sessionStore';
 
 export const [channels, setChannels] = createSignal<Channel[]>([]);
 export const [activeChannel, setActiveChannel] = createSignal<Channel | null>(null);
@@ -24,7 +25,18 @@ export const [revealTarget, setRevealTarget] = createSignal<string | null>(null)
 export const [editRequest, setEditRequest] = createSignal<string | null>(null);
 
 export const HISTORY_PAGE = 50;
-export const MAX_MESSAGE_CHARS = 4000;
+const LEGACY_MESSAGE_LIMIT = 4_000;
+const MESSAGE_LIMIT = 32_000;
+
+export function messageLimit(): number {
+  return serverFeatures().includes('long_chat_messages') ? MESSAGE_LIMIT : LEGACY_MESSAGE_LIMIT;
+}
+
+export function messageOverLimit(content: string): number {
+  let length = 0;
+  for (const _point of content.trim()) length++;
+  return Math.max(0, length - messageLimit());
+}
 
 let historyRequest = 0;
 const receivedMessageIds = new Set<string>();
@@ -188,7 +200,7 @@ async function deliver(pending: Message, attachmentIds: string[], replyToId: str
 export async function sendMessage(content: string, attachments?: string[]) {
   const current = activeChannel();
   const text = content.trim();
-  if (!current || (!text && !attachments?.length)) return;
+  if (!current || (!text && !attachments?.length) || messageOverLimit(text)) return;
   const user = currentUser();
   const replied = replyingTo();
   // The server echoes this id in the stored message and in a rejection, so the pending message is
@@ -300,7 +312,7 @@ export function renameAuthor(userId: string, name: string) {
 
 export async function editMessage(id: string, content: string) {
   const text = content.trim();
-  if (!text) return;
+  if (!text || messageOverLimit(text)) return;
   try {
     await api.editMessage(id, text);
   } catch (err) {

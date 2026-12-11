@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use finch_protocol::models::{AttachmentInfo, HistoryMessage, MusicTrack, ServerState, SoundInfo};
+use finch_protocol::models::{AttachmentInfo, HistoryMessage, MemberActivitySummary, MusicTrack, ServerState, SoundInfo};
 use reqwest::multipart::{Form, Part};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -719,9 +719,38 @@ impl ApiClient {
     }
 
     pub async fn download_file(&self, id: Uuid) -> Result<Bytes, ClientError> {
+        Ok(self.file_response(id).await?.bytes().await?)
+    }
+
+    pub async fn download_file_with_progress(
+        &self,
+        id: Uuid,
+        mut progress: impl FnMut(usize, Option<u64>) + Send,
+    ) -> Result<Bytes, ClientError> {
+        let mut response = self.file_response(id).await?;
+        let total = response.content_length();
+        let mut bytes = bytes::BytesMut::new();
+        let mut last_update = std::time::Instant::now();
+        progress(0, total);
+        while let Some(chunk) = response.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+            if last_update.elapsed() >= std::time::Duration::from_millis(100) {
+                progress(bytes.len(), total);
+                last_update = std::time::Instant::now();
+            }
+        }
+        progress(bytes.len(), total);
+        Ok(bytes.freeze())
+    }
+
+    async fn file_response(&self, id: Uuid) -> Result<reqwest::Response, ClientError> {
         let req = self.authorized(self.http.get(self.url(&format!("/api/files/{id}"))));
-        let resp = check_status(self.send(req).await?).await?;
-        Ok(resp.bytes().await?)
+        check_status(self.send(req).await?).await
+    }
+
+    pub async fn member_activity(&self, period: &str) -> Result<Vec<MemberActivitySummary>, ClientError> {
+        let req = self.authorized(self.http.get(self.url("/api/activity"))).query(&[("period", period)]);
+        parse_json(self.send(req).await?).await
     }
 
     /// The soundboard: every sound on the board.

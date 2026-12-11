@@ -83,6 +83,13 @@ async fn file_upload_download_roundtrip() -> anyhow::Result<()> {
     let info = a.api.upload_file("data.bin", data.clone(), "application/octet-stream").await?;
     let downloaded = a.api.download_file(info.id).await?;
     assert_eq!(downloaded.as_ref(), data.as_slice());
+    let mut progress = Vec::new();
+    let downloaded = a.api.download_file_with_progress(info.id, |received, total| {
+        progress.push((received, total));
+    }).await?;
+    assert_eq!(downloaded.as_ref(), data.as_slice());
+    assert_eq!(progress.first(), Some(&(0, Some(data.len() as u64))));
+    assert_eq!(progress.last(), Some(&(data.len(), Some(data.len() as u64))));
     Ok(())
 }
 
@@ -115,7 +122,7 @@ async fn invalid_messages_are_rejected_with_error() -> anyhow::Result<()> {
         (voice_id, "to a voice channel".to_string()),
         (uuid::Uuid::new_v4(), "to nowhere".to_string()),
         (text_id, "   ".to_string()),
-        (text_id, "x".repeat(4001)),
+        (text_id, "x".repeat(32_001)),
     ];
     for (channel_id, content) in cases {
         a.send(ClientMessage::SendMessage { channel_id, content, attachments: vec![], client_msg_id: None, reply_to: None }).await?;
@@ -127,6 +134,35 @@ async fn invalid_messages_are_rejected_with_error() -> anyhow::Result<()> {
     }
     b.expect_no_control(Duration::from_millis(300), |m| matches!(m, ServerMessage::NewMessage { .. }))
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_unicode_message_can_be_sent_read_and_edited() -> anyhow::Result<()> {
+    let server = TestServer::start().await?;
+    let mut client = TestClient::register(&server, "alice").await?;
+    let (channel_id, _) = client.channel(ChannelType::Text);
+    let content = "🎵".repeat(32_000);
+    client.send(ClientMessage::SendMessage {
+        channel_id,
+        content: format!("  {content}\n"),
+        attachments: vec![],
+        client_msg_id: None,
+        reply_to: None,
+    }).await?;
+    let message_id = client.expect_control(WAIT, |message| match message {
+        ServerMessage::NewMessage { message_id, content: saved, .. } if saved == &content => Some(*message_id),
+        _ => None,
+    }).await?;
+
+    let edited = "鳥".repeat(32_000);
+    client.api.edit_message(message_id, &edited).await?;
+    assert!(matches!(
+        client.api.edit_message(message_id, &format!("{edited}鳥")).await,
+        Err(ClientError::Http { status: 400, .. })
+    ));
+    let history = client.api.fetch_messages(channel_id, None, 50).await?;
+    assert_eq!(history.messages[0].content, edited);
     Ok(())
 }
 

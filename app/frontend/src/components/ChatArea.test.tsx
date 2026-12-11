@@ -7,7 +7,7 @@ import { handleIncomingMessage, messages, replyingTo, sendMessage, setActiveChan
 import { setPendingFiles } from '../stores/attachmentStore';
 import { resetDraftCache } from '../stores/drafts';
 import { DEFAULT_PREFS, setPrefs } from '../stores/settingsStore';
-import { setConnectionStatus, setKnownUsers } from '../stores/sessionStore';
+import { setConnectionStatus, setKnownUsers, setServerFeatures } from '../stores/sessionStore';
 import type { Channel, Message, User } from '../types';
 import { clearToasts } from '../ui';
 import { ChatArea } from './ChatArea';
@@ -50,6 +50,7 @@ beforeEach(() => {
   setCurrentUser(me);
   setKnownUsers([me, bob, dave]);
   setConnectionStatus('connected');
+  setServerFeatures([]);
   setActiveChannel(channel);
   setMessages([]);
   setReplyingTo(null);
@@ -124,6 +125,23 @@ it('sends on Enter, keeps Shift+Enter for a new line, and clears the field', asy
   await flush();
   expect(send).toHaveBeenCalledWith('c1', 'line one', [], expect.any(String), undefined);
   expect(box.value).toBe('');
+});
+
+it('sends a 32,000-code-point draft on an updated server and stops at one more', async () => {
+  setServerFeatures(['long_chat_messages']);
+  const send = vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+  const host = mount();
+  const box = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+  const content = '🎵'.repeat(32_000);
+  type(box, content + '🎵');
+  expect(host.querySelector('.composer')?.textContent).toContain('1 over');
+  press(box, 'Enter');
+  expect(send).not.toHaveBeenCalled();
+
+  type(box, `  ${content}\n`);
+  press(box, 'Enter');
+  await flush();
+  expect(send).toHaveBeenCalledWith('c1', content, [], expect.any(String), undefined);
 });
 
 it('refuses to send more than 4000 characters and says by how much', async () => {

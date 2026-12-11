@@ -542,7 +542,7 @@ async fn read_keyframe_body(recv: &mut quinn::RecvStream, permit: tokio::sync::O
 }
 
 /// Maximum length of a chat message in characters.
-pub(crate) const MAX_MESSAGE_CHARS: usize = 4000;
+pub(crate) const MAX_MESSAGE_CHARS: usize = 32_000;
 
 /// Send a message to one client without holding any session guard across the `.await`.
 async fn send_to(sessions: &SessionManager, peer_id: u32, message: ServerMessage) {

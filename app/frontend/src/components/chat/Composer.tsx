@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { notifyTyping } from '../../stores/activityStore';
 import { attachFiles, formatSize, pendingFiles, removePending, retryUpload, takePending } from '../../stores/attachmentStore';
-import { activeChannel, MAX_MESSAGE_CHARS, messages, replyingTo, sendMessage, setEditRequest, setReplyingTo } from '../../stores/chatStore';
+import { activeChannel, messageOverLimit, messages, replyingTo, sendMessage, setEditRequest, setReplyingTo } from '../../stores/chatStore';
 import { discardDraft, flushDraft, readDraft, saveDraftSoon } from '../../stores/drafts';
 import { connectionStatus, knownUsers, serverFeatures } from '../../stores/sessionStore';
 import { currentUser } from '../../stores/authStore';
@@ -29,7 +29,7 @@ export function Composer() {
 
   const offline = () => connectionStatus() !== 'connected';
   const voiceAvailable = () => voiceMessagesAvailable(serverFeatures(), inApp());
-  const over = () => Math.max(0, text().length - MAX_MESSAGE_CHARS);
+  const over = createMemo(() => messageOverLimit(text()));
   const hasReady = () => pendingFiles().some((entry) => entry.status === 'ready');
   const busyUploading = () => pendingFiles().some((entry) => entry.status === 'uploading');
   const canSend = () => !offline() && over() === 0 && !busyUploading() && (text().trim().length > 0 || hasReady());

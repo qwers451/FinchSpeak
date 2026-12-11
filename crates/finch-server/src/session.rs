@@ -56,6 +56,7 @@ type HashMapStreamers = std::collections::HashMap<u32, HashSet<u32>>;
 /// Registry managing active sessions and rooms.
 #[derive(Clone)]
 pub struct SessionManager {
+    pub(crate) member_activity: Arc<crate::member_activity::MemberActivity>,
     /// Configured before the API/QUIC listeners begin accepting clients.
     pub music: Arc<std::sync::OnceLock<Arc<crate::music::MusicService>>>,
     /// Soundboard settings, set with the router; unset means the default (enabled).
@@ -115,6 +116,7 @@ impl SessionManager {
     }
     pub fn new() -> Self {
         Self {
+            member_activity: Arc::new(crate::member_activity::MemberActivity::default()),
             music: Arc::new(std::sync::OnceLock::new()),
             soundboard: Arc::new(std::sync::OnceLock::new()),
             activities: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -245,6 +247,7 @@ impl SessionManager {
 
     /// Register an authenticated user session.
     pub fn register_session(&self, session: ClientSession) {
+        self.member_activity.connected(session.peer_id, session.user_id, session.current_voice_channel.is_some());
         self.user_to_peer.insert(session.user_id, session.peer_id);
         self.sessions.insert(session.peer_id, session);
     }
@@ -253,6 +256,7 @@ impl SessionManager {
     pub fn unregister_session(&self, peer_id: u32) {
         let mut activities = self.activities.lock().unwrap_or_else(|error| error.into_inner());
         if let Some((_, session)) = self.sessions.remove(&peer_id) {
+            self.member_activity.disconnected(peer_id);
             if activities.get(&session.user_id).is_some_and(|(owner, _)| *owner == peer_id) {
                 activities.remove(&session.user_id);
                 self.broadcast_control(&ServerMessage::ActivityChanged { user_id: session.user_id, game: None });
@@ -332,6 +336,7 @@ impl SessionManager {
         let old_short = if let Some(mut session) = self.sessions.get_mut(&peer_id) {
             let old = session.current_voice_channel;
             session.current_voice_channel = Some(short_id);
+            self.member_activity.voice_changed(peer_id, true);
             old
         } else {
             None
@@ -360,6 +365,7 @@ impl SessionManager {
         {
             session.current_voice_channel = None;
             session.server_muted = false;
+            self.member_activity.voice_changed(peer_id, false);
         }
 
         self.remove_peer_from_voice_room(peer_id, short_id);
@@ -377,6 +383,7 @@ impl SessionManager {
         for peer_id in participants {
             let info = self.sessions.get_mut(&peer_id).map(|mut session| {
                 session.current_voice_channel = None;
+                self.member_activity.voice_changed(peer_id, false);
                 (session.user_id, std::mem::replace(&mut session.sharing_screen, false))
             });
             if let Some((user_id, was_sharing)) = info {

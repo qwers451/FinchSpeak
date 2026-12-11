@@ -14,6 +14,7 @@ pub mod error;
 pub mod https;
 pub mod launch;
 pub mod limits;
+mod member_activity;
 pub mod music;
 pub mod permissions;
 pub mod quic;

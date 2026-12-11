@@ -2,7 +2,7 @@ import { FinchBird } from './ui/FinchBird';
 import { createEffect, createMemo, createSignal, onMount, onCleanup, Show } from 'solid-js';
 import { currentUser, setCurrentUser, resumeLastSession, resuming } from './stores/authStore';
 import { activeChannel, loadChannels } from './stores/chatStore';
-import { setAppError } from './stores/sessionStore';
+import { serverFeatures, setAppError, setServerFeatures } from './stores/sessionStore';
 import { subscribeSessionEvents } from './services/sessionEvents';
 import { receiveInviteLink } from './stores/inviteLink';
 import { api } from './services/api';
@@ -13,6 +13,7 @@ import { prefs } from './stores/settingsStore';
 import { startDesktopSync } from './stores/desktop';
 import { restoreAudioDevices, restoreVoiceSettings } from './stores/voiceStore';
 import { MembersPanel } from './components/MembersPanel';
+import { MemberActivity } from './components/MemberActivity';
 import { ChatArea } from './components/ChatArea';
 import { VoicePanel } from './components/VoicePanel';
 import { AuthModal } from './components/AuthModal';
@@ -37,6 +38,20 @@ export function App() {
   let unlisten: UnlistenFn | undefined;
   let disposed = false;
   const [eventsReady, setEventsReady] = createSignal(false);
+  const [activityOpen, setActivityOpen] = createSignal(false);
+  const activityAvailable = () => serverFeatures().includes('member_activity');
+  const openActivity = () => setActivityOpen(true);
+  const userId = createMemo(() => currentUser()?.id);
+
+  createEffect(() => {
+    setActivityOpen(false);
+    if (!userId()) return;
+    let active = true;
+    onCleanup(() => { active = false; });
+    void api.browserFeatures().then((features) => {
+      if (active && features) setServerFeatures(features);
+    }).catch(() => {});
+  });
 
   onMount(async () => {
     onCleanup(startGameActivitySync());
@@ -89,9 +104,9 @@ export function App() {
       <Show when={eventsReady() && !resuming()} fallback={<Splash />}>
         <Show when={!sessionEnded()} fallback={<SessionEndedScreen />}>
         <Show when={currentUser()} fallback={<AuthModal />}>
-          <Show when={!nestView()} fallback={<TreeView />}>
+          <Show when={!nestView()} fallback={<TreeView onOpenActivity={activityAvailable() ? openActivity : undefined} />}>
           <div class="app-layout">
-            <Sidebar />
+            <Sidebar onOpenActivity={activityAvailable() ? openActivity : undefined} />
             <Show when={activeChannel()} fallback={
               <div class="splash" style={{ background: 'var(--bg-app)' }}>
                 <FinchBird size={260} />
@@ -106,6 +121,7 @@ export function App() {
             <Show when={prefs().appearance.showMembers}><MembersPanel /></Show>
           </div>
           </Show>
+          <Show when={activityOpen() && activityAvailable()}><MemberActivity onClose={() => setActivityOpen(false)} /></Show>
         </Show>
         </Show>
       </Show>

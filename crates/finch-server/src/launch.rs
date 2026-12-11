@@ -26,6 +26,8 @@ pub struct RunningServer {
     quic_task: Option<JoinHandle<()>>,
     backup_task: Option<JoinHandle<()>>,
     cleanup_task: Option<JoinHandle<()>>,
+    activity_shutdown: Option<oneshot::Sender<()>>,
+    activity_task: Option<JoinHandle<()>>,
 }
 
 /// Initialize the database and start the REST and QUIC servers.
@@ -82,6 +84,10 @@ pub async fn launch(mut config: ServerConfig) -> Result<RunningServer> {
     let http_task = tokio::spawn(https::serve(listener, https_config, app, http_shutdown_rx));
 
     let cleanup_task = crate::cleanup::spawn_with_music(pool.clone(), sessions.music.get().cloned());
+    let (activity_shutdown, activity_stop) = oneshot::channel();
+    let activity = sessions.member_activity.clone();
+    let activity_pool = pool.clone();
+    let activity_task = tokio::spawn(async move { activity.run(&activity_pool, activity_stop).await });
     let backup_task = config.backup.enabled.then(|| {
         crate::backup::tighten_backups(std::path::Path::new(&config.backup.dir));
         crate::backup::spawn(pool.clone(), config.backup.clone())
@@ -105,6 +111,8 @@ pub async fn launch(mut config: ServerConfig) -> Result<RunningServer> {
         quic_task: Some(quic_task),
         backup_task,
         cleanup_task: Some(cleanup_task),
+        activity_shutdown: Some(activity_shutdown),
+        activity_task: Some(activity_task),
     })
 }
 
@@ -147,6 +155,12 @@ impl RunningServer {
             }
         }
         let _ = tokio::time::timeout_at(deadline, self.endpoint.wait_idle()).await;
+        if let Some(stop) = self.activity_shutdown.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.activity_task.take() {
+            let _ = task.await;
+        }
     }
 }
 

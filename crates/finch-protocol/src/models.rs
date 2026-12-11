@@ -3,6 +3,16 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberActivitySummary {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub online_seconds: i64,
+    pub voice_seconds: i64,
+    pub message_count: i64,
+}
+
 /// Public metadata. Storage paths are always private to the server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MusicTrack {

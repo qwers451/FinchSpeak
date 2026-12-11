@@ -71,7 +71,7 @@ function HouseRow(props: { channel: Channel; onDialog: (dialog: ChannelDialog) =
  * on the wire. The rest of the window is a full-size chat or room. Colours come from the theme, so every theme and the
  * custom designs apply here too.
  */
-export function TreeView() {
+export function TreeView(props: { onOpenActivity?: () => void }) {
   const [dialog, setDialog] = createSignal<ChannelDialog>(null);
   const nests = createMemo(() => channels().filter((channel) => channel.channel_type === 'voice'));
   const houses = createMemo(() => channels().filter((channel) => channel.channel_type === 'text'));
@@ -162,6 +162,9 @@ export function TreeView() {
               <Button iconOnly size="sm" variant="danger" icon="hangup" class="tree-leave" label={t('Leave room')} title={t('Fly out of the nest')} onClick={() => void leaveVoice()} />
             </Show>
             <Button iconOnly size="sm" variant="ghost" icon="gear" label={t('Profile and settings')} onClick={() => setProfileOpen(true)} />
+            <Show when={props.onOpenActivity}>
+              <Button iconOnly size="sm" variant="ghost" icon="clock" label={t('Server activity')} onClick={props.onOpenActivity} />
+            </Show>
             <Show when={isStaff()}>
               <Button iconOnly size="sm" variant="ghost" icon="shield" label={t('Administration')} class="ty" onClick={() => setAdminOpen(true)} />
             </Show>

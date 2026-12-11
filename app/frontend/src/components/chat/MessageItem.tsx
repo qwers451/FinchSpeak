@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
 import { currentUser } from '../../stores/authStore';
-import { deleteMessage, discardFailed, editMessage, editRequest, MAX_MESSAGE_CHARS, messages, retryMessage, setEditRequest, toggleReaction } from '../../stores/chatStore';
+import { deleteMessage, discardFailed, editMessage, editRequest, messageOverLimit, messages, retryMessage, setEditRequest, toggleReaction } from '../../stores/chatStore';
 import { isMentioned } from '../../stores/activityStore';
 import { knownUsers } from '../../stores/sessionStore';
 import type { Message } from '../../types';
@@ -27,6 +27,7 @@ const countLabel = (count: number) => (count > 99 ? '99+' : String(count));
 export function MessageItem(props: Props) {
   const [editing, setEditing] = createSignal(false);
   const [draft, setDraft] = createSignal('');
+  const over = createMemo(() => messageOverLimit(draft()));
   const [picker, setPicker] = createSignal(false);
   const [pickerUp, setPickerUp] = createSignal(false);
   let row: HTMLDivElement | undefined;
@@ -57,6 +58,7 @@ export function MessageItem(props: Props) {
   };
   const finishEdit = async (save: boolean) => {
     const text = draft();
+    if (save && (!text.trim() || over())) return;
     setEditing(false);
     if (save && text.trim() && text.trim() !== msg().content) await editMessage(msg().id, text);
   };
@@ -137,9 +139,9 @@ export function MessageItem(props: Props) {
             </div>
             <div class="row g8">
               <span class="t3 fs12 grow">{t('Esc to cancel · Enter to save')}</span>
-              <Show when={draft().length > MAX_MESSAGE_CHARS}><span class="tr fs12 b">{t('{count} over', { count: draft().length - MAX_MESSAGE_CHARS })}</span></Show>
+              <Show when={over()}><span class="tr fs12 b">{t('{count} over', { count: over() })}</span></Show>
               <Button size="sm" variant="secondary" onClick={() => void finishEdit(false)}>{t('Cancel')}</Button>
-              <Button size="sm" variant="primary" disabled={!draft().trim() || draft().length > MAX_MESSAGE_CHARS} onClick={() => void finishEdit(true)}>{t('Save')}</Button>
+              <Button size="sm" variant="primary" disabled={!draft().trim() || over() > 0} onClick={() => void finishEdit(true)}>{t('Save')}</Button>
             </div>
           </div>
         </Show>

@@ -1,5 +1,5 @@
 import { createMemo, createSignal } from 'solid-js';
-import { api } from '../services/api';
+import { api, type DownloadProgress } from '../services/api';
 import type { AttachmentInfo } from '../types';
 import { setAppError } from './notificationStore';
 import { formatBytes, t } from '../i18n';
@@ -110,7 +110,9 @@ function remember(cache: Map<string, Promise<string>>, key: string, load: () => 
 export function thumbUrl(attachment: AttachmentInfo): Promise<string> {
   return remember(previews, `thumb:${attachment.id}`, async () => {
     const bytes = await api.downloadThumb(attachment.id);
-    return URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+    const signature = new Uint8Array(bytes, 0, Math.min(3, bytes.byteLength));
+    const type = signature[0] === 0xff && signature[1] === 0xd8 && signature[2] === 0xff ? 'image/jpeg' : 'image/png';
+    return URL.createObjectURL(new Blob([bytes], { type }));
   });
 }
 
@@ -123,11 +125,27 @@ export function imageUrl(attachment: AttachmentInfo): Promise<string> {
 }
 
 export const isImage = (attachment: AttachmentInfo) => attachment.content_type.startsWith('image/');
+const rasterType = /^(image\/(?:png|apng|jpe?g|gif|webp|avif|bmp|x-ms-bmp))$/i;
+const rasterExtension = /\.(?:png|apng|jpe?g|gif|webp|avif|bmp)$/i;
+
+export function canPreviewImage(attachment: AttachmentInfo): boolean {
+  return rasterType.test(attachment.content_type)
+    || (attachment.content_type === 'application/octet-stream' && rasterExtension.test(attachment.filename));
+}
+
+const [downloads, setDownloads] = createSignal<Record<string, DownloadProgress>>({});
+export const attachmentDownload = (id: string): DownloadProgress | undefined => downloads()[id];
 
 /** Fetch an attachment (with our login) and hand it to the browser as a download. */
 export async function downloadAttachment(attachment: AttachmentInfo) {
+  if (attachmentDownload(attachment.id)) return;
+  let active = true;
+  const update = (progress: DownloadProgress) => {
+    if (active) setDownloads((current) => ({ ...current, [attachment.id]: progress }));
+  };
+  update({ received: 0, total: null });
   try {
-    const bytes = await api.downloadFile(attachment.id);
+    const bytes = await api.downloadFile(attachment.id, update);
     const url = URL.createObjectURL(new Blob([bytes], { type: attachment.content_type }));
     const link = document.createElement('a');
     link.href = url;
@@ -136,6 +154,13 @@ export async function downloadAttachment(attachment: AttachmentInfo) {
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   } catch (err) {
     setAppError(t('Download failed: {error}', { error: describeError(err) }));
+  } finally {
+    active = false;
+    setDownloads((current) => {
+      const next = { ...current };
+      delete next[attachment.id];
+      return next;
+    });
   }
 }
 
