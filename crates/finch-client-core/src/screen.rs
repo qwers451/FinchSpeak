@@ -372,6 +372,34 @@ fn should_fall_back(target_fps: u8, average_encode: Duration, window: Duration) 
     target_fps > 30 && window >= Duration::from_secs(3) && average_encode > Duration::from_millis(15)
 }
 
+/// At 30 FPS, trade picture size for cadence when a frame takes longer than its budget.
+fn lower_resolution_on_overload(
+    (width, height): (u32, u32),
+    average_encode: Duration,
+    window: Duration,
+) -> Option<(u32, u32)> {
+    let budget = Duration::from_secs_f64(1.0 / 30.0);
+    if window < Duration::from_secs(3) || average_encode <= budget {
+        return None;
+    }
+
+    let current_pixels = f64::from(width) * f64::from(height);
+    let pixel_budget = current_pixels * budget.as_secs_f64() / average_encode.as_secs_f64();
+    let mut smallest = None;
+    for (max_width, max_height) in [(1920, 1080), (1280, 720), (960, 540), (640, 360)] {
+        let (w, h) = encoded_size_within(width, height, max_width, max_height);
+        let pixels = f64::from(w) * f64::from(h);
+        if pixels == 0.0 || pixels >= current_pixels {
+            continue;
+        }
+        smallest = Some((max_width, max_height));
+        if pixels <= pixel_budget {
+            return smallest;
+        }
+    }
+    smallest
+}
+
 /// Receiving side: decides which frames may be decoded and when to ask for a key frame.
 ///
 /// A delta frame is only decodable if every frame since the last key frame arrived, so any gap
@@ -785,7 +813,7 @@ impl ScreenSharer {
                     let mut stats = StatsWindow::default();
                     let mut stats_since = Instant::now();
                     let mut log_since = Instant::now();
-                    // Encode times for the 60 to 30 FPS fallback (its own 3 second window).
+                    // Track encoding cost separately from the reported frame and bitrate statistics.
                     let mut fallback_total = Duration::ZERO;
                     let mut fallback_frames = 0u32;
                     let mut fallback_since = Instant::now();
@@ -882,7 +910,7 @@ impl ScreenSharer {
                             break "connection closed".to_string();
                         }
 
-                        // Fallback: a 60 FPS share whose encoder cannot keep up drops to 30 for good.
+                        // First reduce 60 FPS to 30. If 30 FPS is still too expensive, send a smaller picture.
                         let fallback_elapsed = fallback_since.elapsed();
                         if fallback_elapsed >= Duration::from_secs(3) {
                             let average = if fallback_frames > 0 {
@@ -901,6 +929,21 @@ impl ScreenSharer {
                                 if let Some(on_fallback) = &hooks.on_fps_fallback {
                                     on_fallback(target_fps);
                                 }
+                            } else if target_fps == 30
+                                && fallback_frames >= 4
+                                && let Some(dimensions) = packetizer.dimensions()
+                                && let Some(limit) = lower_resolution_on_overload(dimensions, average, fallback_elapsed)
+                            {
+                                // push_frame reinitializes the encoder and sends a new key frame.
+                                packetizer.size_limit = limit;
+                                tracing::info!(
+                                    previous_width = dimensions.0,
+                                    previous_height = dimensions.1,
+                                    max_width = limit.0,
+                                    max_height = limit.1,
+                                    encode_ms = average.as_secs_f32() * 1000.0,
+                                    "Lowering screen share resolution to sustain 30 FPS"
+                                );
                             }
                             fallback_total = Duration::ZERO;
                             fallback_frames = 0;
@@ -1182,6 +1225,16 @@ mod tests {
         assert!(!should_fall_back(30, slow, window), "already at 30");
         assert!(!should_fall_back(60, Duration::from_millis(15), window), "not slower than 15 ms");
         assert!(!should_fall_back(60, slow, Duration::from_secs(2)), "window too short");
+    }
+
+    #[test]
+    fn slow_30_fps_encoding_gets_a_smaller_picture() {
+        let window = Duration::from_secs(3);
+        assert_eq!(lower_resolution_on_overload((3840, 2160), Duration::from_millis(100), window), Some((1920, 1080)));
+        assert_eq!(lower_resolution_on_overload((1920, 1080), Duration::from_millis(40), window), Some((1280, 720)));
+        assert_eq!(lower_resolution_on_overload((1280, 720), Duration::from_millis(16), window), None);
+        assert_eq!(lower_resolution_on_overload((640, 360), Duration::from_millis(40), window), None);
+        assert_eq!(lower_resolution_on_overload((1920, 1080), Duration::from_millis(40), Duration::from_secs(1)), None);
     }
 
     #[test]
