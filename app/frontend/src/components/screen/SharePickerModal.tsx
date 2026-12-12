@@ -211,6 +211,9 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
           <Show when={loading() && monitors().length + windows().length === 0}><span class="skel pulse picker-loading" /></Show>
         </div>
 
+        <span class="t3 fs12">{tab() === 'monitor'
+          ? t('For fullscreen games, share the display. Everything on it will be visible.')
+          : t('Only this window is shared. For exclusive fullscreen games, select a display instead.')}</span>
         <Show when={tab() === 'window' && windows().some((window) => window.is_minimized)}>
           <span class="t3 fs12">{t('A minimized window shows up for viewers once you open it.')}</span>
         </Show>

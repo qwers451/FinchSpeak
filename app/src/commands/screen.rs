@@ -96,14 +96,70 @@ fn window_restore_size(_id: u32) -> Option<(u32, u32)> {
     None
 }
 
-/// The frame source for a screen or window and the size of its first picture. On Windows a capture
-/// session is tried first (frames arrive as fast as the screen changes); if it cannot start, or a
-/// screen shows no picture, the older snapshot capture takes over.
+/// Keep a reopened window tied to its initial owner.
+#[cfg(windows)]
+fn owner(id: u32) -> Option<u32> {
+    let mut pid = 0;
+    // SAFETY: this queries the OS without dereferencing the untrusted window handle.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(id as usize as _, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
+#[cfg(windows)]
+fn fullscreen(monitor: bool, id: u32, pid: Option<u32>) -> Option<bool> {
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
+        UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow, IsIconic},
+    };
+    if !monitor && (pid.is_none() || owner(id) != pid) { return None; }
+    // SAFETY: Win32 validates each handle. All outputs live on the stack for the calls.
+    unsafe {
+        let window = GetForegroundWindow();
+        let display = if monitor { id as usize as _ } else { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(display, &mut info) == 0 {
+            return if monitor { None } else { Some(false) };
+        }
+        if window.is_null() || (!monitor && window as usize as u32 != id) || IsIconic(window) != 0 {
+            return Some(false);
+        }
+        let mut bounds = RECT::default();
+        let mut origin = POINT::default();
+        if GetClientRect(window, &mut bounds) == 0 || ClientToScreen(window, &mut origin) == 0 {
+            return Some(false);
+        }
+        let rect = info.rcMonitor;
+        Some(origin.x <= rect.left && origin.y <= rect.top
+            && origin.x.saturating_add(bounds.right) >= rect.right
+            && origin.y.saturating_add(bounds.bottom) >= rect.bottom)
+    }
+}
+
 fn open_source(kind: &str, id: u32, fps: u8) -> Result<(Box<dyn FrameSource>, u32, u32), String> {
+    #[cfg(windows)]
+    {
+        let monitor = kind == "monitor";
+        let pid = if monitor { None } else { owner(id) };
+        let active = fullscreen(monitor, id, pid).ok_or("The selected source disappeared")?;
+        // Exclusive mode may not yield even a first WGC/snapshot picture. Start
+        // directly from the selected output's dimensions in that case.
+        let (initial, width, height): (Box<dyn FrameSource>, _, _) = if monitor && active {
+            let display = list_monitors().map_err(|e| e.to_string())?.into_iter()
+                .find(|m| m.id == id).ok_or("The selected monitor disappeared")?;
+            (Box::new(MonitorSource(id as usize)), display.width, display.height)
+        } else {
+            open_source_with(kind, id, fps, window_restore_size)?
+        };
+        let source = finch_client_core::screen::RecoveringSource::new(id, fps, monitor, initial,
+            Box::new(move || fullscreen(monitor, id, pid)));
+        Ok((Box::new(source), width, height))
+    }
+    #[cfg(not(windows))]
     open_source_with(kind, id, fps, window_restore_size)
 }
 
-/// [`open_source`] with the restore size of a window supplied by the caller.
+/// Prime graphics capture, falling back to snapshots if unavailable.
 fn open_source_with(kind: &str, id: u32, fps: u8, restore_size: impl Fn(u32) -> Option<(u32, u32)>) -> Result<(Box<dyn FrameSource>, u32, u32), String> {
     if kind != "monitor" && kind != "window" {
         return Err(format!("Unknown screen source kind: {kind}"));

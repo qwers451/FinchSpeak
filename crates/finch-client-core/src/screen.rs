@@ -4,6 +4,11 @@
 //! Everything here is synchronous and network-free so it can be tested without a server; the
 //! Tauri app glues it to a [`Session`](crate::session::Session).
 
+#[cfg(any(windows, test))]
+mod recovery;
+#[cfg(windows)]
+pub use recovery::RecoveringSource;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -615,6 +620,8 @@ pub enum FramePoll {
 }
 
 pub trait FrameSource: Send + 'static {
+    /// Set once for the first picture after a capture restart.
+    fn take_discontinuity(&mut self) -> bool { false }
     fn next_frame(&mut self) -> Result<RawFrame, String>;
 
     /// Like `next_frame`, but a source may report that nothing changed since the last call.
@@ -803,6 +810,7 @@ pub fn resumed_after_pause(paused: Duration) -> bool {
 /// The newest captured frame, handed from the capture thread to the encoder thread.
 #[derive(Default)]
 struct FrameSlot {
+    discontinuity: bool,
     frame: Option<RawFrame>,
     /// Set by the capture thread when it gave up.
     failed: Option<String>,
@@ -885,6 +893,7 @@ impl ScreenSharer {
                                 failures = 0;
                                 capture_count.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut guard) = capture_slot.0.lock() {
+                                    guard.discontinuity |= source.take_discontinuity();
                                     guard.frame = Some(frame);
                                 }
                                 capture_slot.1.notify_one();
@@ -941,7 +950,7 @@ impl ScreenSharer {
                         }
                         // Take the newest frame without blocking. Only before the first frame does the
                         // loop wait for one.
-                        let fresh = {
+                        let (fresh, discontinuity) = {
                             let Ok(mut guard) = slot.0.lock() else {
                                 break "internal error".to_string();
                             };
@@ -957,10 +966,10 @@ impl ScreenSharer {
                                 }
                             }
                             match guard.frame.take() {
-                                Some(frame) => Some(frame),
+                                Some(frame) => (Some(frame), std::mem::take(&mut guard.discontinuity)),
                                 None => match guard.failed.take() {
                                     Some(reason) => break reason,
-                                    None => None,
+                                    None => (None, false),
                                 },
                             }
                         };
@@ -975,7 +984,7 @@ impl ScreenSharer {
                         }
                         let to_send = if send { last_frame.as_ref() } else { None };
                         if let Some(frame) = to_send {
-                            if key_requested || resumed {
+                            if key_requested || resumed || discontinuity {
                                 packetizer.request_keyframe();
                             }
                             let Some(max_datagram) = connection.max_datagram_size() else {

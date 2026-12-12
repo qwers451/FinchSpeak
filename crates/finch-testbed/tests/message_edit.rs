@@ -69,7 +69,8 @@ async fn bad_edits_are_refused() -> anyhow::Result<()> {
     let mut alice = TestClient::register(&server, "alice").await?;
     let mut bob = TestClient::register(&server, "bob").await?;
     let (_, id) = post(&alice, &mut bob).await?;
-    for content in ["", "   ", &"x".repeat(4001)] {
+    alice.api.edit_message(id, &"я".repeat(32_000)).await?;
+    for content in ["", "   ", &"x".repeat(32_001)] {
         let error = alice.api.edit_message(id, content).await.expect_err("bad content");
         assert_eq!(status(&error), Some(400), "{:?}", content.len());
     }

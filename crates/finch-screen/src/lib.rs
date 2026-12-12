@@ -2,7 +2,7 @@
 //!
 //! Screen capture and video fragmentation for FinchSpeak.
 //!
-//! - Captures display and window frames (via xcap / WGC).
+//! - Captures display and window frames (via xcap / WGC / DXGI).
 //! - Encodes H.264 video using OpenH264.
 //! - Slices delta frames into QUIC datagrams and assembles them on the receiver.
 //! - Integrates with WebCodecs API via Tauri IPC Channel.
@@ -38,3 +38,8 @@ pub mod process_loopback;
 pub mod wgc;
 #[cfg(windows)]
 pub use wgc::{WgcCapture, WgcTarget};
+
+#[cfg(windows)]
+mod duplication;
+#[cfg(windows)]
+pub use duplication::DesktopDuplication;

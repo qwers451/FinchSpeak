@@ -206,6 +206,8 @@ export const ru: Readonly<Record<string, string>> = {
   'Share in #{channel}': 'Поделиться в #{channel}',
   'Winter': 'Зима', 'Snowfall': 'Снегопад',
   'Finch Recap': 'Итоги года',
+  'For fullscreen games, share the display. Everything on it will be visible.': 'Для полноэкранных игр выбери монитор. Зрители увидят всё, что на нём отображается.',
+  'Only this window is shared. For exclusive fullscreen games, select a display instead.': 'Зрители увидят только это окно. Для игр в эксклюзивном полноэкранном режиме выбери монитор.',
   'Server activity': 'Статистика сервера', 'Activity period': 'Период статистики',
   '7 days': '7 дней', '30 days': '30 дней', 'All time': 'За всё время',
   'Time online': 'Время онлайн', 'Time in voice': 'Время в голосе',
