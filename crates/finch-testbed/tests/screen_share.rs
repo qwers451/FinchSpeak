@@ -119,13 +119,13 @@ async fn late_viewer_gets_a_keyframe_on_request_and_decodes_the_stream() -> anyh
                 if header.media_type != MediaType::VideoDelta {
                     continue;
                 }
-                viewer.on_delta_fragment(&header, bytes.slice(MEDIA_HEADER_SIZE..), now).into_iter().collect()
+                viewer.on_delta_fragment(&header, bytes.slice(MEDIA_HEADER_SIZE..), now)
             }
-            Ok(SessionEvent::UniStreamStarted { .. }) => {
-                viewer.keyframe_stream_started(now);
+            Ok(SessionEvent::UniStreamStarted { header }) => {
+                viewer.keyframe_stream_started(&header, now);
                 Vec::new()
             }
-            Ok(SessionEvent::UniStream { header, payload }) => vec![viewer.on_keyframe(&header, payload, now)],
+            Ok(SessionEvent::UniStream { header, payload }) => viewer.on_keyframe(&header, payload, now),
             _ => Vec::new(),
         };
         for frame in frames {

@@ -600,7 +600,20 @@ impl ApiClient {
         before_id: Option<Uuid>,
         limit: u32,
     ) -> Result<MessagesHistoryDto, ClientError> {
+        self.fetch_history_page(channel_id, before_id, limit, false).await
+    }
+
+    pub async fn fetch_history_page(
+        &self,
+        channel_id: Uuid,
+        before_id: Option<Uuid>,
+        limit: u32,
+        attachments_only: bool,
+    ) -> Result<MessagesHistoryDto, ClientError> {
         let mut path = format!("/api/channels/{channel_id}/messages?limit={limit}");
+        if attachments_only {
+            path.push_str("&attachments_only=true");
+        }
         if let Some(id) = before_id {
             path.push_str(&format!("&before_id={id}"));
         }

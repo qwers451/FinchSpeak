@@ -1,8 +1,9 @@
 import { createResource, createSignal, For, Show } from 'solid-js';
 import { attachmentDownload, canPreviewImage, downloadAttachment, formatSize, imageUrl, isImage, thumbUrl } from '../../stores/attachmentStore';
 import type { AttachmentInfo } from '../../types';
-import { Button, Icon, Modal } from '../../ui';
+import { Button, Icon } from '../../ui';
 import { t } from '../../i18n';
+import { ImageViewer } from './ImageViewer';
 import { isVoiceNote, VoiceNotePlayer } from './VoiceNote';
 
 /** Longest side of a preview on screen. */
@@ -49,7 +50,7 @@ function DownloadButton(props: { attachment: AttachmentInfo; iconOnly?: boolean 
   );
 }
 
-function FileChip(props: { attachment: AttachmentInfo; onOpen?: () => void }) {
+export function FileChip(props: { attachment: AttachmentInfo; onOpen?: () => void }) {
   return (
     <div class="file">
       <div class="fi"><Icon name={isImage(props.attachment) ? 'image' : 'file'} /></div>
@@ -102,28 +103,8 @@ function ImageThumb(props: { attachment: AttachmentInfo; onOpen: () => void }) {
   );
 }
 
-function ImageViewer(props: { attachment: AttachmentInfo; onClose: () => void }) {
-  const [decodeFailed, setDecodeFailed] = createSignal(false);
-  const [url] = createResource(() => props.attachment, (attachment) => imageUrl(attachment).catch(() => null));
-  return (
-    <Modal open onClose={props.onClose} title={props.attachment.filename} width="min(92vw, 1100px)">
-      <div class="col g12">
-        <div class="img-viewer">
-          <Show when={!decodeFailed() && url()} fallback={url.loading ? <span class="spin" /> : <span class="tr">{t('The picture could not be loaded.')}</span>}>
-            <img src={url() ?? undefined} alt={props.attachment.filename} onError={() => setDecodeFailed(true)} />
-          </Show>
-        </div>
-        <div class="row g8" style={{ 'justify-content': 'flex-end' }}>
-          <DownloadButton attachment={props.attachment} />
-          <Button variant="primary" onClick={props.onClose}>{t('Close')}</Button>
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
 /** Attachments of one message: pictures with a preview, everything else as a file chip. */
-export function Attachments(props: { attachments: AttachmentInfo[] }) {
+export function Attachments(props: { attachments: AttachmentInfo[]; gallery?: AttachmentInfo[] }) {
   const [opened, setOpened] = createSignal<AttachmentInfo | null>(null);
   return (
     <>
@@ -136,7 +117,9 @@ export function Attachments(props: { attachments: AttachmentInfo[] }) {
           )}
         </For>
       </div>
-      <Show when={opened()}>{(attachment) => <ImageViewer attachment={attachment()} onClose={() => setOpened(null)} />}</Show>
+      <Show when={opened()}>{(attachment) => <ImageViewer attachment={attachment()}
+        images={(props.gallery ?? props.attachments).filter(canPreviewImage)}
+        download={item => <DownloadButton attachment={item} iconOnly />} onClose={() => setOpened(null)} />}</Show>
     </>
   );
 }

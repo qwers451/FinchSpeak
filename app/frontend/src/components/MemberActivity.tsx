@@ -3,12 +3,14 @@ import { formatDuration, formatNumber, t } from '../i18n';
 import { describeError } from '../i18n/errors';
 import { api } from '../services/api';
 import type { ActivityPeriod, MemberActivitySummary } from '../types';
+import { activeChannel, replyingTo, sendMessage } from '../stores/chatStore';
 import { Button, Modal } from '../ui';
 
 const periods = [
   { value: '7', label: '7 days' },
   { value: '30', label: '30 days' },
   { value: 'all', label: 'All time' },
+  { value: 'year', label: 'Finch Recap' },
 ] as const;
 
 const metrics = [
@@ -28,7 +30,22 @@ export function MemberActivity(props: { onClose: () => void }) {
     }
   });
   const members = () => response()?.members ?? [];
-  const selected = createMemo(() => members().find((member) => member.user_id === selectedId()));
+  const selected = createMemo(() => period() === 'year' ? members()[0] : members().find((member) => member.user_id === selectedId()));
+  const recapLines = (member: MemberActivitySummary) => {
+    const recap = member.recap;
+    if (!recap) return [];
+    return [
+      recap.favorite_channel && t('Favorite voice channel · {name}', { name: recap.favorite_channel }),
+      recap.companion && t('Most time together · {name}', { name: recap.companion }),
+      recap.busiest_day && t('Most time online · {day}', { day: recap.busiest_day }),
+    ].filter((line): line is string => !!line);
+  };
+  function share(member: MemberActivitySummary) {
+    if (!member.recap || replyingTo() || activeChannel()?.channel_type !== 'text') return;
+    const lines = metrics.map((metric) => t(metric.label) + ' · ' + metric.value(member));
+    void sendMessage(['❄ **Finch Recap ' + member.recap.year + '**', ...lines, ...recapLines(member)].join('\n'));
+    props.onClose();
+  }
 
   return (
     <Modal open onClose={props.onClose} title={t('Server activity')} width="min(94vw, 760px)">
@@ -46,6 +63,7 @@ export function MemberActivity(props: { onClose: () => void }) {
         <Show when={!response.loading}>
           <Show when={response()?.error} fallback={
             <Show when={members().length} fallback={<p class="t2">{t('No members to show.')}</p>}>
+              <Show when={period() !== 'year'}>
               <div class="member-activity-table">
                 <table>
                   <thead><tr>
@@ -63,12 +81,25 @@ export function MemberActivity(props: { onClose: () => void }) {
                   </tbody>
                 </table>
               </div>
+              </Show>
               <Show when={selected()}>{(member) => (
                 <section class="member-activity-card" aria-label={t('Member activity')}>
                   <div class="row wrap g8"><strong>{member().display_name}</strong><span class="fs12 t3">@{member().username}</span></div>
                   <dl>
                     <For each={metrics}>{(metric) => <div><dt class="fs12 t3">{t(metric.label)}</dt><dd>{metric.value(member())}</dd></div>}</For>
                   </dl>
+                  <Show when={member().recap}>{(recap) => (
+                    <div class="recap-details col g8">
+                      <strong>❄ Finch Recap {recap().year}</strong>
+                      <For each={recapLines(member())}>{(line) => <span>{line}</span>}</For>
+                      <Show when={activeChannel()?.channel_type === 'text' && !replyingTo()}
+                        fallback={<span class="fs12">{t('Open a text channel to share your recap.')}</span>}>
+                        <Button variant="primary" onClick={() => share(member())}>
+                          {t('Share in #{channel}', { channel: activeChannel()?.name ?? '' })}
+                        </Button>
+                      </Show>
+                    </div>
+                  )}</Show>
                 </section>
               )}</Show>
             </Show>

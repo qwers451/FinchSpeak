@@ -9,6 +9,11 @@ beforeEach(() => {
   setPrefs(DEFAULT_PREFS);
 });
 
+it('persists winter theme and lets people turn off snow independently', () => {
+  const saved = parsePrefs(JSON.stringify({appearance:{claudeDefault17:true, theme:'winter', snow:false}}));
+  expect(saved.appearance).toMatchObject({theme:'winter', snow:false});
+});
+
 it('starts from sensible defaults when nothing or garbage was saved', () => {
   expect(parsePrefs(null)).toEqual(DEFAULT_PREFS);
   expect(parsePrefs('{broken')).toEqual(DEFAULT_PREFS);

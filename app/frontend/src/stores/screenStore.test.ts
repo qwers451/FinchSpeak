@@ -168,9 +168,9 @@ it('AUD-018 the snapshot tells a late joiner who is already sharing', () => {
 it('AUD-018 the screen sound is requested only when asked for, and failures are shown', async () => {
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue();
   await startSharing('monitor', 1);
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30, undefined);
   await startSharing('monitor', 1, true);
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, true, 'system', 30);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, true, 'system', 30, undefined);
   sessionHandlers['screen-audio-failed']('no output device');
   expect(appError()).toContain('no output device');
 });
@@ -257,7 +257,7 @@ it('a room-changed end of our current share stops it without an error message', 
 it('a 60 FPS share that the computer cannot keep up with falls back to 30 and says so', async () => {
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(10);
   await startSharing('monitor', 1, false, 'DISPLAY1', 'system', 60);
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60, undefined);
   expect(sharingInfo()?.fps).toBe(60);
   sessionHandlers['screen-share-fps-fallback']({ generation: 10, fps: 30 });
   expect(sharingInfo()?.fps).toBe(30);

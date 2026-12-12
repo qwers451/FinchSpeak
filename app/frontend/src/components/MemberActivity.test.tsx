@@ -13,6 +13,7 @@ afterEach(() => {
 
 it('shows members, opens their details and reads the selected period', async () => {
   vi.spyOn(api, 'memberActivity').mockImplementation(async (period) => [{
+    recap: period === 'year' ? { year: 2026, companion: 'Bob', favorite_channel: 'Voice', busiest_day: '2026-12-10' } : undefined,
     user_id: 'a', username: 'alice', display_name: 'Alice',
     online_seconds: 7_200, voice_seconds: 3_600, message_count: period === '30' ? 45 : 12,
   }]);
@@ -26,4 +27,7 @@ it('shows members, opens their details and reads the selected period', async () 
   const month = [...document.querySelectorAll('button')].find((button) => button.textContent === '30 days');
   month?.click();
   await vi.waitFor(() => expect(document.body.querySelector('dl')?.textContent).toContain('45'));
+  const year = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Finch Recap');
+  year?.click();
+  await vi.waitFor(() => expect(document.querySelector('.recap-details')?.textContent).toContain('Bob'));
 });

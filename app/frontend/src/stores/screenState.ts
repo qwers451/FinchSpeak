@@ -16,7 +16,15 @@ export const [sharingInfo, setSharingInfo] = createSignal<{ label: string; audio
 /** Live statistics of our own share; null until the first report and when sharing ends. */
 export const [shareStats, setShareStats] = createSignal<Omit<SessionEvents['screen-share-stats'], 'generation'> | null>(null);
 /** The share we are watching, if any. */
-export const [watching, setWatching] = createSignal<WatchedShare | null>(null);
+const [watchedShare, setWatchedShare] = createSignal<WatchedShare | null>(null);
+export { watchedShare as watching };
+export const [viewerStats, setViewerStats] = createSignal<SessionEvents['screen-viewer-stats'] | null>(null);
+export function setWatching(share: WatchedShare | null) {
+  const previous = watchedShare();
+  if (share && previous?.peer_id === share.peer_id && previous.user_id === share.user_id) return;
+  setViewerStats(null);
+  setWatchedShare(share);
+}
 /** A share we were watching ended: kept on screen for a few seconds so people know why. */
 export const [endedShare, setEndedShare] = createSignal<{ user_id: string; peer_id: number; name: string; reason: 'stopped' | 'left' | 'disconnected' | 'room-closed' } | null>(null);
 export const [screenSources, setScreenSources] = createSignal<ScreenSources>({ monitors: [], windows: [] });
@@ -34,6 +42,7 @@ export function endLocalScreenShare() {
 
 /** Our own share ends with the connection; what we watch is resumed after a reconnect. */
 export function resetScreenStateOnDisconnect() {
+  setViewerStats(null);
   endLocalScreenShare();
 }
 

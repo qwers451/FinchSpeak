@@ -151,6 +151,8 @@ export interface WindowSource {
   is_minimized?: boolean;
 }
 
+export type ShareBitrate = 2000 | 8000;
+
 export interface ScreenSources {
   monitors: MonitorSource[];
   windows: WindowSource[];
@@ -328,7 +330,11 @@ export interface SessionEvents {
   'screen-audio-failed': string;
   'screen-audio-source': { source: 'all-except-self' | 'only-process' | 'device' };
   /** Our own share's measured frame rate and bitrate, about once every two seconds. */
-  'screen-share-stats': { generation: number; captured_fps: number; sent_fps: number; encode_ms: number; bitrate_kbps: number; target_fps: number };
+  'screen-share-stats': {
+    generation: number; captured_fps: number; sent_fps: number; encode_ms: number; bitrate_kbps: number; target_fps: number;
+    encoded_fps?: number; width?: number; height?: number; target_bitrate_kbps?: number; dropped_frames?: number;
+  };
+  'screen-viewer-stats': { peer_id: number; received_fps: number; dropped_frames: number; keyframe_requests: number; bitrate_kbps: number };
   /** The computer could not keep up with 60 FPS; the share went on at 30. */
   'screen-share-fps-fallback': { generation: number; fps: number };
   'presence-update': { user_id: string; status: UserStatus; status_text?: string | null };
@@ -424,9 +430,10 @@ export interface MusicEvents {
   'music-error': { message: string };
 }
 
-export type ActivityPeriod = '7' | '30' | 'all';
+export type ActivityPeriod = '7' | '30' | 'all' | 'year';
 
 export interface MemberActivitySummary {
+  recap?: { year: number; companion: string | null; favorite_channel: string | null; busiest_day: string | null };
   user_id: string;
   username: string;
   display_name: string;

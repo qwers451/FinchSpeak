@@ -33,7 +33,8 @@ export interface NotificationPrefs {
 
 export interface AppearancePrefs {
   /** `user` paints the interface with `customColors`; `bullfinch` with the logo colours. */
-  theme: 'bullfinch' | 'claude' | 'custom' | 'user';
+  theme: 'bullfinch' | 'claude' | 'custom' | 'user' | 'winter';
+  snow: boolean;
   /** Set once the Bullfinch theme became the default for this person; saved prefs without it switch over once. */
   brandTheme161: boolean;
   /** Set once Claude Dark became the default again (1.7); saved prefs without it move Bullfinch to Claude Dark once. */
@@ -71,7 +72,7 @@ export const DEFAULT_PREFS: Prefs = {
   privacy: { shareActivity: true },
   overlay: { enabled: true, opacity: 0.85, autoInGame: false, clickThrough: false },
   notifications: { mentions: true, allMessages: false, voiceJoin: true, replies: true, flockCalls: true, screenShares: true, sounds: true, voiceSounds: true, soundVolume: 0.6, soundSet: 'birds', flash: true },
-  appearance: { theme: 'claude', brandTheme161: true, claudeDefault17: true, customColors: DEFAULT_THEME_COLORS, language: 'ru', density: 'comfortable', textSize: 'medium', reduceMotion: false, speakingStyle: 'pulse', showMembers: true },
+  appearance: { theme: 'claude', snow: true, brandTheme161: true, claudeDefault17: true, customColors: DEFAULT_THEME_COLORS, language: 'ru', density: 'comfortable', textSize: 'medium', reduceMotion: false, speakingStyle: 'pulse', showMembers: true },
   mutedChannels: {},
 };
 
@@ -83,7 +84,7 @@ export const TEXT_ZOOM: Record<AppearancePrefs['textSize'], number> = { small: 0
 const bool = (value: unknown, fallback: boolean) => (typeof value === 'boolean' ? value : fallback);
 const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback: T): T => (allowed.includes(value as T) ? (value as T) : fallback);
 
-const THEMES = ['bullfinch', 'claude', 'custom', 'user'] as const;
+const THEMES = ['bullfinch', 'claude', 'custom', 'user', 'winter'] as const;
 
 /** The saved theme, or the one-time 1.7 switch from the Bullfinch default of 1.6 to Claude Dark. */
 function resolveTheme(a: Record<string, unknown>): AppearancePrefs['theme'] {
@@ -133,6 +134,7 @@ export function parsePrefs(raw: string | null): Prefs {
       // Claude Dark is the default again (1.7). Prefs saved while Bullfinch was the default (1.6) switch over once:
       // a Bullfinch choice becomes Claude Dark, any other theme is kept. A later choice is always kept.
       theme: resolveTheme(a),
+      snow: bool(a.snow, true),
       brandTheme161: true,
       claudeDefault17: true,
       customColors: parseThemeColors(a.customColors),

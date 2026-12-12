@@ -17,6 +17,8 @@ pub struct HistoryQuery {
     pub before: Option<i64>,
     /// Cursor: only messages older than this message id (UUID v7, time-ordered).
     pub before_id: Option<String>,
+    #[serde(default)]
+    pub attachments_only: bool,
     pub limit: Option<u32>,
 }
 
@@ -46,14 +48,20 @@ pub async fn channel_messages_handler(
     }
 
     // Fetch messages with author display_name
+    let gallery = if query.attachments_only {
+        "AND m.id IN (SELECT message_id FROM attachments WHERE message_id IS NOT NULL)"
+    } else {
+        ""
+    };
     let mut rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<i64>, i64, Option<String>)>(
-        "SELECT m.id, m.author_id, COALESCE(NULLIF(TRIM(u.display_name), ''), u.username), m.content, m.reply_ref, m.edited_at, m.created_at, m.client_msg_id
+        &format!("SELECT m.id, m.author_id, COALESCE(NULLIF(TRIM(u.display_name), ''), u.username), m.content, m.reply_ref, m.edited_at, m.created_at, m.client_msg_id
          FROM messages m
          JOIN users u ON m.author_id = u.id
          WHERE m.channel_id = ? AND m.created_at < ?
            AND (? IS NULL OR m.id < ?)
+           {gallery}
          ORDER BY m.created_at DESC, m.id DESC
-         LIMIT ?"
+         LIMIT ?")
     )
     .bind(&channel_id_str)
     .bind(before)

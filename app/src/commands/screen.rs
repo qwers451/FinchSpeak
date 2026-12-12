@@ -21,6 +21,14 @@ fn share_fps(requested: Option<u8>) -> u8 {
     if requested == Some(60) { 60 } else { 30 }
 }
 
+/// Keep arbitrary IPC values out of the encoder. Other callers retain automatic sizing.
+fn share_bitrate(bitrate_kbps: Option<u32>) -> Option<u32> {
+    match bitrate_kbps {
+        Some(rate @ (2_000 | 8_000)) => Some(rate * 1_000),
+        _ => None,
+    }
+}
+
 /// How long a capture session may take to show its first picture before it counts as having none yet.
 const FIRST_PICTURE_WAIT: Duration = Duration::from_secs(2);
 
@@ -262,12 +270,14 @@ async fn finish_screen_share(state: &AppState, generation: Option<u64>, on_stopp
 /// Start sharing a monitor or window. The returned generation also tags its end
 /// event, so a queued event or invoke reply cannot resurrect/hide another share.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Preserve the flat IPC arguments used by existing clients.
 pub async fn start_screen_share(
     kind: String,
     id: u32,
     with_audio: Option<bool>,
     audio_scope: Option<String>,
     fps: Option<u8>,
+    bitrate_kbps: Option<u32>,
     state: State<'_, AppState>,
     app_handle: AppHandle,
 ) -> Result<u64, String> {
@@ -315,6 +325,11 @@ pub async fn start_screen_share(
                     let _ = stats_app_handle.emit("screen-share-stats", serde_json::json!({
                         "generation": generation,
                         "captured_fps": round1(stats.captured_fps),
+                        "encoded_fps": round1(stats.encoded_fps),
+                        "width": stats.width,
+                        "height": stats.height,
+                        "target_bitrate_kbps": stats.target_bitrate_kbps,
+                        "dropped_frames": stats.dropped_frames,
                         "sent_fps": round1(stats.sent_fps),
                         "encode_ms": round1(stats.encode_ms),
                         "bitrate_kbps": stats.bitrate_kbps,
@@ -326,7 +341,7 @@ pub async fn start_screen_share(
                 })),
             };
             let sharer = ScreenSharer::start_with_hooks(connection, runtime, short_id, sender_peer_id,
-                ShareConfig { fps, bitrate_bps: None }, source, hooks, on_end);
+                ShareConfig { fps, bitrate_bps: share_bitrate(bitrate_kbps) }, source, hooks, on_end);
             *state.screen_sharer.lock().map_err(|_| "screen share state poisoned".to_string())? = Some(sharer);
             Ok(())
         }).await?;
@@ -499,6 +514,14 @@ pub async fn capture_thumbnail(kind: String, id: u32, max_width: Option<u32>) ->
 #[cfg(test)]
 mod share_fps_tests {
     use super::*;
+
+    #[test]
+    fn only_supported_bitrate_presets_override_automatic_selection() {
+        assert_eq!(share_bitrate(None), None);
+        assert_eq!(share_bitrate(Some(2_000)), Some(2_000_000));
+        assert_eq!(share_bitrate(Some(8_000)), Some(8_000_000));
+        assert_eq!(share_bitrate(Some(u32::MAX)), None);
+    }
 
     #[test]
     fn share_fps_table() {

@@ -110,7 +110,7 @@ pub async fn start_quic_session(
     *state.last_connect.write().await = Some(params);
     let connection = session.connection.clone();
     activate_session(&session, &state, &app_handle).await;
-    tokio::spawn(screen_viewer_ticker(state.clone(), generation));
+    tokio::spawn(screen_viewer_ticker(state.clone(), generation, app_handle.clone()));
     tokio::spawn(run_session(events, state, app_handle, generation));
     Ok(connection)
 }
@@ -242,13 +242,13 @@ async fn forward_events(
             SessionEvent::Datagram(bytes) => route_datagram(bytes, state, app_handle).await,
             SessionEvent::UniStreamStarted { header } => {
                 if header.media_type == MediaType::VideoKey && is_watching(state, &header) {
-                    state.screen_viewer.lock().await.keyframe_stream_started(Instant::now());
+                    state.screen_viewer.lock().await.keyframe_stream_started(&header, Instant::now());
                 }
             }
             SessionEvent::UniStream { header, payload } => {
                 if header.media_type == MediaType::VideoKey && is_watching(state, &header) {
-                    let frame = state.screen_viewer.lock().await.on_keyframe(&header, payload, Instant::now());
-                    send_video(state, true, frame.data).await;
+                    let frames = state.screen_viewer.lock().await.on_keyframe(&header, payload, Instant::now());
+                    send_video(state, &header, frames).await;
                 }
             }
             SessionEvent::ConnectionLost(reason) => return Some(reason),
@@ -577,10 +577,8 @@ async fn route_datagram(bytes: Bytes, state: &AppState, app_handle: &tauri::AppH
             }
         }
         MediaType::VideoDelta if is_watching(state, &header) => {
-            let frame = state.screen_viewer.lock().await.on_delta_fragment(&header, payload, Instant::now());
-            if let Some(frame) = frame {
-                send_video(state, false, frame.data).await;
-            }
+            let frames = state.screen_viewer.lock().await.on_delta_fragment(&header, payload, Instant::now());
+            send_video(state, &header, frames).await;
         }
         _ => {}
     }
@@ -657,15 +655,27 @@ fn video_message(is_key: bool, data: &[u8]) -> Vec<u8> {
     message
 }
 
-async fn send_video(state: &AppState, is_key: bool, data: Bytes) {
-    if let Some(channel) = &*state.video_channel.read().await {
-        let _ = channel.send(tauri::ipc::InvokeResponseBody::Raw(video_message(is_key, &data)));
+async fn send_video(state: &AppState, header: &MediaHeader, frames: Vec<finch_screen::AssembledFrame>) {
+    if frames.is_empty() {
+        return;
+    }
+    if let Some(channel) = &*state.video_channel.read().await
+        && is_watching(state, header)
+    {
+        for frame in frames {
+            let raw = video_message(frame.is_keyframe, &frame.data);
+            if channel.send(tauri::ipc::InvokeResponseBody::Raw(raw)).is_err() {
+                break;
+            }
+        }
     }
 }
 
 /// While watching a screen share: drop incomplete frames and ask the sharer for a key frame
 /// whenever the picture cannot be decoded (a new viewer, a lost packet).
-async fn screen_viewer_ticker(state: AppState, generation: u64) {
+async fn screen_viewer_ticker(state: AppState, generation: u64, app_handle: tauri::AppHandle) {
+    let mut stats_since = Instant::now();
+    let mut stats_peer = 0;
     let mut interval = tokio::time::interval(Duration::from_millis(50));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -674,15 +684,34 @@ async fn screen_viewer_ticker(state: AppState, generation: u64) {
             return;
         }
         let peer = state.viewing_peer.load(Ordering::SeqCst);
+        let now = Instant::now();
+        if stats_peer != peer {
+            stats_peer = peer;
+            stats_since = now;
+        }
         if peer == 0 {
             continue;
         }
-        let now = Instant::now();
-        let ask = {
+        let elapsed = now.duration_since(stats_since);
+        let (ask, stats) = {
             let mut viewer = state.screen_viewer.lock().await;
+            if state.viewing_peer.load(Ordering::SeqCst) != peer {
+                continue;
+            }
             viewer.tick(now);
-            viewer.take_keyframe_request(now)
+            (viewer.take_keyframe_request(now), (elapsed >= Duration::from_secs(2)).then(|| viewer.take_stats()))
         };
+        if let Some(stats) = stats {
+            stats_since = now;
+            let seconds = elapsed.as_secs_f32();
+            let _ = app_handle.emit("screen-viewer-stats", serde_json::json!({
+                "peer_id": peer,
+                "received_fps": (stats.frames as f32 * 10.0 / seconds).round() / 10.0,
+                "bitrate_kbps": (stats.bytes as f32 * 8.0 / seconds / 1000.0).round() as u32,
+                "dropped_frames": stats.dropped_frames,
+                "keyframe_requests": stats.keyframe_requests,
+            }));
+        }
         if ask {
             let tx = state.control_tx.read().await.clone();
             if let Some(tx) = tx {

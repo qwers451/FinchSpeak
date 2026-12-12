@@ -158,8 +158,11 @@ impl RunningServer {
         if let Some(stop) = self.activity_shutdown.take() {
             let _ = stop.send(());
         }
-        if let Some(task) = self.activity_task.take() {
-            let _ = task.await;
+        if let Some(mut task) = self.activity_task.take()
+            && tokio::time::timeout_at(deadline, &mut task).await.is_err()
+        {
+            tracing::warn!("Activity checkpoint exceeded shutdown deadline");
+            task.abort();
         }
     }
 }

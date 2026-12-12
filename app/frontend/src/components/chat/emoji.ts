@@ -17,6 +17,8 @@ export const EMOJI: { char: string; words: string }[] = [
   { char: '💛', words: 'yellow heart' }, { char: '💙', words: 'blue heart' }, { char: '💜', words: 'purple heart' },
   { char: '💔', words: 'broken heart' }, { char: '🔥', words: 'fire hot lit' }, { char: '✨', words: 'sparkles magic' },
   { char: '💯', words: 'hundred perfect' }, { char: '⭐', words: 'star' }, { char: '🎉', words: 'tada party confetti' },
+  { char: '🎄', words: 'tree christmas winter ёлка елка новый год' }, { char: '❄️', words: 'snow winter снег зима' },
+  { char: '🎅', words: 'santa дед мороз' }, { char: '☃️', words: 'snowman снеговик' },
   { char: '🎊', words: 'confetti' }, { char: '🎁', words: 'gift present' }, { char: '🎂', words: 'cake birthday' },
   { char: '🍕', words: 'pizza food' }, { char: '🍔', words: 'burger food' }, { char: '🍟', words: 'fries chips' },
   { char: '🍿', words: 'popcorn snacks' }, { char: '☕', words: 'coffee tea' }, { char: '🍺', words: 'beer cheers' },

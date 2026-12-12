@@ -65,6 +65,7 @@ export class ViewerMachine {
     this.height = height;
     this.framesInWindow += 1;
     this.lastFrameAt = now;
+    this.wantKey = false;
     if (this.status === 'connecting' || this.status === 'buffering' || this.status === 'decoder-reset') this.status = this.offline ? 'reconnecting' : 'live';
   }
 

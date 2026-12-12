@@ -4,6 +4,8 @@
 //! IDR keyframes are detected and marked accordingly for transmission over QUIC Uni-Streams,
 //! while delta (P) frames are fragmented into datagrams.
 
+mod hardware;
+pub use hardware::preferred_encoder;
 use bytes::Bytes;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType};
 use crate::yuv::{packed_to_i420, PixelOrder};
@@ -425,6 +427,13 @@ mod tests {
             EncodeOutcome::Frame(frame) => frame,
             EncodeOutcome::Skipped => panic!("expected an encoded frame, got a skipped one"),
         }
+    }
+
+    #[test]
+    fn hardware_output_requires_annex_b_and_detects_idr() {
+        assert_eq!(super::hardware::keyframe(&[0,0,1,0x65,1]), Some(true));
+        assert_eq!(super::hardware::keyframe(&[0,0,0,1,0x41,1]), Some(false));
+        assert_eq!(super::hardware::keyframe(&[0,0,1,0x67,1]), None);
     }
 
     #[test]

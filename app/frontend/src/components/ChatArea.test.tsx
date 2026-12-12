@@ -719,3 +719,45 @@ it('a picture that loads late keeps a reader at the bottom there, but leaves a r
   img.dispatchEvent(new Event('load'));
   expect(list.scrollTop).toBe(100);
 });
+
+it('finds older channel files by author without changing chat history', async () => {
+  setMessages([msg('recent', me, 100)]);
+  const attachment = { id: 'pdf', filename: 'winter.pdf', size_bytes: 8, content_type: 'application/pdf', url: '/api/files/pdf' };
+  const page = vi.spyOn(api, 'fetchChannelMessages')
+    .mockResolvedValueOnce({ channel_id: 'c1', messages: [msg('recent', me, 100)], has_more: true })
+    .mockResolvedValueOnce({ channel_id: 'c1', messages: [msg('old', bob, 10, { attachments: [attachment] })], has_more: false });
+  const host = mount();
+  expect(button(host, 'Channel attachments')).toBeTruthy();
+  button(host, 'Channel attachments').click();
+  button(document, 'Files').click();
+  const search = document.querySelector<HTMLInputElement>('[aria-label="Search attachments"]')!;
+  type(search, 'MaRLeY');
+  await vi.waitFor(() => expect(button(document, 'Download winter.pdf')).toBeTruthy());
+  expect(page.mock.calls[1]?.[3]).toBe('recent');
+  type(search, 'summer');
+  expect(button(document, 'Download winter.pdf')).toBeNull();
+  expect(messages().map(message => message.id)).toEqual(['recent']);
+});
+
+it('keeps the viewer open when older gallery pages arrive and closes only the viewer on Escape', async () => {
+  const attachment = { id: 'sun', filename: 'sun.jpg', size_bytes: 8, content_type: 'image/jpeg', url: '/api/files/sun' };
+  let finish!: () => void;
+  vi.spyOn(api, 'downloadFile').mockResolvedValue(new ArrayBuffer(8));
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:sun');
+  vi.spyOn(api, 'fetchChannelMessages')
+    .mockResolvedValueOnce({ channel_id: 'c1', messages: [msg('new', me, 100, { attachments: [attachment] })], has_more: true })
+    .mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ channel_id: 'c1', messages: [], has_more: false });
+    }));
+  const host = mount();
+  button(host, 'Channel attachments').click();
+  await vi.waitFor(() => expect(button(document, 'Open sun.jpg')?.disabled).toBe(false));
+  button(document, 'Open sun.jpg').click();
+  await vi.waitFor(() => expect(document.querySelector('.img-viewer img')).toBeTruthy());
+  finish();
+  await flush();
+  expect(document.querySelectorAll('[role=dialog]')).toHaveLength(2);
+  press(document.activeElement!, 'Escape');
+  expect(document.querySelectorAll('[role=dialog]')).toHaveLength(1);
+  expect(document.querySelector('.img-viewer')).toBeNull();
+});

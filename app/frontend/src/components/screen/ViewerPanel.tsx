@@ -2,11 +2,13 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from 'solid-js';
 import { closeEndedShare, endedShare, stopWatching, watching } from '../../stores/screenStore';
 import { connectionStatus, knownUsers } from '../../stores/sessionStore';
-import { allVoiceParticipants } from '../../stores/voiceStore';
+import { allVoiceParticipants, pingRtt } from '../../stores/voiceStore';
+import { viewerStats } from '../../stores/screenState';
+import './stream.css';
 import { screenAudioKey, setVolume, volumeFor } from '../../stores/volumeStore';
 import { Button, Icon, Slider, pushToast } from '../../ui';
 import { ENDED_AUTOCLOSE_MS, ViewerMachine, type ViewerSnapshot } from './viewerState';
-import { formatBitrate, t, unit } from '../../i18n';
+import { formatBitrate, formatNumber, t, unit } from '../../i18n';
 import { parseVideoChunk } from './videoChunk';
 
 // Constrained Baseline, level 5.1: OpenH264 picks the real level itself and the SPS in the
@@ -14,15 +16,15 @@ import { parseVideoChunk } from './videoChunk';
 const CODEC = 'avc1.42C033';
 /** The HUD fades out after this long without the mouse moving. */
 const HUD_HIDE_MS = 3000;
-/** More undecoded chunks than this queued means we fell behind (e.g. the page was suspended): resync on a key frame. */
-const MAX_DECODE_QUEUE = 30;
+/** One recovery burst can contain an IDR followed by all 64 buffered deltas. */
+const MAX_DECODE_QUEUE = 65;
 
 const INITIAL: ViewerSnapshot = { status: 'connecting', endReason: null, fps: 0, bitrateKbps: 0, width: 0, height: 0, wantKeyFrame: false };
 
 /** E3/E4: the picture of the share you watch, with HUD, volume, full screen and every state of the stream. */
 export function ViewerPanel() {
   const share = () => watching();
-  return <Show when={share()}>{(current) => <Viewer peerId={current().peer_id} userId={current().user_id} />}</Show>;
+  return <Show keyed when={share()}>{(current) => <Viewer peerId={current.peer_id} userId={current.user_id} />}</Show>;
 }
 
 function Viewer(props: { peerId: number; userId: string }) {
@@ -32,6 +34,8 @@ function Viewer(props: { peerId: number; userId: string }) {
   let canvas: HTMLCanvasElement | undefined;
   let frame: HTMLDivElement | undefined;
   let decoder: VideoDecoder | null = null;
+  let pending: VideoFrame | undefined;
+  let refresh: number | undefined;
   let closed = false;
   let waitingForKey = true;
   let lastTimestamp = 0;
@@ -39,6 +43,11 @@ function Viewer(props: { peerId: number; userId: string }) {
   const [view, setView] = createSignal<ViewerSnapshot>(INITIAL);
   const [hud, setHud] = createSignal(true);
   const [fullscreen, setFullscreen] = createSignal(false);
+  const [floating, setFloating] = createSignal(false);
+  const [nativePip, setNativePip] = createSignal(false);
+  const [details, setDetails] = createSignal(false);
+  let pipVideo: HTMLVideoElement | undefined;
+  const pipActive = () => floating() || nativePip();
   let hudTimer: ReturnType<typeof setTimeout> | undefined;
 
   const name = createMemo(() => {
@@ -46,13 +55,18 @@ function Viewer(props: { peerId: number; userId: string }) {
     return knownUsers().find((user) => user.id === props.userId)?.display_name || person?.username || t('Someone');
   });
   const volumeKey = () => `screen:${props.userId}`;
-  const pipSupported = () => typeof document !== 'undefined' && 'pictureInPictureEnabled' in document && document.pictureInPictureEnabled;
-  const fullscreenSupported = () => typeof document !== 'undefined' && document.fullscreenEnabled !== false;
 
   const askForKeyFrame = () => { invoke('request_idr_keyframe', { targetPeerId: props.peerId }).catch(console.error); };
 
   // Minimized or fully covered: nothing is drawn, so decoding deltas is wasted work and a suspended page would pile them up.
-  const pageHidden = () => typeof document !== 'undefined' && document.hidden && !document.pictureInPictureElement;
+  const pageHidden = () => document.hidden && !nativePip();
+
+  const discardPending = () => {
+    if (refresh !== undefined) cancelAnimationFrame(refresh);
+    refresh = undefined;
+    pending?.close();
+    pending = undefined;
+  };
 
   /** Throw the decoder away and start clean: the next picture must be a key frame, which we ask for now. */
   const resyncDecoder = () => {
@@ -64,19 +78,37 @@ function Viewer(props: { peerId: number; userId: string }) {
   };
 
   const createDecoder = () => {
+    discardPending();
     const ctx = canvas?.getContext('2d');
     if (!ctx) return;
-    decoder = new VideoDecoder({
-      output: (picture: VideoFrame) => {
-        if (canvas) {
+    const draw = () => {
+      refresh = undefined;
+      const picture = pending;
+      pending = undefined;
+      if (!picture) return;
+      try {
+        if (canvas && !closed && !pageHidden()) {
           if (canvas.width !== picture.displayWidth || canvas.height !== picture.displayHeight) {
             canvas.width = picture.displayWidth;
             canvas.height = picture.displayHeight;
           }
           ctx.drawImage(picture, 0, 0, picture.displayWidth, picture.displayHeight);
+          machine.frame(picture.displayWidth, picture.displayHeight, performance.now());
         }
-        machine.frame(picture.displayWidth, picture.displayHeight, performance.now());
+      } finally {
         picture.close();
+      }
+    };
+    decoder = new VideoDecoder({
+      output: (picture: VideoFrame) => {
+        if (closed) { picture.close(); return; }
+        pending?.close();
+        pending = picture;
+        // A hidden window may suspend animation frames while its PiP is still visible.
+        if (nativePip()) {
+          if (refresh !== undefined) cancelAnimationFrame(refresh);
+          draw();
+        } else if (refresh === undefined) refresh = requestAnimationFrame(draw);
       },
       error: (e: unknown) => {
         // A broken stream closes the decoder for good: start over and ask for a key frame.
@@ -103,16 +135,26 @@ function Viewer(props: { peerId: number; userId: string }) {
       const now = performance.now();
       const snapshot = machine.tick(now);
       setView(snapshot);
-      if (snapshot.wantKeyFrame) { waitingForKey = true; askForKeyFrame(); }
+      if (!pageHidden() && snapshot.wantKeyFrame) { waitingForKey = true; askForKeyFrame(); }
     }, 500);
     onCleanup(() => clearInterval(tick));
 
     const onFullscreen = () => setFullscreen(document.fullscreenElement === frame);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (details()) setDetails(false);
+      else if (!document.fullscreenElement) {
+        setFullscreen(false);
+        setFloating(false);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => document.removeEventListener('keydown', onKey));
     document.addEventListener('fullscreenchange', onFullscreen);
     onCleanup(() => document.removeEventListener('fullscreenchange', onFullscreen));
 
     const onVisibility = () => {
-      if (pageHidden()) { waitingForKey = true; return; }
+      if (pageHidden()) { discardPending(); waitingForKey = true; return; }
       if (decoder) resyncDecoder();
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -125,16 +167,18 @@ function Viewer(props: { peerId: number; userId: string }) {
     }
     try {
       const support = await VideoDecoder.isConfigSupported({ codec: CODEC, optimizeForLatency: true });
+      if (closed) return;
       if (!support.supported) throw new Error('H.264 is not supported');
       createDecoder();
       const onFrameChannel = new Channel<ArrayBuffer>();
       onFrameChannel.onmessage = (message: ArrayBuffer) => {
+        if (closed) return;
         const chunk = parseVideoChunk(message);
         if (!chunk) return;
         machine.chunk(chunk.data.byteLength);
         if (!decoder || decoder.state !== 'configured') return;
         if (pageHidden()) { waitingForKey = true; return; }
-        if (decoder.decodeQueueSize > MAX_DECODE_QUEUE) { resyncDecoder(); return; }
+        if (decoder.decodeQueueSize >= MAX_DECODE_QUEUE) { resyncDecoder(); return; }
         if (waitingForKey && !chunk.isKey) return;
         // Real time in microseconds; it must strictly increase for the decoder.
         const now = Math.round(performance.now() * 1000);
@@ -169,37 +213,69 @@ function Viewer(props: { peerId: number; userId: string }) {
     }
   });
 
+  const releasePip = () => {
+    const video = pipVideo;
+    if (!video) return;
+    pipVideo = undefined;
+    setNativePip(false);
+    if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(console.error);
+    (video.srcObject as MediaStream | null)?.getTracks().forEach((track) => track.stop());
+    video.srcObject = null;
+  };
+
   onCleanup(() => {
     closed = true;
+    discardPending();
+    releasePip();
     clearTimeout(hudTimer);
     if (decoder && decoder.state !== 'closed') decoder.close();
-    if (document.fullscreenElement === frame) void document.exitFullscreen();
+    if (document.fullscreenElement === frame) void document.exitFullscreen().catch(console.error);
     // Closing the panel must not leave the sharer's sound and picture subscribed.
     const current = watching();
     if (current && current.user_id === ownUserId && current.peer_id === ownPeerId) void stopWatching();
   });
 
   const toggleFullscreen = async () => {
+    releasePip();
+    setFloating(false);
     try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await frame?.requestFullscreen();
+      if (document.fullscreenElement === frame) await document.exitFullscreen();
+      else if (fullscreen()) setFullscreen(false);
+      else if (frame?.requestFullscreen && document.fullscreenEnabled) await frame.requestFullscreen();
+      else setFullscreen(true);
     } catch (err) {
-      pushToast({ kind: 'warn', title: t('Full screen is not available'), text: String(err) });
+      if (!document.fullscreenElement) setFullscreen(true);
+      else pushToast({ kind: 'warn', title: t('Full screen is not available'), text: String(err) });
     }
   };
 
   const pictureInPicture = async () => {
     if (!canvas) return;
+    if (pipVideo) { releasePip(); return; }
+    if (floating()) { setFloating(false); return; }
+    if (fullscreen()) await toggleFullscreen();
+    if (closed) return;
+    const video = document.createElement('video');
+    if (!document.pictureInPictureEnabled || !video.requestPictureInPicture || !canvas.captureStream) {
+      setFloating(true);
+      return;
+    }
+    pipVideo = video;
     try {
-      if (document.pictureInPictureElement) { await document.exitPictureInPicture(); return; }
-      const video = document.createElement('video');
       video.muted = true;
       video.srcObject = canvas.captureStream();
       await video.play();
+      if (video !== pipVideo) return;
+      video.addEventListener('leavepictureinpicture', () => {
+        if (video === pipVideo) releasePip();
+      }, { once: true });
       await video.requestPictureInPicture();
-      video.addEventListener('leavepictureinpicture', () => { video.srcObject = null; }, { once: true });
-    } catch (err) {
-      pushToast({ kind: 'warn', title: t('Picture-in-picture is not available'), text: String(err) });
+      if (video === pipVideo) setNativePip(true);
+      else if (document.pictureInPictureElement === video) await document.exitPictureInPicture();
+    } catch {
+      if (video !== pipVideo) return;
+      releasePip();
+      setFloating(true);
     }
   };
 
@@ -209,6 +285,12 @@ function Viewer(props: { peerId: number; userId: string }) {
   };
 
   const status = () => view().status;
+  const grade = () => {
+    if (status() !== 'live') return status() === 'buffering' || status() === 'decoder-reset' ? 'interrupted' : 'waiting';
+    const stats = viewerStats();
+    return stats?.dropped_frames || stats?.keyframe_requests ? 'interrupted' : 'stable';
+  };
+  const gradeLabel = () => ({ waiting: t('No picture'), stable: t('Stable video'), interrupted: t('Video interruptions') })[grade()];
   const showOverlay = () => ['connecting', 'buffering', 'decoder-reset', 'reconnecting', 'unsupported'].includes(status());
   const overlay = () => ({
     connecting: { head: 'Waiting for the first picture…', body: t("Asking {name}'s computer for a full frame. Usually under a second.", { name: name() }), spin: true },
@@ -219,8 +301,8 @@ function Viewer(props: { peerId: number; userId: string }) {
   } as Record<string, { head: string; body: string; spin: boolean }>)[status()];
 
   return (
-    <div ref={frame} class={`viewer${fullscreen() ? ' is-fullscreen' : ''}`} onMouseMove={showHud} role="region" aria-label={t("{name}'s shared screen", { name: name() })}>
-      <canvas ref={canvas} class="viewer-canvas" />
+    <div ref={frame} class="viewer" classList={{ 'is-fullscreen': fullscreen(), 'is-floating': floating() }} onMouseMove={showHud} onPointerDown={showHud} role="region" aria-label={t("{name}'s shared screen", { name: name() })}>
+      <canvas ref={canvas} class="viewer-canvas" onDblClick={() => void toggleFullscreen()} />
 
       <Show when={showOverlay() && overlay()}>
         {(o) => (
@@ -233,11 +315,28 @@ function Viewer(props: { peerId: number; userId: string }) {
         )}
       </Show>
 
-      <div class={`viewer-hud top${hud() || showOverlay() ? ' on' : ''}`}>
+      <div class={`viewer-hud top${hud() || showOverlay() || details() ? ' on' : ''}`}>
         <span class="tag cyan">{name()}</span>
         <Show when={view().width > 0}><span class="tag cyan">{view().width} × {view().height}</span></Show>
         <Show when={status() === 'live'}><span class="tag cyan">{view().fps} {unit('fps')} · {formatBitrate(view().bitrateKbps)}</span></Show>
+        <Button size="sm" variant="ghost" class="stream-grade" icon="bars" label={t('Stream diagnostics')}
+          data-grade={grade()} title={t('Stream diagnostics')} aria-expanded={details()} onClick={() => setDetails(!details())}>
+          {gradeLabel()}
+        </Button>
       </div>
+
+      <Show when={details()}>
+        <dl class="stream-metrics fs12" aria-label={t('Stream diagnostics')}>
+          <dt>{t('Display rate')}</dt><dd>{view().fps} {unit('fps')}</dd>
+          <dt>{t('Video bitrate')}</dt><dd>{formatBitrate(viewerStats()?.bitrate_kbps ?? view().bitrateKbps)}</dd>
+          <Show when={viewerStats()}>{(stats) => <>
+            <dt>{t('Receive rate')}</dt><dd>{formatNumber(stats().received_fps, 1)} {unit('fps')}</dd>
+            <dt>{t('Dropped frames')}</dt><dd>{stats().dropped_frames}</dd>
+            <dt>{t('Keyframe requests')}</dt><dd>{stats().keyframe_requests}</dd>
+          </>}</Show>
+          <Show when={pingRtt() !== null}><dt>{t('Server RTT')}</dt><dd>{pingRtt()} {t('ms')}</dd></Show>
+        </dl>
+      </Show>
 
       <div class={`viewer-hud bottom${hud() ? ' on' : ''}`}>
         <Icon name={volumeFor(volumeKey()) === 0 ? 'vol-off' : 'vol'} size="sm" />
@@ -245,8 +344,8 @@ function Viewer(props: { peerId: number; userId: string }) {
           <Slider cool label={t('Volume of the shared sound')} min={0} max={2} step={0.05} value={volumeFor(volumeKey())} onChange={(value) => void setVolume(volumeKey(), screenAudioKey(props.peerId), value)} />
         </div>
         <span class="grow" />
-        <Show when={pipSupported()}><Button iconOnly size="sm" variant="ghost" icon="pip" label={t('Picture in picture')} onClick={() => void pictureInPicture()} /></Show>
-        <Show when={fullscreenSupported()}><Button iconOnly size="sm" variant="ghost" icon="full" label={fullscreen() ? t('Leave full screen') : t('Full screen')} onClick={() => void toggleFullscreen()} /></Show>
+        <Button iconOnly size="sm" variant="ghost" icon="pip" aria-pressed={pipActive()} label={pipActive() ? t('Exit picture in picture') : t('Picture in picture')} onClick={() => void pictureInPicture()} />
+        <Button iconOnly size="sm" variant="ghost" icon="full" label={fullscreen() ? t('Leave full screen') : t('Full screen')} onClick={() => void toggleFullscreen()} />
         <Button size="sm" variant="secondary" icon="x" onClick={() => void stopWatching()}>{t('Stop watching')}</Button>
       </div>
     </div>

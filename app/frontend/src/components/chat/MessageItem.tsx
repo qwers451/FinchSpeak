@@ -146,7 +146,7 @@ export function MessageItem(props: Props) {
           </div>
         </Show>
 
-        <Show when={msg().attachments.length > 0}><Attachments attachments={msg().attachments} /></Show>
+        <Show when={msg().attachments.length > 0}><Attachments attachments={msg().attachments} gallery={messages().flatMap(message => message.attachments)} /></Show>
 
         <Show when={msg().state === 'failed'}>
           <div class="row g12" style={{ 'margin-top': '4px' }}>

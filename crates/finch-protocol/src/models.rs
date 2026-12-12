@@ -11,6 +11,16 @@ pub struct MemberActivitySummary {
     pub online_seconds: i64,
     pub voice_seconds: i64,
     pub message_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recap: Option<Recap>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recap {
+    pub year: i64,
+    pub favorite_channel: Option<String>,
+    pub companion: Option<String>,
+    pub busiest_day: Option<String>,
 }
 
 /// Public metadata. Storage paths are always private to the server.

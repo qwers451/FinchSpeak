@@ -8,6 +8,10 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const DAY: i64 = 86_400;
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Target { Channel(u32), Companion(Uuid) }
+type RecapDaily = HashMap<(Uuid, Target, i64), i64>;
+
 type Daily = HashMap<(Uuid, i64), Totals>;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -26,7 +30,7 @@ impl Totals {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Peer {
     user: Uuid,
-    in_voice: bool,
+    room: Option<u32>,
 }
 
 struct Member {
@@ -55,9 +59,51 @@ struct Journal {
     peers: HashMap<u32, Peer>,
     members: HashMap<Uuid, Member>,
     daily: Daily,
+    recap: RecapDaily,
+    active: HashMap<(Uuid, Target), i64>,
 }
 
 impl Journal {
+    fn record(&mut self, user: Uuid, target: Target, mut start: i64, now: i64) {
+        while start < now {
+            let day = start.div_euclid(DAY);
+            let end = now.min((day + 1) * DAY);
+            *self.recap.entry((user, target, day)).or_default() += end - start;
+            start = end;
+        }
+    }
+
+    fn set_active(&mut self, user: Uuid, target: Target, active: bool, now: i64) {
+        if active {
+            self.active.entry((user, target)).or_insert(now);
+        } else if let Some(start) = self.active.remove(&(user, target)) {
+            self.record(user, target, start, now);
+        }
+    }
+
+    // Only relationships involving the moving member can change. Overlapping devices count once.
+    fn moved(&mut self, user: Uuid, previous: Option<u32>, next: Option<u32>, now: i64) {
+        if previous == next { return; }
+        let rooms: std::collections::HashSet<_> = self.peers.values()
+            .filter(|p| p.user == user).filter_map(|p| p.room).collect();
+        if let Some(room) = previous {
+            self.set_active(user, Target::Channel(room), rooms.contains(&room), now);
+        }
+        if let Some(room) = next {
+            self.set_active(user, Target::Channel(room), true, now);
+        }
+        let mut companions = HashMap::<Uuid, bool>::new();
+        for p in self.peers.values().filter(|p| p.user != user) {
+            if let Some(room) = p.room {
+                *companions.entry(p.user).or_default() |= rooms.contains(&room);
+            }
+        }
+        for (other, together) in companions {
+            self.set_active(user, Target::Companion(other), together, now);
+            self.set_active(other, Target::Companion(user), together, now);
+        }
+    }
+
     fn update(&mut self, id: u32, previous: Option<Peer>, next: Option<Peer>, now: i64) {
         if previous == next {
             return;
@@ -67,11 +113,11 @@ impl Journal {
         member.accrue(user, now, &mut self.daily);
         if let Some(peer) = previous {
             member.online -= 1;
-            member.in_voice -= usize::from(peer.in_voice);
+            member.in_voice -= usize::from(peer.room.is_some());
         }
         if let Some(peer) = next {
             member.online += 1;
-            member.in_voice += usize::from(peer.in_voice);
+            member.in_voice += usize::from(peer.room.is_some());
             self.peers.insert(id, peer);
         } else {
             self.peers.remove(&id);
@@ -79,6 +125,7 @@ impl Journal {
         if member.online == 0 {
             self.members.remove(&user);
         }
+        self.moved(user, previous.and_then(|p| p.room), next.and_then(|p| p.room), now);
     }
 
     fn accrue(&mut self, now: i64) {
@@ -104,17 +151,17 @@ impl MemberActivity {
         self.journal.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    pub fn connected(&self, id: u32, user: Uuid, in_voice: bool) {
+    pub fn connected(&self, id: u32, user: Uuid, room: Option<u32>) {
         let mut journal = self.journal();
         if !journal.peers.contains_key(&id) {
-            journal.update(id, None, Some(Peer { user, in_voice }), now());
+            journal.update(id, None, Some(Peer { user, room }), now());
         }
     }
 
-    pub fn voice_changed(&self, id: u32, in_voice: bool) {
+    pub fn voice_changed(&self, id: u32, room: Option<u32>) {
         let mut journal = self.journal();
         if let Some(previous) = journal.peers.get(&id).copied() {
-            journal.update(id, Some(previous), Some(Peer { in_voice, ..previous }), now());
+            journal.update(id, Some(previous), Some(Peer { room, ..previous }), now());
         }
     }
 
@@ -126,17 +173,25 @@ impl MemberActivity {
 
     async fn save(&self, pool: &SqlitePool) -> Result<(), sqlx::Error> {
         let _database = self.database.lock().await;
-        let daily = {
+        let (daily, recap) = {
             let mut journal = self.journal();
-            journal.accrue(now());
-            std::mem::take(&mut journal.daily)
+            let at = now();
+            journal.accrue(at);
+            for ((user, target), start) in std::mem::take(&mut journal.active) {
+                journal.record(user, target, start, at);
+                journal.active.insert((user, target), at);
+            }
+            (std::mem::take(&mut journal.daily), std::mem::take(&mut journal.recap))
         };
-        if daily.is_empty() {
+        if daily.is_empty() && recap.is_empty() {
             return Ok(());
         }
-        let result = save_daily(pool, &daily).await;
+        let result = save_daily(pool, &daily, &recap).await;
         if result.is_err() {
             let mut journal = self.journal();
+            for (key, seconds) in recap {
+                *journal.recap.entry(key).or_default() += seconds;
+            }
             for (key, totals) in daily {
                 journal.daily.entry(key).or_default().add(totals);
             }
@@ -189,7 +244,7 @@ impl MemberActivity {
              SELECT u.id, u.username, COALESCE(NULLIF(TRIM(u.display_name), ''), u.username),
                     COALESCE(a.online, 0), COALESCE(a.voice, 0), COALESCE(c.messages, 0)
              FROM users u LEFT JOIN activity a ON a.user_id = u.id LEFT JOIN chat c ON c.author_id = u.id
-             ORDER BY u.username COLLATE NOCASE",
+             WHERE u.banned_at IS NULL ORDER BY u.username COLLATE NOCASE",
         )
         .bind(start_day)
         .bind(start_day * DAY)
@@ -198,7 +253,7 @@ impl MemberActivity {
         Ok(rows.into_iter().map(|(user_id, username, display_name, online, voice, message_count)| {
             let current = pending.get(&user_id).copied().unwrap_or_default();
             MemberActivitySummary {
-                user_id, username, display_name, message_count,
+                user_id, username, display_name, message_count, recap: None,
                 online_seconds: online + current.online,
                 voice_seconds: voice + current.voice,
             }
@@ -206,7 +261,7 @@ impl MemberActivity {
     }
 }
 
-async fn save_daily(pool: &SqlitePool, daily: &Daily) -> Result<(), sqlx::Error> {
+async fn save_daily(pool: &SqlitePool, daily: &Daily, recap: &RecapDaily) -> Result<(), sqlx::Error> {
     let mut transaction = pool.begin().await?;
     for (&(user, day), totals) in daily {
         sqlx::query(
@@ -223,7 +278,35 @@ async fn save_daily(pool: &SqlitePool, daily: &Daily) -> Result<(), sqlx::Error>
         .execute(&mut *transaction)
         .await?;
     }
+    for (&(user, target, day), &seconds) in recap {
+        let (kind, id) = match target {
+            Target::Channel(room) => ("channel", room.to_string()),
+            Target::Companion(other) => ("member", other.to_string()),
+        };
+        sqlx::query("INSERT INTO voice_recap (user_id, year, kind, target, seconds)
+            SELECT id, CAST(strftime('%Y', ?, 'unixepoch') AS INTEGER), ?,
+              CASE WHEN ? = 'channel' THEN COALESCE((SELECT id FROM channels WHERE short_id=?), '') ELSE ? END, ?
+            FROM users WHERE id=?
+            ON CONFLICT(user_id, year, kind, target) DO UPDATE SET seconds=seconds+excluded.seconds")
+            .bind(day * DAY).bind(kind).bind(kind).bind(&id).bind(&id).bind(seconds)
+            .bind(user.to_string()).execute(&mut *transaction).await?;
+    }
     transaction.commit().await
+}
+
+pub(crate) async fn recap(pool: &SqlitePool, user: &str, year: i64) -> Result<finch_protocol::models::Recap, sqlx::Error> {
+    let favorite_channel = sqlx::query_scalar("SELECT c.name FROM voice_recap r JOIN channels c ON r.target=c.id
+        WHERE r.user_id=? AND r.year=? AND kind='channel' ORDER BY seconds DESC, c.id LIMIT 1")
+        .bind(user).bind(year).fetch_optional(pool).await?;
+    let companion = sqlx::query_scalar("SELECT COALESCE(NULLIF(TRIM(u.display_name), ''), u.username)
+        FROM voice_recap r JOIN users u ON r.target=u.id WHERE r.user_id=? AND r.year=?
+        AND kind='member' AND u.banned_at IS NULL ORDER BY seconds DESC, u.id LIMIT 1")
+        .bind(user).bind(year).fetch_optional(pool).await?;
+    let busiest_day = sqlx::query_scalar("SELECT date(day*86400,'unixepoch') FROM member_activity_daily
+        WHERE user_id=? AND CAST(strftime('%Y', day*86400,'unixepoch') AS INTEGER)=? AND online_seconds>0
+        ORDER BY online_seconds DESC, day LIMIT 1")
+        .bind(user).bind(year).fetch_optional(pool).await?;
+    Ok(finch_protocol::models::Recap { year, favorite_channel, companion, busiest_day })
 }
 
 #[cfg(test)]
@@ -234,8 +317,8 @@ mod tests {
     fn overlaps_and_moves_count_once_and_split_at_utc_midnight() {
         let mut journal = Journal::default();
         let user = Uuid::new_v4();
-        let online = Peer { user, in_voice: false };
-        let in_voice = Peer { user, in_voice: true };
+        let online = Peer { user, room: None };
+        let in_voice = Peer { user, room: Some(1) };
         journal.update(1, None, Some(online), DAY - 20);
         journal.update(1, Some(online), Some(in_voice), DAY - 10);
         journal.update(2, None, Some(in_voice), DAY - 5);
@@ -247,6 +330,32 @@ mod tests {
         journal.update(2, Some(in_voice), None, DAY + 35);
         journal.accrue(DAY + 60);
         assert_eq!(journal.daily[&(user, 1)], Totals { online: 35, voice: 35 });
+    }
+
+    #[tokio::test]
+    async fn voice_recap_counts_overlap_once_and_stops_on_move() {
+        let pool = crate::db::init_db("sqlite::memory:").await.unwrap();
+        let a = Peer { user: Uuid::new_v4(), room: Some(5) };
+        let b = Peer { user: Uuid::new_v4(), room: Some(5) };
+        for (peer, name) in [(a,"Alice"), (b,"Bob")] {
+            sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES (?, ?, ?, 'test', 0)")
+                .bind(peer.user.to_string()).bind(name).bind(name).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO channels(id,short_id,name,channel_type,created_at) VALUES ('voice-id',5,'Room','voice',0)")
+            .execute(&pool).await.unwrap();
+        let mut j = Journal::default();
+        j.update(1, None, Some(a), 10);
+        j.update(2, None, Some(b), 15);
+        j.update(3, None, Some(a), 16);
+        j.update(1, Some(a), None, 18);
+        j.update(2, Some(b), Some(Peer {room: Some(6), ..b}), 25);
+        j.update(3, Some(a), None, 30);
+        assert_eq!(j.recap[&(a.user,Target::Companion(b.user),0)], 10);
+        save_daily(&pool, &j.daily, &j.recap).await.unwrap();
+        let result = recap(&pool, &a.user.to_string(), 1970).await.unwrap();
+        assert_eq!(result.companion.as_deref(), Some("Bob"));
+        assert_eq!(result.favorite_channel.as_deref(), Some("Room"));
+        assert_eq!(result.busiest_day.as_deref(), Some("1970-01-01"));
     }
 
     #[tokio::test]
@@ -270,5 +379,7 @@ mod tests {
         assert_eq!((recent[0].online_seconds, recent[0].voice_seconds), (60, 20));
         let all_time = restarted.summary(&pool, None).await.unwrap();
         assert_eq!((all_time[0].online_seconds, all_time[0].voice_seconds), (180, 70));
+        sqlx::query("UPDATE users SET banned_at = 1").execute(&pool).await.unwrap();
+        assert!(restarted.summary(&pool, None).await.unwrap().is_empty());
     }
 }

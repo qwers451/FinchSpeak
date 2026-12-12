@@ -89,7 +89,7 @@ fn a_requested_keyframe_comes_next() {
 
 #[test]
 fn datagrams_respect_the_connection_limit() {
-    for limit in [MAX_DATAGRAM_SIZE, 700, 400] {
+    for limit in [8192, MAX_DATAGRAM_SIZE, 700, 400] {
         let mut p = packetizer();
         let base = noise_frame(640, 360, 1);
         p.push_frame(&base, 0, limit).unwrap();
@@ -108,7 +108,7 @@ fn datagrams_respect_the_connection_limit() {
         }
         let packets = delta.expect("the encoder codes a delta picture");
         assert!(packets.len() > 1, "a noise frame needs several fragments at limit {limit}");
-        assert!(packets.iter().all(|d| d.len() <= limit), "a datagram exceeds the limit {limit}");
+        assert!(packets.iter().all(|d| d.len() <= limit.min(1140)), "a datagram exceeds the limit {limit}");
     }
 }
 
@@ -160,12 +160,12 @@ fn viewer_drops_deltas_until_the_first_keyframe_and_asks_for_one() {
     let mut v = ScreenViewer::new();
     let t0 = Instant::now();
     assert!(v.take_keyframe_request(t0), "a new viewer needs a key frame");
-    assert!(v.on_delta_fragment(&delta_header(5), payload(), t0).is_none());
+    assert!(v.on_delta_fragment(&delta_header(5), payload(), t0).is_empty());
 
     let key = v.on_keyframe(&key_header(10), payload(), t0);
-    assert!(key.is_keyframe);
+    assert!(key[0].is_keyframe);
     assert!(!v.take_keyframe_request(t0 + Duration::from_secs(5)), "nothing is missing now");
-    assert!(v.on_delta_fragment(&delta_header(11), payload(), t0).is_some());
+    assert!(!v.on_delta_fragment(&delta_header(11), payload(), t0).is_empty());
 }
 
 #[test]
@@ -182,15 +182,17 @@ fn viewer_notices_a_missing_frame_and_waits_for_a_new_keyframe() {
     let mut v = ScreenViewer::new();
     let t0 = Instant::now();
     v.on_keyframe(&key_header(10), payload(), t0);
-    assert!(v.on_delta_fragment(&delta_header(11), payload(), t0).is_some());
+    assert!(!v.on_delta_fragment(&delta_header(11), payload(), t0).is_empty());
 
     // Frame 12 never arrives: 13 cannot be decoded, nor anything after it.
-    assert!(v.on_delta_fragment(&delta_header(13), payload(), t0).is_none());
-    assert!(v.on_delta_fragment(&delta_header(14), payload(), t0).is_none());
-    assert!(v.take_keyframe_request(t0));
+    assert!(v.on_delta_fragment(&delta_header(13), payload(), t0).is_empty());
+    assert!(v.on_delta_fragment(&delta_header(14), payload(), t0).is_empty());
+    assert!(!v.take_keyframe_request(t0));
+    v.tick(t0 + Duration::from_millis(200));
+    assert!(v.take_keyframe_request(t0 + Duration::from_millis(200)));
 
     v.on_keyframe(&key_header(20), payload(), t0);
-    assert!(v.on_delta_fragment(&delta_header(21), payload(), t0).is_some());
+    assert!(!v.on_delta_fragment(&delta_header(21), payload(), t0).is_empty());
 }
 
 #[test]
@@ -199,7 +201,7 @@ fn viewer_notices_a_frame_that_never_completed() {
     let t0 = Instant::now();
     v.on_keyframe(&key_header(10), payload(), t0);
     let first_of_two = MediaHeader::new_video_delta(CHANNEL, SENDER, 11, 0, 11, 0, 2, false);
-    assert!(v.on_delta_fragment(&first_of_two, payload(), t0).is_none());
+    assert!(v.on_delta_fragment(&first_of_two, payload(), t0).is_empty());
 
     v.tick(t0 + Duration::from_millis(200));
     assert!(v.take_keyframe_request(t0 + Duration::from_millis(200)));
@@ -211,11 +213,102 @@ fn viewer_holds_deltas_while_a_keyframe_is_in_flight() {
     let t0 = Instant::now();
     v.on_keyframe(&key_header(10), payload(), t0);
 
-    v.keyframe_stream_started(t0);
+    v.keyframe_stream_started(&key_header(20), t0);
     // These deltas reference the key frame that has not arrived yet.
-    assert!(v.on_delta_fragment(&delta_header(21), payload(), t0).is_none());
-    v.on_keyframe(&key_header(20), payload(), t0);
-    assert!(v.on_delta_fragment(&delta_header(21), payload(), t0).is_some());
+    assert!(v.on_delta_fragment(&delta_header(21), payload(), t0).is_empty());
+    let later = t0 + Duration::from_millis(300);
+    v.tick(later);
+    assert!(!v.take_keyframe_request(later));
+    let batch = v.on_keyframe(&key_header(20), payload(), later);
+    assert_eq!(batch.iter().map(|frame| frame.frame_id).collect::<Vec<_>>(), [20, 21]);
+    assert!(!v.on_delta_fragment(&delta_header(22), payload(), later).is_empty());
+}
+
+#[test]
+fn viewer_recovers_when_deltas_beat_the_stream_header() {
+    let mut v = ScreenViewer::new();
+    let t = Instant::now();
+    v.on_keyframe(&key_header(18), payload(), t);
+    v.on_delta_fragment(&delta_header(21), payload(), t);
+    // The relay can wait for the full IDR before forwarding even its header.
+    let later = t + Duration::from_millis(350);
+    v.tick(later);
+    v.keyframe_stream_started(&key_header(20), later);
+    let batch = v.on_keyframe(&key_header(20), payload(), later);
+    assert_eq!(batch.iter().map(|frame| frame.frame_id).collect::<Vec<_>>(), [20, 21]);
+    assert!(!v.on_delta_fragment(&delta_header(22), payload(), later).is_empty());
+}
+
+#[test]
+fn viewer_waits_for_reordered_fragments() {
+    let mut v = ScreenViewer::new();
+    let t = Instant::now();
+    v.on_keyframe(&key_header(20), payload(), t);
+    let mut part = MediaHeader::new_video_delta(CHANNEL, SENDER, 21, 0, 21, 0, 2, false);
+    v.on_delta_fragment(&part, payload(), t);
+    v.on_delta_fragment(&delta_header(22), payload(), t);
+    part.fragment_index = 1;
+    let batch = v.on_delta_fragment(&part, payload(), t);
+    assert_eq!(batch.iter().map(|frame| frame.frame_id).collect::<Vec<_>>(), [21, 22]);
+    assert_eq!(batch[0].data.as_ref(), &[1, 2, 3, 1, 2, 3]);
+    assert!(!v.on_delta_fragment(&delta_header(23), payload(), t).is_empty());
+}
+
+#[test]
+fn viewer_does_not_rewind_on_a_late_keyframe() {
+    let mut v = ScreenViewer::new();
+    let t = Instant::now();
+    v.on_keyframe(&key_header(20), payload(), t);
+    v.keyframe_stream_started(&key_header(10), t);
+    assert!(v.on_keyframe(&key_header(10), payload(), t).is_empty());
+    assert!(!v.on_delta_fragment(&delta_header(21), payload(), t).is_empty());
+}
+
+#[test]
+fn viewer_overflow_discards_an_undecodable_chain_and_counts_it_once() {
+    let mut v = ScreenViewer::new();
+    let t = Instant::now();
+    v.on_keyframe(&key_header(1), payload(), t);
+    for id in 3..=67 {
+        assert!(v.on_delta_fragment(&delta_header(id), payload(), t).is_empty());
+    }
+    assert!(v.take_keyframe_request(t));
+    assert!(v.on_delta_fragment(&delta_header(2), payload(), t).is_empty());
+    let stats = v.take_stats();
+    assert_eq!(stats.keyframe_requests, 1);
+    assert!(stats.dropped_frames >= 64);
+    assert_eq!((stats.frames, stats.bytes), (1, 3));
+    assert_eq!(v.take_stats().dropped_frames, 0);
+}
+
+#[test]
+fn viewer_wraps_and_ignores_an_older_stream_finishing_out_of_order() {
+    let mut v = ScreenViewer::new();
+    let t = Instant::now();
+    v.keyframe_stream_started(&key_header(65534), t);
+    v.keyframe_stream_started(&key_header(65535), t);
+    assert!(v.on_delta_fragment(&delta_header(0), payload(), t).is_empty());
+    assert!(v.on_keyframe(&key_header(65534), payload(), t).is_empty());
+    let frames = v.on_keyframe(&key_header(65535), payload(), t);
+    assert_eq!(frames.iter().map(|frame| frame.frame_id).collect::<Vec<_>>(), [65535, 0]);
+}
+
+#[test]
+fn repeated_loss_reduces_resolution_and_calm_restores_it_without_rewinding_ids() {
+    let mut p = packetizer();
+    let frame = test_frame(1280, 720, 1);
+    p.push_frame(&frame, 0, MAX_DATAGRAM_SIZE).unwrap();
+    for at in [1000, 2000, 3000] {
+        p.report_loss(at);
+    }
+    let OutgoingVideo::KeyFrame { header, .. } = p.push_frame(&frame, 3100, MAX_DATAGRAM_SIZE).unwrap() else { panic!() };
+    assert_eq!(p.dimensions(), Some((960, 540)));
+    assert_eq!(header.frame_id, 1);
+    for now in [34_000, 65_000] {
+        p.push_frame(&frame, now, MAX_DATAGRAM_SIZE).unwrap();
+    }
+    assert_eq!(p.dimensions(), Some((1280, 720)));
+    assert_eq!(p.bitrate_bps(), Some(4_000_000));
 }
 
 #[test]
@@ -223,12 +316,12 @@ fn viewer_gives_up_on_a_keyframe_stream_that_never_finishes() {
     let mut v = ScreenViewer::new();
     let t0 = Instant::now();
     v.on_keyframe(&key_header(10), payload(), t0);
-    v.keyframe_stream_started(t0);
+    v.keyframe_stream_started(&key_header(20), t0);
 
     v.tick(t0 + Duration::from_secs(4));
     assert!(v.take_keyframe_request(t0 + Duration::from_secs(4)), "ask for a new key frame");
     v.on_keyframe(&key_header(30), payload(), t0 + Duration::from_secs(5));
-    assert!(v.on_delta_fragment(&delta_header(31), payload(), t0 + Duration::from_secs(5)).is_some());
+    assert!(!v.on_delta_fragment(&delta_header(31), payload(), t0 + Duration::from_secs(5)).is_empty());
 }
 
 // ---- the whole chain ------------------------------------------------------------------------
@@ -236,10 +329,10 @@ fn viewer_gives_up_on_a_keyframe_stream_that_never_finishes() {
 /// Run one outgoing item through the viewer; returns the frame ready for the decoder.
 fn deliver(viewer: &mut ScreenViewer, out: OutgoingVideo, now: Instant) -> Vec<AssembledFrame> {
     match out {
-        OutgoingVideo::KeyFrame { header, data } => vec![viewer.on_keyframe(&header, data, now)],
+        OutgoingVideo::KeyFrame { header, data } => viewer.on_keyframe(&header, data, now),
         OutgoingVideo::Delta(packets) => packets
             .into_iter()
-            .filter_map(|d| viewer.on_delta_fragment(&header_of(&d), d.slice(MEDIA_HEADER_SIZE..), now))
+            .flat_map(|d| viewer.on_delta_fragment(&header_of(&d), d.slice(MEDIA_HEADER_SIZE..), now))
             .collect(),
         OutgoingVideo::Dropped | OutgoingVideo::Skipped => Vec::new(),
     }
@@ -296,6 +389,7 @@ fn video_survives_a_lost_frame_through_a_keyframe() {
         if t == 5 {
             continue; // the whole frame is lost on the network
         }
+        viewer.tick(now + Duration::from_secs(u64::from(t)));
         if viewer.take_keyframe_request(now + Duration::from_secs(u64::from(t))) && t > 5 {
             sender.request_keyframe();
         }

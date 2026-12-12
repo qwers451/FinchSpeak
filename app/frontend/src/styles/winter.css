@@ -1,0 +1,23 @@
+html[data-theme="winter"] {
+  --bg-app:#102238; --bg-panel:#0b192c; --bg-card:#192f48; --bg-hover:#23415d; --bg-deep:#071323;
+  --line:#36516b; --line-soft:#213950; --text:#f2f7ff; --text-2:#c3d7e9; --text-3:#99b7d0;
+  --yellow:#ffcc77; --yellow-2:#ffe1a3; --amber:#f7b258; --orange:#ff916b; --cyan:#8de1e0;
+  --blue:#9ccfff; --red-text:#ffafae; --glow-focus:0 0 0 3px #ffd38650;
+}
+.winter-hat { display:none; }
+[data-theme="winter"] .winter-hat { display:inline; }
+[data-theme="winter"] .sidebar::before {
+  content:""; display:block; flex:0 0 18px; width:100%; pointer-events:none;
+  background:radial-gradient(circle at 12px 6px,#fff4c4 2px,#ffbb5455 3px,transparent 11px),
+    radial-gradient(circle at 38px 11px,#ffe4da 2px,#ff795755 3px,transparent 10px),
+    radial-gradient(circle at 64px 6px,#d8fffb 2px,#5adabb55 3px,transparent 10px);
+  background-size:78px 18px;
+}
+[data-theme="winter"] :is(.msg,.members,.sidebar) .av { outline:1px solid #e8c182aa; outline-offset:2px; }
+.winter-snow { pointer-events:none; position:fixed; inset:0; overflow:hidden; z-index:4; }
+.winter-snow i { position:absolute; top:-8px; width:4px; height:4px; background:#fff; opacity:.42;
+  border-radius:50%; animation:finch-snow 14s linear infinite; }
+@keyframes finch-snow { to { transform:translate(32px,calc(100vh + 16px)); } }
+@media (prefers-reduced-motion: reduce) { .winter-snow { display:none; } }
+.recap-details { background:linear-gradient(130deg,#142740,#214d60); color:#f1f7ff; border-radius:14px; padding:20px; }
+.recap-details strong { font-size:22px; color:#ffda91; }

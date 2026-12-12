@@ -9,6 +9,7 @@ import { Button, Icon, pushToast } from '../ui';
 import { rowInfo } from './chat/chatFormat';
 import { Composer } from './chat/Composer';
 import { plural, t } from '../i18n';
+import { ChannelGallery } from './chat/ChannelGallery';
 import { SearchBox } from './chat/SearchBox';
 import { MessageItem } from './chat/MessageItem';
 import { MAX_WAVE_ITEMS, prefersReducedMotion } from '../ui/motion';
@@ -241,6 +242,7 @@ export function ChatArea() {
           <span class="t2 fs13 trunc grow channel-topic" title={activeChannel()?.topic ?? undefined}>{activeChannel()?.topic}</span>
         </Show>
         <Show when={!activeChannel()?.topic}><span class="grow" /></Show>
+        <Show when={activeChannel()?.id} keyed>{id => <ChannelGallery channelId={id} />}</Show>
         <SearchBox />
       </div>
 

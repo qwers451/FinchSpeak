@@ -1,3 +1,6 @@
+import './styles/winter.css';
+import { isSharing, watching } from './stores/screenState';
+import { myGameRunning } from './stores/overlayStore';
 import { FinchBird } from './ui/FinchBird';
 import { createEffect, createMemo, createSignal, onMount, onCleanup, Show } from 'solid-js';
 import { currentUser, setCurrentUser, resumeLastSession, resuming } from './stores/authStore';
@@ -99,6 +102,11 @@ export function App() {
   return (
     <div class="shell">
       <IconSprite />
+      <Show when={prefs().appearance.theme === 'winter' && prefs().appearance.snow && !prefs().appearance.reduceMotion && !isSharing() && !watching() && !myGameRunning()}>
+        <div class="winter-snow" aria-hidden="true">
+          {Array.from({ length: 22 }, (_, i) => <i style={{ left: (i * 37 % 100) + '%', 'animation-delay': -(i * 7 % 17) + 's', 'animation-duration': (12 + i % 8) + 's' }} />)}
+        </div>
+      </Show>
       <Titlebar />
       <ConnectionBanner />
       <Show when={eventsReady() && !resuming()} fallback={<Splash />}>

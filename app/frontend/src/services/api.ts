@@ -108,7 +108,7 @@ export const api = {
     const response = await fetch(`${browserServerUrl}/api/state`, { headers: { Authorization: `Bearer ${browserToken}` } });
     if (!response.ok) return null;
     const state: { features?: string[] } = await response.json();
-    return state.features ?? [];
+    return (state.features ?? []).filter((name) => ['member_activity', 'long_chat_messages'].includes(name));
   },
 
   memberActivity: async (period: ActivityPeriod): Promise<MemberActivitySummary[]> => {
@@ -156,12 +156,13 @@ export const api = {
     return resp.json();
   },
 
-  fetchChannelMessages: async (channelId: string, before?: number, limit?: number, beforeId?: string): Promise<MessageHistory> => {
+  fetchChannelMessages: async (channelId: string, before?: number, limit?: number, beforeId?: string, attachmentsOnly = false): Promise<MessageHistory> => {
     if (isTauri()) {
-      return invoke('fetch_channel_messages', { channelId, before, beforeId, limit });
+      return invoke('fetch_channel_messages', { channelId, before, beforeId, limit, attachmentsOnly });
     }
     let url = `${browserServerUrl}/api/channels/${channelId}/messages?limit=${limit || 50}`;
     if (before) url += `&before=${before}`;
+    if (attachmentsOnly) url += '&attachments_only=true';
     if (beforeId) url += `&before_id=${beforeId}`;
     const resp = await fetch(url, {
       headers: { Authorization: `Bearer ${browserToken}` },
@@ -545,9 +546,9 @@ export const api = {
     return { monitors: [], windows: [] };
   },
 
-  startScreenShare: async (kind: 'monitor' | 'window', id: number, withAudio = false, audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30): Promise<number | void> => {
+  startScreenShare: async (kind: 'monitor' | 'window', id: number, withAudio = false, audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps?: import('../types').ShareBitrate): Promise<number | void> => {
     if (isTauri()) {
-      return invoke('start_screen_share', { kind, id, withAudio, audioScope, fps });
+      return invoke('start_screen_share', { kind, id, withAudio, audioScope, fps, bitrateKbps });
     }
   },
 

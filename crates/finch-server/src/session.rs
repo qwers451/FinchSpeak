@@ -247,7 +247,7 @@ impl SessionManager {
 
     /// Register an authenticated user session.
     pub fn register_session(&self, session: ClientSession) {
-        self.member_activity.connected(session.peer_id, session.user_id, session.current_voice_channel.is_some());
+        self.member_activity.connected(session.peer_id, session.user_id, session.current_voice_channel);
         self.user_to_peer.insert(session.user_id, session.peer_id);
         self.sessions.insert(session.peer_id, session);
     }
@@ -336,7 +336,7 @@ impl SessionManager {
         let old_short = if let Some(mut session) = self.sessions.get_mut(&peer_id) {
             let old = session.current_voice_channel;
             session.current_voice_channel = Some(short_id);
-            self.member_activity.voice_changed(peer_id, true);
+            self.member_activity.voice_changed(peer_id, Some(short_id));
             old
         } else {
             None
@@ -365,7 +365,7 @@ impl SessionManager {
         {
             session.current_voice_channel = None;
             session.server_muted = false;
-            self.member_activity.voice_changed(peer_id, false);
+            self.member_activity.voice_changed(peer_id, None);
         }
 
         self.remove_peer_from_voice_room(peer_id, short_id);
@@ -383,7 +383,7 @@ impl SessionManager {
         for peer_id in participants {
             let info = self.sessions.get_mut(&peer_id).map(|mut session| {
                 session.current_voice_channel = None;
-                self.member_activity.voice_changed(peer_id, false);
+                self.member_activity.voice_changed(peer_id, None);
                 (session.user_id, std::mem::replace(&mut session.sharing_screen, false))
             });
             if let Some((user_id, was_sharing)) = info {

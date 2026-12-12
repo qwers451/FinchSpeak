@@ -88,3 +88,35 @@ it('shows actual download progress, blocks duplicate clicks and allows retry aft
   rejectDownload(new Error('Done'));
   await vi.waitFor(() => expect(button().disabled).toBe(false));
 });
+
+it('opens outside the chat, zooms, resets to actual size and skips files with arrow keys', async () => {
+  vi.spyOn(api, 'downloadFile').mockResolvedValue(jpeg());
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:zoom');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const items = [file('zoom1'), file('skip', { content_type: 'text/plain', filename: 'skip.txt' }), file('zoom2', { filename: 'next.jpg' })];
+  dispose = render(() => <Attachments attachments={items} />, host);
+  await vi.waitFor(() => expect(host.querySelector('img')).toBeTruthy());
+  host.querySelector<HTMLButtonElement>('.img-thumb')!.click();
+  await vi.waitFor(() => expect(document.querySelector('.img-viewer img')).toBeTruthy());
+  expect(host.querySelector('[role=dialog]')).toBeNull();
+  const image = document.querySelector<HTMLImageElement>('.img-viewer img')!;
+  Object.defineProperties(image, { naturalWidth: { value: 1600 }, naturalHeight: { value: 1000 } });
+  Object.defineProperties(image.parentElement!, { clientWidth: { value: 800 }, clientHeight: { value: 200 } });
+  image.dispatchEvent(new Event('load'));
+  expect(image.style.width).toBe('320px');
+  image.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  expect(parseFloat(image.style.width)).toBeGreaterThan(320);
+  image.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  expect(image.style.width).toBe('1600px');
+  const stage = image.parentElement!;
+  stage.setPointerCapture = vi.fn();
+  stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, clientX: 20 }));
+  stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: 920 }));
+  expect(image.style.transform).toBe('translate(400px, 0px)');
+  document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowRight' }));
+  await vi.waitFor(() => expect(document.querySelector('.img-viewer img')?.getAttribute('alt')).toBe('next.jpg'));
+  expect(document.querySelector('[aria-label="Download next.jpg"]')).toBeTruthy();
+  document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Escape' }));
+  expect(document.querySelector('.img-viewer')).toBeNull();
+});

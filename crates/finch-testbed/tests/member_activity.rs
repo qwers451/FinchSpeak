@@ -7,6 +7,10 @@ async fn ordinary_members_can_read_activity_for_other_users() -> anyhow::Result<
     let alice = TestClient::register(&server, "alice").await?;
     let bob = TestClient::register(&server, "bob").await?;
 
+    let recap = bob.api.member_activity("year").await?;
+    assert_eq!(recap.len(), 1);
+    assert_eq!(recap[0].user_id, bob.session.user_id.to_string());
+    assert!(recap[0].recap.is_some());
     let members = bob.api.member_activity("7").await?;
     assert!(members.iter().any(|entry| entry.user_id == alice.session.user_id.to_string()));
     assert!(matches!(

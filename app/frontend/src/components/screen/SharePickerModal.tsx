@@ -1,9 +1,9 @@
 import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { api } from '../../services/api';
 import { loadScreenSources, screenAudioSource, screenSources, startSharing } from '../../stores/screenStore';
-import type { MonitorSource, WindowSource } from '../../types';
+import type { MonitorSource, ShareBitrate, WindowSource } from '../../types';
 import { Button, Icon, Modal, Toggle } from '../../ui';
-import { t } from '../../i18n';
+import { formatBitrate, t } from '../../i18n';
 
 /** Windows names a monitor with a device path in front of DISPLAY1; people call it DISPLAY1. */
 export const monitorName = (name: string) => name.replace(/^\\\\\.\\/, '');
@@ -88,6 +88,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   const [error, setError] = createSignal<string | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [fps, setFps] = createSignal<30 | 60>(savedFps());
+  const [bitrate, setBitrate] = createSignal<ShareBitrate>();
   const chooseFps = (value: 30 | 60) => {
     setFps(value);
     try {
@@ -135,7 +136,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
     if (!choice || audio === undefined || starting()) return;
     setStarting(true);
     setError(null);
-    const failure = await startSharing(choice.kind, choice.id, audio, choice.label, choice.kind === 'window' && excludesSelf() ? audioScope() : 'system', fps());
+    const failure = await startSharing(choice.kind, choice.id, audio, choice.label, choice.kind === 'window' && excludesSelf() ? audioScope() : 'system', fps(), bitrate());
     setStarting(false);
     if (failure) setError(failure);
     else props.onClose();
@@ -218,6 +219,15 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
           <div class="tabs" role="group" aria-label={t('Frame rate')}>
             <button type="button" class={`tab${fps() === 30 ? ' on' : ''}`} aria-pressed={fps() === 30} onClick={() => chooseFps(30)}>30</button>
             <button type="button" class={`tab${fps() === 60 ? ' on' : ''}`} aria-pressed={fps() === 60} onClick={() => chooseFps(60)}>60</button>
+          </div>
+        </div>
+        <div class="setrow">
+          <strong class="fs13">{t('Target bitrate')}</strong>
+          <div class="tabs" role="group" aria-label={t('Target bitrate')}>
+            <For each={[undefined, 2000, 8000] as const}>{(rate) =>
+              <button type="button" class="tab" classList={{ on: bitrate() === rate }} aria-pressed={bitrate() === rate}
+                onClick={() => setBitrate(rate)}>{rate ? formatBitrate(rate) : t('Automatic')}</button>}
+            </For>
           </div>
         </div>
         <Show when={fps() === 60}>

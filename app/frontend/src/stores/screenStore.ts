@@ -1,5 +1,6 @@
 import { api } from '../services/api';
-import type { SessionEvents } from '../types';
+import type { SessionEvents, ShareBitrate } from '../types';
+import { setViewerStats } from './screenState';
 import { setAppError } from './notificationStore';
 import { t } from '../i18n';
 import { screenShareGeneration, setScreenShareGeneration, lastEndedScreenShareGeneration, setLastEndedScreenShareGeneration, endLocalScreenShare, screenShareEpoch, setScreenAudioSource, endedShare, isSharing, resetScreenState, setEndedShare, setIsSharing, setScreenSources, setSharingInfo, setShareStats, setWatching, sharingInfo, watching } from './screenState';
@@ -28,11 +29,11 @@ export function lastShareStartedAt(): number {
 }
 
 /** Start sharing; returns the reason when it did not work (the picker shows it), else `null`. */
-export async function startSharing(kind: 'monitor' | 'window', id: number, withAudio = false, label = '', audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30): Promise<string | null> {
+export async function startSharing(kind: 'monitor' | 'window', id: number, withAudio = false, label = '', audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps?: ShareBitrate): Promise<string | null> {
   const epoch = screenShareEpoch();
   setScreenAudioSource(null);
   try {
-    const generation = await api.startScreenShare(kind, id, withAudio, audioScope, fps);
+    const generation = await api.startScreenShare(kind, id, withAudio, audioScope, fps, bitrateKbps);
     if (screenShareEpoch() !== epoch || (typeof generation === 'number' && generation <= lastEndedScreenShareGeneration())) return t('Screen sharing stopped before it could start.');
     setScreenShareGeneration(typeof generation === 'number' ? generation : null);
     setIsSharing(true);
@@ -110,7 +111,10 @@ function showFpsFallback(fps: number) {
 }
 
 export const screenHandlers: Pick<{ [K in keyof SessionEvents]: (payload: SessionEvents[K]) => void },
-  'screen-share-started' | 'screen-share-stopped' | 'screen-share-ended' | 'screen-audio-failed' | 'screen-audio-source' | 'screen-share-stats' | 'screen-share-fps-fallback'> = {
+  'screen-share-started' | 'screen-share-stopped' | 'screen-share-ended' | 'screen-audio-failed' | 'screen-audio-source' | 'screen-share-stats' | 'screen-share-fps-fallback' | 'screen-viewer-stats'> = {
+  'screen-viewer-stats': (stats) => {
+    if (stats.peer_id === watching()?.peer_id) setViewerStats(stats);
+  },
   'screen-share-started': (data) => {
     markSharing(data.peer_id, true);
     // The share we watch restarted under a new peer id: it is not followed, watching ends.

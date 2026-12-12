@@ -58,15 +58,18 @@ pub async fn fetch_channel_messages(
     channel_id: String,
     before: Option<i64>,
     before_id: Option<String>,
+    attachments_only: Option<bool>,
     limit: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<MessagesHistoryDto, String> {
     let ch_uuid = Uuid::parse_str(&channel_id)
         .map_err(|e| format!("Invalid channel UUID: {}", e))?;
     let api = api_client(&state).await?;
-    let result = match before_id {
-        Some(id) => api.fetch_messages_page(ch_uuid, Some(parse_id(&id)?), limit.unwrap_or(50)).await,
-        None => api.fetch_messages(ch_uuid, before, limit.unwrap_or(50)).await,
+    let result = if before_id.is_some() || attachments_only == Some(true) {
+        let cursor = before_id.as_deref().map(parse_id).transpose()?;
+        api.fetch_history_page(ch_uuid, cursor, limit.unwrap_or(50), attachments_only.unwrap_or(false)).await
+    } else {
+        api.fetch_messages(ch_uuid, before, limit.unwrap_or(50)).await
     };
     result.map_err(|e| format!("Failed to fetch messages: {}", e))
 }
