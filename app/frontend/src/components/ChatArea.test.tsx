@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
 import { setCurrentUser } from '../stores/authStore';
 import { setUnread, resetActivity } from '../stores/activityStore';
-import { handleIncomingMessage, messages, replyingTo, sendMessage, setActiveChannel, setChatLoading, setMessages, setReplyingTo } from '../stores/chatStore';
+import { handleReactionChanged, handleIncomingMessage, messages, replyingTo, sendMessage, setActiveChannel, setChatLoading, setMessages, setReplyingTo } from '../stores/chatStore';
 import { setPendingFiles } from '../stores/attachmentStore';
 import { resetDraftCache } from '../stores/drafts';
 import { DEFAULT_PREFS, setPrefs } from '../stores/settingsStore';
@@ -255,6 +255,25 @@ it('an unsent message shows Not sent with Retry and Delete', async () => {
   Array.from(host.querySelectorAll('.msg.failed button')).find((b) => b.textContent === 'Retry')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   await flush();
   expect(send).toHaveBeenCalledWith('c1', 'Did anyone see the patch notes?', [], 'x', undefined);
+});
+
+it('lights the garland only when three different people react live', async () => {
+  vi.useFakeTimers();
+  setMessages([msg('a', bob, 0, { reactions: [{ emoji: '🎄', user_ids: ['me', 'bob'] }] }),
+    msg('b', bob, 1, { reactions: [{ emoji: '🎄', user_ids: ['me', 'bob', 'dave'] }] })]);
+  const host = mount();
+  const lights = () => host.querySelectorAll('.reaction-garland');
+  const react = (user_id: string) => handleReactionChanged({ message_id: 'a', user_id, emoji: '🎄', added: true });
+  expect(lights()).toHaveLength(0);
+  react('me');
+  expect(lights()).toHaveLength(0);
+  react('dave');
+  expect(lights()).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(800);
+  react('fourth');
+  await vi.advanceTimersByTimeAsync(500);
+  expect(lights()).toHaveLength(0);
+  vi.useRealTimers();
 });
 
 it('reaction chips show who reacted, mark mine, and toggle on click', async () => {
@@ -718,6 +737,20 @@ it('a picture that loads late keeps a reader at the bottom there, but leaves a r
   height = 1800;
   img.dispatchEvent(new Event('load'));
   expect(list.scrollTop).toBe(100);
+});
+
+it('caps an automatic gallery scan and resumes on request', async () => {
+  let index = 0;
+  const page = vi.spyOn(api, 'fetchChannelMessages').mockImplementation(async () => ({
+    channel_id: 'c1', messages: [msg(String(++index), bob, 10)], has_more: index < 8,
+  }));
+  button(mount(), 'Channel attachments').click();
+  await flush();
+  expect(page).toHaveBeenCalledTimes(3);
+  const more = [...document.querySelectorAll('button')].find(item => item.textContent === 'Load more')!;
+  more.click();
+  await flush();
+  expect(page).toHaveBeenCalledTimes(6);
 });
 
 it('finds older channel files by author without changing chat history', async () => {

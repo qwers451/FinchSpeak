@@ -1,3 +1,4 @@
+import { resetAttachments } from './attachmentStore';
 import { createSignal } from 'solid-js';
 import type { Channel, Message, IncomingMessage } from '../types';
 import { api } from '../services/api';
@@ -48,6 +49,7 @@ function chronological(items: Message[]) {
 }
 
 export function resetChatState() {
+  resetAttachments();
   historyRequest++;
   receivedMessageIds.clear();
   setActiveChannel(null);

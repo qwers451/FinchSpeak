@@ -9,12 +9,14 @@ import { Attachments, FileChip } from './AttachmentView';
 import { dayLabel, clock } from './chatFormat';
 
 const PAGE = 36;
+const SCAN_PAGES = 3;
 
 function Gallery(props: { channelId: string; onClose: () => void }) {
   const [images, setImages] = createSignal(true);
   const [query, setQuery] = createSignal('');
   const [history, setHistory] = createSignal<{ file: AttachmentInfo; message: HistoryMessage; text: string }[]>([]);
   const [limit, setLimit] = createSignal(PAGE);
+  const [pagesLeft, setPagesLeft] = createSignal(SCAN_PAGES);
   const [more, setMore] = createSignal(true);
   const [failed, setFailed] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
@@ -34,6 +36,7 @@ function Gallery(props: { channelId: string; onClose: () => void }) {
       const page = await api.fetchChannelMessages(props.channelId, undefined, 100, cursor, true);
       if (closed) return;
       if (page.channel_id !== props.channelId) { setFailed(true); return; }
+      setPagesLeft(left => left - 1);
       const oldest = page.messages[0]?.id;
       setMore(Boolean(page.has_more && oldest && oldest !== cursor));
       cursor = oldest;
@@ -50,7 +53,7 @@ function Gallery(props: { channelId: string; onClose: () => void }) {
   }
   // Old servers ignore attachments_only. Continue through pages without attachments too.
   createEffect(() => {
-    if (!busy() && !failed() && more() && results().length < limit()) void load();
+    if (!busy() && !failed() && more() && pagesLeft() > 0 && results().length < limit()) void load();
   });
   let list!: HTMLDivElement;
   function reset() {
@@ -87,7 +90,7 @@ function Gallery(props: { channelId: string; onClose: () => void }) {
             <Show when={busy()}><span class="spin mini" />{t('Searching…')}</Show>
             <Show when={failed()}>{t('Search failed')}<Button size="sm" onClick={() => setFailed(false)}>{t('Retry')}</Button></Show>
             <Show when={!busy() && !failed() && (more() || results().length > limit())}>
-              <Button variant="secondary" onClick={() => setLimit(n => n + PAGE)}>{t('Load more')}</Button>
+              <Button variant="secondary" onClick={() => { setPagesLeft(SCAN_PAGES); setLimit(n => n + PAGE); }}>{t('Load more')}</Button>
             </Show>
             <Show when={!failed() && !more() && !results().length}>{t('Nothing found.')}</Show>
           </div>

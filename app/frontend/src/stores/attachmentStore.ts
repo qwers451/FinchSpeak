@@ -90,11 +90,23 @@ export function takePending(): string[] {
 
 const THUMB_CACHE_LIMIT = 100;
 const previews = new Map<string, Promise<string>>();
+let session = 0;
+
+/** Drop private object URLs and invalidate in-flight deliveries on logout/server switch. */
+export function resetAttachments() {
+  session++;
+  setPendingFiles([]);
+  setDownloads({});
+  for (const loading of previews.values()) {
+    void loading.then(url => URL.revokeObjectURL(url)).catch(() => {});
+  }
+  previews.clear();
+}
 
 function remember(cache: Map<string, Promise<string>>, key: string, load: () => Promise<string>): Promise<string> {
   const known = cache.get(key);
   if (known) return known;
-  const loading = load().catch((error) => { cache.delete(key); throw error; });
+  const loading = load().catch((error) => { if (cache.get(key) === loading) cache.delete(key); throw error; });
   cache.set(key, loading);
   if (cache.size > THUMB_CACHE_LIMIT) {
     const oldest = cache.keys().next().value;
@@ -139,13 +151,15 @@ export const attachmentDownload = (id: string): DownloadProgress | undefined => 
 /** Fetch an attachment (with our login) and hand it to the browser as a download. */
 export async function downloadAttachment(attachment: AttachmentInfo) {
   if (attachmentDownload(attachment.id)) return;
+  const started = session;
   let active = true;
   const update = (progress: DownloadProgress) => {
-    if (active) setDownloads((current) => ({ ...current, [attachment.id]: progress }));
+    if (active && started === session) setDownloads((current) => ({ ...current, [attachment.id]: progress }));
   };
   update({ received: 0, total: null });
   try {
     const bytes = await api.downloadFile(attachment.id, update);
+    if (started !== session) return;
     const url = URL.createObjectURL(new Blob([bytes], { type: attachment.content_type }));
     const link = document.createElement('a');
     link.href = url;
@@ -153,10 +167,10 @@ export async function downloadAttachment(attachment: AttachmentInfo) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   } catch (err) {
-    setAppError(t('Download failed: {error}', { error: describeError(err) }));
+    if (started === session) setAppError(t('Download failed: {error}', { error: describeError(err) }));
   } finally {
     active = false;
-    setDownloads((current) => {
+    if (started === session) setDownloads((current) => {
       const next = { ...current };
       delete next[attachment.id];
       return next;

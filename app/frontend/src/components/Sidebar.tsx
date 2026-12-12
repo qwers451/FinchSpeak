@@ -1,3 +1,4 @@
+import { WinterEntry } from './WinterEntry';
 import { createSignal, For, Show } from 'solid-js';
 import { moveVoice, setAdminOpen } from '../stores/adminStore';
 import { markRead, unread } from '../stores/activityStore';
@@ -125,7 +126,7 @@ export function ChannelDialogs(props: { dialog: ChannelDialog; onClose: () => vo
   );
 }
 
-export function Sidebar(props: { onOpenActivity?: () => void }) {
+export function Sidebar(props: { onOpenTree?: () => void; onOpenActivity?: () => void }) {
   const [dragged, setDragged] = createSignal<VoiceDrag | null>(null);
   const [dropChannel, setDropChannel] = createSignal<string | null>(null);
   const dragStart = (event: DragEvent, participant: VoiceParticipant) => {
@@ -171,6 +172,7 @@ export function Sidebar(props: { onOpenActivity?: () => void }) {
       </div>
 
       <nav class="nav">
+          <Show when={props.onOpenTree}>{(open) => <WinterEntry open={open()} />}</Show>
         <Show when={props.onOpenActivity}>
           <Button size="sm" variant="ghost" icon="clock" class="member-activity-entry" onClick={props.onOpenActivity}>
             {t('Server activity')}

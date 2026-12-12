@@ -14,4 +14,4 @@ it('every session handler is a function when the app entry is loaded first', asy
   for (const [event, handler] of Object.entries(sessionHandlers)) {
     expect(typeof handler, `handler for "${event}"`).toBe('function');
   }
-});
+}, 20000); // Cold transformation of the entire application can take over 5s on CI.

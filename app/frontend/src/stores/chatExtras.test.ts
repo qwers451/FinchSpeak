@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
 import { appError, setAppError } from './notificationStore';
-import { activeChannel, deleteMessage, editMessage, messages, setActiveChannel, setMessages, toggleReaction } from './chatStore';
+import { resetChatState, activeChannel, deleteMessage, editMessage, messages, setActiveChannel, setMessages, toggleReaction } from './chatStore';
 import { clearTyping, markRead, mentions, noteIncoming, noteTyping, notifyTyping, resetActivity, typingNames, unread } from './activityStore';
 import { setCurrentUser } from './authStore';
 import { sessionHandlers, knownUsers, setKnownUsers } from './sessionStore';
@@ -213,5 +213,9 @@ it('a preview is fetched once and then served from the cache', async () => {
   expect(await thumbUrl(info)).toBe('blob:thumb');
   expect(await thumbUrl(info)).toBe('blob:thumb');
   expect(fetchThumb).toHaveBeenCalledTimes(1);
+  resetChatState();
+  await thumbUrl(info);
+  expect(fetchThumb).toHaveBeenCalledTimes(2);
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:thumb');
   vi.unstubAllGlobals();
 });

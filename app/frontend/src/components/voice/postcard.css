@@ -1,0 +1,8 @@
+.postcard { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.postcard canvas { display: block; width: 100%; aspect-ratio: 14 / 9; background: #102238; border-radius: 12px; }
+.postcard-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.postcard-actions select { flex: 1 1 200px; min-width: 0; }
+.postcard-actions > :first-child { margin-right: auto; }
+@container (max-width: 760px) {
+  .postcard-entry .btn-content > span { display: none; }
+}

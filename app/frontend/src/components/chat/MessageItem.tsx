@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
+import { createEffect, onCleanup, createMemo, createSignal, For, Show } from 'solid-js';
 import { currentUser } from '../../stores/authStore';
 import { deleteMessage, discardFailed, editMessage, editRequest, messageOverLimit, messages, retryMessage, setEditRequest, toggleReaction } from '../../stores/chatStore';
 import { isMentioned } from '../../stores/activityStore';
@@ -40,6 +40,23 @@ export function MessageItem(props: Props) {
 
   const me = () => currentUser();
   const msg = () => props.message;
+  const [garland, setGarland] = createSignal(false);
+  const lit = createMemo(() => {
+    const ids = msg().reactions?.find(item => item.emoji === '🎄')?.user_ids;
+    return !!ids && ids.length >= 3 && new Set(ids).size >= 3;
+  });
+  let wasLit = lit();
+  let extinguish: ReturnType<typeof setTimeout>;
+  createEffect(() => {
+    const now = lit();
+    if (now && !wasLit && !document.hidden) {
+      clearTimeout(extinguish);
+      setGarland(true);
+      extinguish = setTimeout(() => setGarland(false), 1200);
+    }
+    wasLit = now;
+  });
+  onCleanup(() => clearTimeout(extinguish));
   const mine = () => msg().author_id === me()?.id;
   const stored = () => !msg().state;
   const canDelete = () => stored() && (mine() || me()?.role === 'admin' || me()?.role === 'moderator');
@@ -93,6 +110,18 @@ export function MessageItem(props: Props) {
       style={{ '--i': String(props.enter ?? 0) }}
       ref={row}
     >
+      <Show when={garland()}>
+        <svg class="reaction-garland" aria-hidden="true" viewBox="0 0 216 27">
+          <path d="M2 3Q55 27 108 3Q161 27 214 3" fill="none" stroke="#688f79" stroke-width="1.5" />
+          {[12,35,59,84,108,132,157,181,204].map((x,i) => (
+            <g transform={`translate(${x} ${[7,13,15,11,3,11,15,13,7][i]})`}>
+              <path d="M0 0v5" stroke="#688f79" stroke-width="2" />
+              <ellipse cx="0" cy="7" rx="3" ry="4" fill={['#ffd674','#7ae1ce','#ff8876'][i%3]} />
+              <circle cx="-1" cy="6" r="1.1" fill="#fff9db" />
+            </g>
+          ))}
+        </svg>
+      </Show>
       <Show when={!props.compact} fallback={<span class="msg-gutter" />}>
         <Avatar name={msg().author_name} id={msg().author_id} src={author()?.avatar_url} />
       </Show>

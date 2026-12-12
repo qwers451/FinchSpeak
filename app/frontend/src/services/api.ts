@@ -1,7 +1,7 @@
 import { Channel as IpcChannel, invoke } from '@tauri-apps/api/core';
 import { disable, enable, isEnabled } from '@tauri-apps/plugin-autostart';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { ActivityPeriod, MemberActivitySummary } from '../types';
+import type { ActivityPeriod, MemberActivitySummary, WinterTreeState } from '../types';
 import type { Notice, AuditEntry, DeviceSession, Role, SearchHit, ServerHealth, ServerOverview,UserStatus, AdminUser, Channel, IncomingMessage, Invite, MessageHistory, ScreenSources, User, AudioDevices, VoiceSettings, VoiceParticipant, SessionEvents, SessionSnapshot, MusicCommand, MusicEvents, MusicTrack, SoundInfo, AttachmentInfo, VoiceNote } from '../types';
 
 const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -12,7 +12,19 @@ let browserUser: User | null = null;
 
 export type DownloadProgress = { received: number; total: number | null };
 
+async function browserTree(style?: string): Promise<WinterTreeState> {
+  const response = await fetch(`${browserServerUrl}/api/winter-tree`, {
+    method: style === undefined ? 'GET' : 'POST',
+    headers: { Authorization: `Bearer ${browserToken}`, 'Content-Type': 'application/json' },
+    body: style === undefined ? undefined : JSON.stringify({ style }),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
 export const api = {
+  winterTree: (): Promise<WinterTreeState> => isTauri() ? invoke('winter_tree') : browserTree(),
+  decorateTree: (style: string): Promise<WinterTreeState> => isTauri() ? invoke('decorate_tree', { style }) : browserTree(style),
   setActivitySharing: async (sessionGeneration: number, peerId: number, enabled: boolean, revision: number): Promise<void> => {
     if (isTauri()) await invoke('set_activity_sharing', { sessionGeneration, peerId, enabled, revision });
   },
@@ -108,7 +120,7 @@ export const api = {
     const response = await fetch(`${browserServerUrl}/api/state`, { headers: { Authorization: `Bearer ${browserToken}` } });
     if (!response.ok) return null;
     const state: { features?: string[] } = await response.json();
-    return (state.features ?? []).filter((name) => ['member_activity', 'long_chat_messages'].includes(name));
+    return (state.features ?? []).filter((name) => ['member_activity', 'long_chat_messages', 'winter_tree'].includes(name));
   },
 
   memberActivity: async (period: ActivityPeriod): Promise<MemberActivitySummary[]> => {

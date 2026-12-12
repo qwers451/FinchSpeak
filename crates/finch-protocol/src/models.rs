@@ -4,6 +4,21 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WinterTreeState {
+    pub season: i64,
+    pub today: i64,
+    pub ornaments: Vec<WinterOrnament>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WinterOrnament {
+    pub user_id: String,
+    pub display_name: String,
+    pub day: i64,
+    pub style: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemberActivitySummary {
     pub user_id: String,
     pub username: String,

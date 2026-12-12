@@ -716,3 +716,44 @@ async fn twenty_first_sign_in_from_one_address_is_429_with_retry_after() -> anyh
     assert!((1..=601).contains(&seconds), "got {seconds}");
     Ok(())
 }
+
+#[tokio::test]
+async fn winter_tree_shares_one_ornament_per_member_and_day() -> anyhow::Result<()> {
+    let pool = init_db("sqlite::memory:").await?;
+    let app = create_router(pool.clone(), open_registration(), finch_server::session::SessionManager::new());
+    let path = "/api/winter-tree";
+    let decorate = |token: &str, style: &str| {
+        let request = Request::builder().method("POST").uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"style":style}).to_string())).unwrap();
+        app.clone().oneshot(request)
+    };
+    assert_eq!(call(&app, "GET", path, "invalid").await?.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(decorate("invalid", "star").await?.status(), StatusCode::UNAUTHORIZED);
+    let (admin, _) = register_named(&app, "admin", "admin_pass_1").await?;
+    let (alice, id) = register_named(&app, "alice", "alice_pass_1").await?;
+    let (_, state) = call(&app, "GET", "/api/state", &admin).await?;
+    assert!(state["features"].as_array().unwrap().contains(&json!("winter_tree")));
+    assert_eq!(decorate(&alice, "unknown").await?.status(), StatusCode::BAD_REQUEST);
+    let (a, b) = tokio::join!(decorate(&alice, "bell"), decorate(&alice, "bell"));
+    for response in [a?, b?] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(value["ornaments"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(decorate(&alice, "star").await?.status(), StatusCode::OK);
+    let (_, tree) = call(&app, "GET", path, &admin).await?;
+    let today: i64 = sqlx::query_scalar("SELECT unixepoch()/86400").fetch_one(&pool).await?;
+    assert_eq!(tree["today"], today);
+    assert_eq!(tree["ornaments"], json!([{"user_id":id,"display_name":"alice","day":today,"style":"bell"}]));
+    assert_eq!(decorate(&admin, "star").await?.status(), StatusCode::OK);
+    assert_eq!(call(&app, "GET", path, &alice).await?.1["ornaments"].as_array().unwrap().len(), 2);
+    sqlx::query("UPDATE users SET banned_at=1 WHERE id=?").bind(&id).execute(&pool).await?;
+    assert_eq!(call(&app, "GET", path, &alice).await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(decorate(&alice, "gold").await?.status(), StatusCode::FORBIDDEN);
+    let (_, filtered) = call(&app, "GET", path, &admin).await?;
+    assert_eq!(filtered["ornaments"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["ornaments"][0]["style"], "star");
+    Ok(())
+}

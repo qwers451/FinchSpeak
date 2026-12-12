@@ -271,6 +271,8 @@ pub fn run() {
             commands::chat::download_file,
             commands::chat::download_file_with_progress,
             commands::chat::member_activity,
+            commands::chat::winter_tree,
+            commands::chat::decorate_tree,
             commands::chat::edit_message,
             commands::chat::delete_message,
             commands::chat::set_reaction,

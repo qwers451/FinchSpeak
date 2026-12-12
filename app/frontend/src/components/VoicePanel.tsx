@@ -12,6 +12,7 @@ import { musicAvailable, musicPosition, musicState, setMusicPanelOpen } from '..
 import { SharePickerModal } from './screen/SharePickerModal';
 import { SharerPill } from './screen/SharerPill';
 import { EndedPanel, ViewerPanel } from './screen/ViewerPanel';
+import { Postcard } from './voice/Postcard';
 import { Dock } from './voice/Dock';
 import { LiveCard } from './voice/LiveCard';
 import { isMeParticipant, ParticipantTile, RowActions } from './voice/ParticipantTile';
@@ -57,6 +58,7 @@ export function VoicePanel() {
         <h3 class="room-title" title={activeVoiceChannel()?.name}>{activeVoiceChannel()?.name ?? t('Voice room')}</h3>
         <span class="tag violet">{t('{count} in room', { count: voiceParticipants().length })}</span>
         <span class="grow" />
+        <Postcard />
         <Show when={serverFeatures().includes('flock')}>
           <Button size="sm" variant="ghost" icon="vol" disabled={otherRooms().length === 0} onClick={(event) => openFlockMenu(event.currentTarget)}>
             {t('Call everyone along')}

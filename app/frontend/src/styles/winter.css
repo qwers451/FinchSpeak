@@ -20,4 +20,14 @@ html[data-theme="winter"] {
 @keyframes finch-snow { to { transform:translate(32px,calc(100vh + 16px)); } }
 @media (prefers-reduced-motion: reduce) { .winter-snow { display:none; } }
 .recap-details { background:linear-gradient(130deg,#142740,#214d60); color:#f1f7ff; border-radius:14px; padding:20px; }
+.winter-entry .btn-content { gap:8px; }
+.reaction-garland { position:absolute; pointer-events:none; top:-11px; left:clamp(72px, 30%, 240px);
+  width:min(216px, 55%); z-index:2; animation:garland-light 1200ms ease-out both; }
+@keyframes garland-light {
+  0% { opacity:0; transform:translateY(-3px); }
+  14%,75% { opacity:1; transform:none; }
+  100% { opacity:0; }
+}
+[data-reduce-motion="true"] .reaction-garland { animation:none; }
+@media (prefers-reduced-motion: reduce) { .reaction-garland { animation:none; } }
 .recap-details strong { font-size:22px; color:#ffda91; }

@@ -3,7 +3,7 @@
 use finch_client_core::api::ApiClient;
 pub use finch_client_core::api::{ChannelInfoDto, MessagesHistoryDto};
 use finch_protocol::messages::ClientMessage;
-use finch_protocol::models::{AttachmentInfo, MemberActivitySummary, UserStatus};
+use finch_protocol::models::{AttachmentInfo, MemberActivitySummary, UserStatus, WinterTreeState};
 use tauri::State;
 use tracing::info;
 use uuid::Uuid;
@@ -203,6 +203,16 @@ pub async fn download_file_with_progress(
 
 fn parse_id(id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(id).map_err(|e| format!("Invalid id: {}", e))
+}
+
+#[tauri::command]
+pub async fn winter_tree(state: State<'_, AppState>) -> Result<WinterTreeState, String> {
+    api_client(&state).await?.winter_tree().await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn decorate_tree(style: String, state: State<'_, AppState>) -> Result<WinterTreeState, String> {
+    api_client(&state).await?.decorate_tree(&style).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]

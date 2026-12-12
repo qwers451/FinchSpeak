@@ -1,3 +1,4 @@
+import { WinterEntry } from '../WinterEntry';
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { setAdminOpen } from '../../stores/adminStore';
 import { markRead, unread } from '../../stores/activityStore';
@@ -71,7 +72,7 @@ function HouseRow(props: { channel: Channel; onDialog: (dialog: ChannelDialog) =
  * on the wire. The rest of the window is a full-size chat or room. Colours come from the theme, so every theme and the
  * custom designs apply here too.
  */
-export function TreeView(props: { onOpenActivity?: () => void }) {
+export function TreeView(props: { onOpenTree?: () => void; onOpenActivity?: () => void }) {
   const [dialog, setDialog] = createSignal<ChannelDialog>(null);
   const nests = createMemo(() => channels().filter((channel) => channel.channel_type === 'voice'));
   const houses = createMemo(() => channels().filter((channel) => channel.channel_type === 'text'));
@@ -106,6 +107,7 @@ export function TreeView(props: { onOpenActivity?: () => void }) {
         </header>
 
         <div class="tree-scroll">
+          <Show when={props.onOpenTree}>{(open) => <WinterEntry open={open()} />}</Show>
           <span class="sec-label tree-sec">{t('Nests')}</span>
           <div class="tree-trunk">
             <For each={nests()} fallback={<div class="nempty">{t('No nests yet')}</div>}>

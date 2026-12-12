@@ -9,6 +9,7 @@ pub mod files;
 pub mod health;
 pub mod invites;
 mod member_activity;
+mod winter_tree;
 pub mod messages;
 pub mod music;
 pub mod search;
@@ -110,6 +111,7 @@ pub fn create_router(pool: SqlitePool, mut config: ServerConfig, sessions: Sessi
         .route("/api/users/{id}/join-sound", get(join_sounds::download_handler))
         .route("/api/state", get(state::state_handler))
         .route("/api/activity", get(member_activity::summary))
+        .route("/api/winter-tree", get(winter_tree::get).post(winter_tree::decorate))
         .route("/api/music/tracks", get(music::library).post(music::upload).layer(DefaultBodyLimit::max(music_upload_limit)))
         .route("/api/music/tracks/{id}/file", get(music::download))
         .route("/api/music/tracks/{id}", axum::routing::delete(music::delete))

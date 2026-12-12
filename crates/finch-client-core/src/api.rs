@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use finch_protocol::models::{AttachmentInfo, HistoryMessage, MemberActivitySummary, MusicTrack, ServerState, SoundInfo};
+use finch_protocol::models::{AttachmentInfo, HistoryMessage, MemberActivitySummary, MusicTrack, ServerState, SoundInfo, WinterTreeState};
 use reqwest::multipart::{Form, Part};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -759,6 +759,17 @@ impl ApiClient {
     async fn file_response(&self, id: Uuid) -> Result<reqwest::Response, ClientError> {
         let req = self.authorized(self.http.get(self.url(&format!("/api/files/{id}"))));
         check_status(self.send(req).await?).await
+    }
+
+    pub async fn winter_tree(&self) -> Result<WinterTreeState, ClientError> {
+        let req = self.authorized(self.http.get(self.url("/api/winter-tree")));
+        parse_json(self.send(req).await?).await
+    }
+
+    pub async fn decorate_tree(&self, style: &str) -> Result<WinterTreeState, ClientError> {
+        let req = self.authorized(self.http.post(self.url("/api/winter-tree")))
+            .json(&serde_json::json!({ "style": style }));
+        parse_json(self.send(req).await?).await
     }
 
     pub async fn member_activity(&self, period: &str) -> Result<Vec<MemberActivitySummary>, ClientError> {
