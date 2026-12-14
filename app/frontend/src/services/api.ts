@@ -502,8 +502,8 @@ export const api = {
     if (isTauri()) return invoke('backup_now');
   },
 
-  moderateVoice: async (userId: string, action: 'kick' | 'mute' | 'unmute'): Promise<void> => {
-    if (isTauri()) return invoke('moderate_voice', { userId, action });
+  moderateVoice: async (userId: string, action: 'kick' | 'mute' | 'unmute', peerId: number): Promise<void> => {
+    if (isTauri()) return invoke('moderate_voice', { userId, action, peerId });
   },
 
   moveVoice: async (userId: string, peerId: number, channelId: string): Promise<void> => {
@@ -558,10 +558,14 @@ export const api = {
     return { monitors: [], windows: [] };
   },
 
-  startScreenShare: async (kind: 'monitor' | 'window', id: number, withAudio = false, audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps?: import('../types').ShareBitrate): Promise<number | void> => {
+  startScreenShare: async (kind: 'monitor' | 'window', id: number, withAudio = false, audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps: import('../types').ShareBitrate | undefined, attemptId: number, expectedSession: number | null): Promise<number | void> => {
     if (isTauri()) {
-      return invoke('start_screen_share', { kind, id, withAudio, audioScope, fps, bitrateKbps });
+      return invoke('start_screen_share', { kind, id, withAudio, audioScope, fps, bitrateKbps, attemptId, expectedSession });
     }
+  },
+
+  cancelScreenShare: async (attemptId: number): Promise<void> => {
+    if (isTauri()) await invoke('cancel_screen_share', { attemptId });
   },
 
   stopScreenShare: async (): Promise<void> => {

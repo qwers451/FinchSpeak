@@ -350,12 +350,14 @@ pub enum ServerMessage {
     Pong {
         timestamp: u64,
     },
+    RoleChanged { user_id: Uuid, role: String },
 }
 
 impl ServerMessage {
     /// Control variants introduced after legacy clients must be filtered before delivery.
     pub fn minimum_client_level(&self) -> u16 {
         match self {
+            Self::RoleChanged { .. } => crate::CLIENT_LEVEL_1_8_3,
             Self::ActivityChanged { .. } | Self::MusicState { .. } => crate::CLIENT_LEVEL_1_5,
             Self::FlockCall { .. } | Self::SoundPlayed { .. } => crate::CLIENT_LEVEL_1_7,
             _ => 0,

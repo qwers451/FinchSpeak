@@ -1,6 +1,7 @@
 //! Text messaging and channel commands.
 
-use finch_client_core::api::ApiClient;
+use finch_client_core::api::{ApiClient, UserDto};
+use std::sync::atomic::Ordering;
 pub use finch_client_core::api::{ChannelInfoDto, MessagesHistoryDto};
 use finch_protocol::messages::ClientMessage;
 use finch_protocol::models::{AttachmentInfo, MemberActivitySummary, UserStatus, WinterTreeState};
@@ -246,10 +247,56 @@ pub async fn send_typing(channel_id: String, state: State<'_, AppState>) -> Resu
     tx.send(ClientMessage::Typing { channel_id }).await.map_err(|e| e.to_string())
 }
 
+struct ProfileOwner {
+    id: String,
+    generation: u64,
+}
+
+impl ProfileOwner {
+    async fn capture(state: &AppState) -> Result<(Self, ApiClient), String> {
+        let generation = state.session_generation.load(Ordering::SeqCst);
+        let id = state.current_user.read().await.as_ref()
+            .map(|me| me.id.clone()).ok_or("Not authenticated")?;
+        let api = api_client(state).await?;
+        if generation != state.session_generation.load(Ordering::SeqCst) {
+            return Err("Session changed".into());
+        }
+        Ok((Self { id, generation }, api))
+    }
+
+    async fn apply(&self, state: &AppState, update: impl FnOnce(&mut UserDto)) {
+        if let Some(me) = state.current_user.write().await.as_mut()
+            && me.id == self.id && state.session_generation.load(Ordering::SeqCst) == self.generation {
+            update(me);
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stale_profile_writes_cannot_cross_accounts_or_logins() {
+    let state = AppState::new();
+    *state.current_user.write().await = Some(UserDto {
+        id: "bob".into(), username: "bob".into(), display_name: "Bob".into(),
+        role: "member".into(), avatar_url: None,
+    });
+    state.session_generation.store(2, Ordering::SeqCst);
+    for (id, generation) in [("alice", 2), ("bob", 1)] {
+        let owner = ProfileOwner { id: id.into(), generation };
+        owner.apply(&state, |user| user.display_name = "stale".into()).await;
+        assert_eq!(state.current_user.read().await.as_ref().unwrap().display_name, "Bob");
+    }
+    let current = ProfileOwner { id: "bob".into(), generation: 2 };
+    current.apply(&state, |user| user.display_name = "new".into()).await;
+    assert_eq!(state.current_user.read().await.as_ref().unwrap().display_name, "new");
+}
+
 #[tauri::command]
-pub async fn update_profile(display_name: String, state: State<'_, AppState>) -> Result<finch_client_core::api::UserDto, String> {
-    let user = api_client(&state).await?.update_profile(&display_name).await.map_err(|e| e.to_string())?;
-    *state.current_user.write().await = Some(user.clone());
+pub async fn update_profile(display_name: String, state: State<'_, AppState>) -> Result<UserDto, String> {
+    let (owner, api) = ProfileOwner::capture(&state).await?;
+    let user = api.update_profile(&display_name).await.map_err(|e| e.to_string())?;
+    if user.id != owner.id { return Err("Session changed".into()); }
+    owner.apply(&state, |me| me.display_name.clone_from(&user.display_name)).await;
     Ok(user)
 }
 
@@ -264,20 +311,19 @@ pub async fn change_password(current_password: String, new_password: String, sta
 
 #[tauri::command]
 pub async fn upload_avatar(data: Vec<u8>, content_type: String, state: State<'_, AppState>) -> Result<finch_client_core::api::UserDto, String> {
-    let user = api_client(&state).await?.upload_avatar(data, &content_type).await.map_err(|e| e.to_string())?;
+    let (owner, api) = ProfileOwner::capture(&state).await?;
+    let user = api.upload_avatar(data, &content_type).await.map_err(|e| e.to_string())?;
+    if user.id != owner.id { return Err("Session changed".into()); }
     // Keep the signed-in user the app remembers in step with the server.
-    if let Some(me) = state.current_user.write().await.as_mut() {
-        me.avatar_url = user.avatar_url.clone();
-    }
+    owner.apply(&state, |me| me.avatar_url.clone_from(&user.avatar_url)).await;
     Ok(user)
 }
 
 #[tauri::command]
 pub async fn remove_avatar(state: State<'_, AppState>) -> Result<(), String> {
-    api_client(&state).await?.delete_avatar().await.map_err(|e| e.to_string())?;
-    if let Some(me) = state.current_user.write().await.as_mut() {
-        me.avatar_url = None;
-    }
+    let (owner, api) = ProfileOwner::capture(&state).await?;
+    api.delete_avatar().await.map_err(|e| e.to_string())?;
+    owner.apply(&state, |me| me.avatar_url = None).await;
     Ok(())
 }
 

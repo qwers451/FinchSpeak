@@ -12,6 +12,8 @@ pub const CLIENT_LEVEL_1_5: u16 = 150;
 
 /// First client release with soundboard, voice messages, flock calls and the health panel.
 pub const CLIENT_LEVEL_1_7: u16 = 170;
+/// Live role updates and precise peer selection.
+pub const CLIENT_LEVEL_1_8_3: u16 = 183;
 pub mod e2ee;
 pub mod media;
 pub mod messages;

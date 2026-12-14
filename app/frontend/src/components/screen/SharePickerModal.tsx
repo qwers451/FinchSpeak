@@ -98,20 +98,38 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
     }
   };
 
+  let pending: AbortController | undefined;
+  let request = 0;
+  const cancel = () => {
+    pending?.abort();
+    pending = undefined;
+    setStarting(false);
+    request++;
+  };
+  const close = () => { cancel(); props.onClose(); };
+  const selectTab = (next: Picked['kind']) => {
+    if (next === tab()) return;
+    setPicked(null);
+    setTab(next);
+  };
+  const selection = () => {
+    const choice = picked();
+    if (!choice || choice.kind !== tab()) return null;
+    const list = choice.kind === 'monitor' ? screenSources().monitors : screenSources().windows;
+    return list.some(item => item.id === choice.id) ? choice : null;
+  };
   const load = async () => {
+    const latest = ++request;
     setLoading(true);
     await loadScreenSources();
+    if (latest !== request) return;
+    if (!selection()) setPicked(null);
     setLoading(false);
-    // The main screen is the likeliest choice.
-    if (!picked()) {
-      const main = screenSources().monitors.find((monitor) => monitor.is_primary) ?? screenSources().monitors[0];
-      if (main) setPicked({ kind: 'monitor', id: main.id, label: monitorName(main.name) });
-    }
   };
   createEffect(on(() => props.open, (open) => {
     if (!open) return;
     let current = true;
-    onCleanup(() => { current = false; });
+    onCleanup(() => { current = false; cancel(); });
     setError(null);
     setPicked(null);
     setAudioScope('system');
@@ -131,13 +149,18 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   };
 
   const start = async () => {
-    const choice = picked();
+    const choice = selection();
     const audio = withAudio();
-    if (!choice || audio === undefined || starting()) return;
+    if (!choice || loading() || audio === undefined || starting()) return;
+    const controller = new AbortController();
+    pending = controller;
     setStarting(true);
     setError(null);
-    const failure = await startSharing(choice.kind, choice.id, audio, choice.label, choice.kind === 'window' && excludesSelf() ? audioScope() : 'system', fps(), bitrate());
+    const failure = await startSharing(choice.kind, choice.id, audio, choice.label, choice.kind === 'window' && excludesSelf() ? audioScope() : 'system', fps(), bitrate(), controller);
+    if (pending !== controller) return;
+    pending = undefined;
     setStarting(false);
+    if (controller.signal.aborted) return;
     if (failure) setError(failure);
     else props.onClose();
   };
@@ -151,17 +174,17 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   const pickWindow = (window: WindowSource) => { setAudioScope('system'); setPicked({ kind: 'window', id: window.id, label: window.title }); };
 
   return (
-    <Modal open={props.open} onClose={props.onClose} title={t('Share your screen')} width="860px">
+    <Modal open={props.open} onClose={close} title={t('Share your screen')} width="860px">
       <div class="col g16">
         <div class="tabs" role="tablist">
-          <button type="button" role="tab" aria-selected={tab() === 'monitor'} class={`tab${tab() === 'monitor' ? ' on' : ''}`} onClick={() => setTab('monitor')}>
+          <button type="button" role="tab" disabled={starting()} aria-selected={tab() === 'monitor'} class={`tab${tab() === 'monitor' ? ' on' : ''}`} onClick={() => selectTab('monitor')}>
             <Icon name="monitor" size="sm" />{t('Screens')}
           </button>
-          <button type="button" role="tab" aria-selected={tab() === 'window'} class={`tab${tab() === 'window' ? ' on' : ''}`} onClick={() => setTab('window')}>
+          <button type="button" role="tab" disabled={starting()} aria-selected={tab() === 'window'} class={`tab${tab() === 'window' ? ' on' : ''}`} onClick={() => selectTab('window')}>
             <Icon name="box" size="sm" />{t('Windows')}
           </button>
           <span class="grow" />
-          <Button size="sm" variant="ghost" icon="refresh" onClick={() => void load()}>{t('Refresh')}</Button>
+          <Button size="sm" variant="ghost" icon="refresh" disabled={starting()} onClick={() => void load()}>{t('Refresh')}</Button>
         </div>
 
         <Show when={error()}>
@@ -213,7 +236,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
 
         <span class="t3 fs12">{tab() === 'monitor'
           ? t('For fullscreen games, share the display. Everything on it will be visible.')
-          : t('Only this window is shared. For exclusive fullscreen games, select a display instead.')}</span>
+          : t('Viewers see only this window. For exclusive fullscreen games, select a display instead.')}</span>
         <Show when={tab() === 'window' && windows().some((window) => window.is_minimized)}>
           <span class="t3 fs12">{t('A minimized window shows up for viewers once you open it.')}</span>
         </Show>
@@ -239,7 +262,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
         <div class="setrow">
           <div class="col grow">
             <strong class="fs13">{t('Share system sound too')}</strong>
-            <span class="t3 fs12">{withAudio() && picked()?.kind === 'window' && excludesSelf() && audioScope() === 'window' ? t('Only this window') : excludesSelf() ? t('Everything your computer plays goes out with the picture, except voices from FinchSpeak.') : t('Everything your speakers play goes out with the picture.')}</span>
+            <span class="t3 fs12">{withAudio() && picked()?.kind === 'window' && excludesSelf() && audioScope() === 'window' ? t('Audio from the application and its child processes. Other windows and tabs may be heard.') : excludesSelf() ? t('Everything your computer plays goes out with the picture, except voices from FinchSpeak.') : t('Everything your speakers play goes out with the picture.')}</span>
           </div>
           <Toggle label={t('Share system sound too')} checked={withAudio() ?? false} onChange={changeAudio} />
         </div>
@@ -248,7 +271,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
             <strong class="fs13">{t('Sound')}</strong>
             <div class="tabs" role="group" aria-label={t('Sound')}>
               <button type="button" class={`tab${audioScope() === 'system' ? ' on' : ''}`} aria-pressed={audioScope() === 'system'} onClick={() => setAudioScope('system')}>{t('Whole computer')}</button>
-              <button type="button" class={`tab${audioScope() === 'window' ? ' on' : ''}`} aria-pressed={audioScope() === 'window'} onClick={() => setAudioScope('window')}>{t('Only this window')}</button>
+              <button type="button" class={`tab${audioScope() === 'window' ? ' on' : ''}`} aria-pressed={audioScope() === 'window'} onClick={() => setAudioScope('window')}>{t('Application audio')}</button>
             </div>
           </div>
         </Show>
@@ -261,8 +284,8 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
         <span class="t3 fs12">{t('Pictures larger than 4K are scaled down before they are sent.')}</span>
 
         <div class="row g8 dialog-actions-primary">
-          <Button variant="secondary" onClick={props.onClose}>{t('Cancel')}</Button>
-          <Button variant="primary" icon="share" loading={starting()} disabled={!picked() || withAudio() === undefined} onClick={() => void start()}>{t('Start sharing')}</Button>
+          <Button variant="secondary" onClick={close}>{t('Cancel')}</Button>
+          <Button variant="primary" icon="share" loading={starting()} disabled={loading() || !selection() || withAudio() === undefined} onClick={() => void start()}>{t('Start sharing')}</Button>
         </div>
       </div>
     </Modal>

@@ -424,6 +424,24 @@ it('has no close-to-tray toggle: the close button always keeps FinchSpeak in the
   expect(document.body.textContent).not.toContain('Close button hides to the tray');
 });
 
+it('FS-003 does not submit a picture prepared during the previous session', async () => {
+  vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 200, height: 200, close: () => undefined }));
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ clearRect: () => undefined, drawImage: () => undefined } as never);
+  let finish!: BlobCallback;
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((cb) => { finish = cb; });
+  const upload = vi.spyOn(api, 'uploadAvatar').mockResolvedValue(me);
+  const input = document.querySelector<HTMLInputElement>('input[type=file]')!;
+  Object.defineProperty(input, 'files', { value: [new File(['x'], 'a.png', { type: 'image/png' })] });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await flush();
+  button('Use this picture').click();
+  resetSessionState();
+  setCurrentUser({ ...me, id: 'bob' });
+  finish(new Blob(['x'], { type: 'image/png' }));
+  await flush();
+  expect(upload).not.toHaveBeenCalled();
+});
+
 it('offers a theme from the new picture; Apply sets the custom colors, Not now keeps the theme', async () => {
   const colors = { background: '#101010', sidebar: '#202020', surface: '#303030', text: '#f0f0f0', accent: '#ff8800', signal: '#00ff88' };
   const themes = await import('../../stores/themeColors');

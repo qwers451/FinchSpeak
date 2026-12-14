@@ -412,6 +412,14 @@ impl ApiClient {
     }
 
     /// Moderator: `"kick"` out of the voice room, `"mute"` or `"unmute"` in it.
+    pub async fn moderate_voice_peer(&self, user_id: Uuid, peer_id: u32, action: &str) -> Result<(), ClientError> {
+        let req = self
+            .authorized(self.http.post(self.url(&format!("/api/admin/users/{user_id}/voice"))))
+            .json(&serde_json::json!({ "action": action, "peer_id": peer_id }));
+        check_status(self.send(req).await?).await?;
+        Ok(())
+    }
+
     pub async fn moderate_voice(&self, user_id: Uuid, action: &str) -> Result<(), ClientError> {
         let req = self
             .authorized(self.http.post(self.url(&format!("/api/admin/users/{user_id}/voice"))))

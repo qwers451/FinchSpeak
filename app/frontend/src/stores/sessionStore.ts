@@ -1,10 +1,12 @@
 import { createSignal } from 'solid-js';
+import { resetAdminState } from './adminStore';
+import { invalidateSession, setNativeSessionGeneration } from './sessionOwner';
 import { restoreGameActivities, setGameActivity } from './activityGameStore';
 import type { DeviceSession, SessionEvents, SessionSnapshot, User, UserStatus } from '../types';
 import { setPendingMismatch, setPendingTofu } from './tofuStore';
 import { receiveInviteLink, setPendingInvite } from './inviteLink';
 import { activeChannel, channels, handleChannelCreated, handleChannelDeleted, handleChannelUpdated, handleIncomingMessage, handleMessageRejected, selectChannel, setChannels } from './chatStore';
-import { activeVoiceChannel, allVoiceParticipants, handlePushToTalk, toggleMute, handleHotkey, handleMicLevel, handleMicTest, handleVoiceQuality, handleUserSpeaking, joinVoice, leaveVoice, resetMicPreview, undoRefusedJoin, setActiveVoiceChannel, setIsMuted, setIsDeafened, setIsLocalSpeaking, setPingRtt, setSpeakingPeers, setVoiceParticipants } from './voiceStore';
+import { activeVoiceChannel, allVoiceParticipants, handlePushToTalk, toggleMute, handleHotkey, handleMicLevel, handleMicTest, handleVoiceQuality, handleUserSpeaking, joinVoice, leaveVoice, resetMicPreview, setActiveVoiceChannel, setIsMuted, setIsDeafened, setIsLocalSpeaking, setPingRtt, setSpeakingPeers, setVoiceParticipants } from './voiceStore';
 import { setAppError } from './notificationStore';
 import { t } from '../i18n';
 import { classifyEnd, sessionEnded, setSessionEnded } from './sessionEnd';
@@ -28,7 +30,7 @@ export const [connectionError, setConnectionError] = createSignal<string | null>
 /** Failed reconnect tries so far and the wait before the next one. */
 export const [reconnectInfo, setReconnectInfo] = createSignal<{ attempt: number; retryInSecs: number } | null>(null);
 export const [localPeerId, setLocalPeerId] = createSignal<number | null>(null);
-export const [nativeSessionGeneration, setNativeSessionGeneration] = createSignal<number | null>(null);
+export { nativeSessionGeneration, setNativeSessionGeneration, currentSessionGeneration, sessionGuard } from './sessionOwner';
 export const [sessionUserId, setSessionUserId] = createSignal<string | null>(null);
 export const [knownUsers, setKnownUsers] = createSignal<User[]>([]);
 export const [presence, setPresence] = createSignal<Record<string, UserStatus>>({});
@@ -48,18 +50,11 @@ export function myStatus(): UserStatus {
 /** Signed-in devices of the current account; cleared with the rest of the session on sign-out. */
 export const [sessions, setSessions] = createSignal<DeviceSession[]>([]);
 
-// Bumped on every sign-out: a request started before it must not fill the state of the next session.
-let sessionGeneration = 0;
-export function currentSessionGeneration(): number {
-  return sessionGeneration;
-}
-
 export function resetSessionState() {
+  invalidateSession();
   updateVoiceLevels({ levels: [] });
-  setNativeSessionGeneration(null);
   restoreGameActivities();
   setServerFeatures([]);
-  sessionGeneration++;
   clearJoinSounds();
   resetMicPreview();
   setSessions([]);
@@ -77,6 +72,7 @@ export function resetSessionState() {
   setPingRtt(null);
   resetScreenState();
   resetActivity();
+  resetAdminState();
   setAppError(null);
 }
 
@@ -90,8 +86,7 @@ function handleVoiceRefusal(error: { code: number; message: string }): boolean {
   const share = /^Wait \d+ s; too many screen shares/.test(error.message);
   if (!join && !share) return false;
   setAppError(describeError(`${error.code}: ${error.message}`));
-  if (join) undoRefusedJoin();
-  else if (Date.now() - lastShareStartedAt() < SHARE_REFUSAL_WINDOW_MS) void stopSharing();
+  if (share && Date.now() - lastShareStartedAt() < SHARE_REFUSAL_WINDOW_MS) void stopSharing();
   return true;
 }
 
@@ -104,7 +99,16 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
     setSessionUserId(data.user_id);
     setLocalPeerId(data.session_peer_id);
     setChannels(data.initial_state.channels);
+    const joined = activeVoiceChannel();
+    if (joined) setActiveVoiceChannel(data.voice_uuid === null ? null : data.initial_state.channels.find(c =>
+      c.id === joined.id && c.short_id === joined.short_id && c.channel_type === 'voice') ?? null);
     setKnownUsers([...online_users, ...offline_users]);
+    const account = currentUser();
+    const actual = online_users.find(user => user.id === data.user_id);
+    if (account && actual && account.id === actual.id && account.role !== actual.role) {
+      resetAdminState();
+      setCurrentUser({ ...account, role: actual.role });
+    }
     setPresence(Object.fromEntries([
       ...online_users.map((user) => [user.id, user.status ?? 'online'] as const),
       ...offline_users.map((user) => [user.id, 'offline'] as const),
@@ -145,6 +149,14 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
   'message-deleted': handleMessageDeleted,
   'reaction-changed': handleReactionChanged,
   'user-typing': (event) => noteTyping(event),
+  'role-changed': ({ user_id, role }) => {
+    setKnownUsers(users => users.map(user => user.id === user_id ? { ...user, role } : user));
+    const me = currentUser();
+    if (me?.id === user_id) {
+      resetAdminState();
+      setCurrentUser({ ...me, role });
+    }
+  },
   'user-profile-changed': ({ user_id, display_name }) => {
     setKnownUsers((previous) => previous.map((user) => (user.id === user_id ? { ...user, display_name } : user)));
     setVoiceParticipants((previous) => previous.map((p) => (p.user_id === user_id ? { ...p, username: display_name } : p)));
@@ -166,7 +178,10 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
   'invite-link': (url) => { receiveInviteLink(url); },
   'reconnect-attempt': ({ attempt, retry_in_secs }) => setReconnectInfo({ attempt, retryInSecs: retry_in_secs }),
   'channel-created': ({ channel }) => handleChannelCreated(channel),
-  'channel-updated': ({ channel }) => handleChannelUpdated(channel),
+  'channel-updated': ({ channel }) => {
+    handleChannelUpdated(channel);
+    if (activeVoiceChannel()?.id === channel.id) setActiveVoiceChannel(channel);
+  },
   'channel-deleted': ({ channel_id }) => {
     handleChannelDeleted(channel_id);
     if (activeVoiceChannel()?.id === channel_id) void leaveVoice();

@@ -31,7 +31,12 @@ export const [screenSources, setScreenSources] = createSignal<ScreenSources>({ m
 
 /** Invalidates pending starts when a stop, disconnect or natural end wins the race. */
 export const [screenShareEpoch, setScreenShareEpoch] = createSignal(0);
+export let pendingScreenStart: AbortController | null = null;
+export function setPendingScreenStart(controller: AbortController | null) {
+  pendingScreenStart = controller;
+}
 export function endLocalScreenShare() {
+  pendingScreenStart?.abort();
   setScreenShareEpoch((epoch) => epoch + 1);
   setIsSharing(false);
   setScreenShareGeneration(null);
@@ -48,6 +53,7 @@ export function resetScreenStateOnDisconnect() {
 
 export function resetScreenState() {
   endLocalScreenShare();
+  setScreenSources({ monitors: [], windows: [] });
   setLastEndedScreenShareGeneration(0);
   setWatching(null);
   setEndedShare(null);

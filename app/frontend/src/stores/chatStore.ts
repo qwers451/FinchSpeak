@@ -7,7 +7,7 @@ import { setAppError } from './notificationStore';
 import { outboxForChannel, removeFromOutbox, saveToOutbox, type OutboxEntry } from './outbox';
 import { t } from '../i18n';
 import { describeError } from '../i18n/errors';
-import { serverFeatures } from './sessionStore';
+import { serverFeatures, sessionGuard } from './sessionStore';
 
 export const [channels, setChannels] = createSignal<Channel[]>([]);
 export const [activeChannel, setActiveChannel] = createSignal<Channel | null>(null);
@@ -62,14 +62,17 @@ export function resetChatState() {
 }
 
 export async function loadChannels() {
+  const current = sessionGuard();
   try {
     const list = await api.listChannels();
+    if (!current()) return;
     setChannels(list);
     if (!activeChannel() && list.length > 0) {
       const firstText = list.find((c) => c.channel_type === 'text') || list[0];
       selectChannel(firstText);
     }
   } catch (err) {
+    if (!current()) return;
     setAppError(describeError(err));
     console.error('Failed to load channels:', err);
   }
@@ -125,7 +128,8 @@ export async function selectChannel(channel: Channel) {
     setReplyingTo(null);
   }
   setActiveChannel(channel);
-  const isCurrent = () => request === historyRequest && activeChannel()?.id === channel.id;
+  const owner = sessionGuard();
+  const isCurrent = () => owner() && request === historyRequest && activeChannel()?.id === channel.id;
   if (channel.channel_type === 'text') {
     setChatLoading(true);
     try {
@@ -185,6 +189,7 @@ function markFailed(pendingId: string, reason: string) {
 }
 
 async function deliver(pending: Message, attachmentIds: string[], replyToId: string | undefined) {
+  const current = sessionGuard();
   const clientMsgId = pending.client_msg_id!;
   saveToOutbox({
     client_msg_id: clientMsgId, channel_id: pending.channel_id, content: pending.content,
@@ -193,6 +198,7 @@ async function deliver(pending: Message, attachmentIds: string[], replyToId: str
   try {
     await api.sendTextMessage(pending.channel_id, pending.content, attachmentIds, clientMsgId, replyToId);
   } catch (err) {
+    if (!current()) return;
     markFailed(pending.id, String(err));
     setAppError(t('Message not sent: {error}', { error: describeError(err) }));
     console.error('Failed to send text message:', err);
@@ -228,7 +234,7 @@ export async function sendMessage(content: string, attachments?: string[]) {
 /** Send a message that failed once more, with its original id. */
 export async function retryMessage(id: string) {
   const message = messages().find((candidate) => candidate.id === id && candidate.state === 'failed');
-  if (!message?.client_msg_id) return;
+  if (!message?.client_msg_id || message.author_id !== currentUser()?.id) return;
   const saved = outboxForChannel(message.channel_id).find((entry) => entry.client_msg_id === message.client_msg_id);
   setMessages((prev) => prev.map((candidate) => (candidate.id === id ? { ...candidate, state: 'sending' as const, failure: undefined } : candidate)));
   await deliver({ ...message, state: 'sending' }, saved?.attachments ?? [], saved?.reply_to ?? message.reply_to?.message_id);

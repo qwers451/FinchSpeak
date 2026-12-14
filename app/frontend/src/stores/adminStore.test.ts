@@ -1,7 +1,16 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
+import { sessionHandlers } from './sessionStore';
+import { currentUser, logoutUser, setCurrentUser } from './authStore';
 import { appError, setAppError } from './notificationStore';
 import { createInvite, invites, loadInvites, loadMembers, members, moderate, revokeInvite, setInvites } from './adminStore';
+
+it('FS-011 changes my rights on a live role event', () => {
+  setCurrentUser({ ...member('staff'), role: 'admin' });
+  sessionHandlers['role-changed']({user_id: 'staff', role: 'member'});
+  expect(currentUser()?.role).toBe('member');
+  setCurrentUser(null);
+});
 
 const invite = (code: string) => ({ code, created_at: 1, expires_at: 2, max_uses: 1, uses: 0 });
 
@@ -35,6 +44,27 @@ it('AUD-027 revoking removes the code from the list', async () => {
 });
 
 const member = (id: string, extra = {}) => ({ id, username: id, display_name: id, role: 'member' as const, banned: false, online: true, ...extra });
+
+it('FS-004 clears admin data and ignores replies from a previous login with the same UUID', async () => {
+  const admin = { ...member('staff'), role: 'admin' as const };
+  setCurrentUser(admin);
+  vi.spyOn(api, 'logout').mockResolvedValue();
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  vi.spyOn(api, 'adminUsers').mockResolvedValueOnce([member('old-owner')])
+    .mockReturnValueOnce(wait.then(() => [member('old-owner')])).mockRejectedValueOnce('HTTP 403');
+  await loadMembers();
+  setInvites([invite('old-code')]);
+  const stale = loadMembers();
+  await logoutUser();
+  setCurrentUser(admin);
+  await loadMembers();
+  expect.soft(members()).toEqual([]);
+  expect.soft(invites()).toEqual([]);
+  release();
+  await stale;
+  expect(members()).toEqual([]);
+});
 
 it('AUD-045 each moderation action calls the matching API and refreshes the members', async () => {
   const list = vi.spyOn(api, 'adminUsers').mockResolvedValue([member('a')]);

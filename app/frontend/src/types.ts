@@ -288,6 +288,7 @@ export interface FlockCall {
 
 export interface SessionEvents {
   authenticated: {
+    voice_uuid?: string | null;
     session_generation?: number;
     session_peer_id: number;
     user_id: string;
@@ -324,6 +325,7 @@ export interface SessionEvents {
   'message-deleted': { message_id: string; channel_id: string };
   'reaction-changed': { message_id: string; channel_id: string; user_id: string; emoji: string; added: boolean };
   'user-typing': { channel_id: string; user_id: string; username: string };
+  'role-changed': { user_id: string; role: Role };
   'user-profile-changed': { user_id: string; display_name: string };
   'channel-updated': { channel: Channel };
   'channel-deleted': { channel_id: string };
@@ -333,8 +335,8 @@ export interface SessionEvents {
   /** Our own share ended by itself (capture failed, window closed). */
   'screen-share-ended': string | { generation: number; reason: string };
   /** The sound of the shared screen could not be captured; the picture still goes out. */
-  'screen-audio-failed': string;
-  'screen-audio-source': { source: 'all-except-self' | 'only-process' | 'device' };
+  'screen-audio-failed': { generation: number; reason: string };
+  'screen-audio-source': { generation: number; source: 'all-except-self' | 'only-process' | 'device' };
   /** Our own share's measured frame rate and bitrate, about once every two seconds. */
   'screen-share-stats': {
     generation: number; captured_fps: number; sent_fps: number; encode_ms: number; bitrate_kbps: number; target_fps: number;

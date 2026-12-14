@@ -2,7 +2,7 @@ import { createSignal } from 'solid-js';
 import { t } from '../i18n';
 import { api } from '../services/api';
 import { currentUser } from './authStore';
-import { knownUsers } from './sessionStore';
+import { knownUsers, sessionGuard } from './sessionStore';
 import type { AdminUser, AuditEntry, Invite, ServerOverview } from '../types';
 import { setAppError } from './notificationStore';
 import { describeError } from '../i18n/errors';
@@ -19,40 +19,55 @@ export const [adminOpen, setAdminOpen] = createSignal(false);
 export const [invites, setInvites] = createSignal<Invite[]>([]);
 export const [members, setMembers] = createSignal<AdminUser[]>([]);
 
+export function resetAdminState() {
+  setAdminOpen(false);
+  setInvites([]);
+  setMembers([]);
+  setAuditEntries([]);
+  setAuditHasMore(false);
+  setOverview(null);
+}
+
 export async function loadInvites() {
+  const current = sessionGuard();
   try {
-    setInvites(await api.listInvites());
+    const result = await api.listInvites();
+    if (current()) setInvites(result);
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
 }
 
 /** Create a code and refresh the list; returns the new code (or null if it failed). */
 export async function createInvite(maxUses: number, expiresHours: number): Promise<string | null> {
+  const current = sessionGuard();
   try {
     const invite = await api.createInvite(maxUses, expiresHours);
-    await loadInvites();
-    return invite.code;
+    if (current()) await loadInvites();
+    return current() ? invite.code : null;
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
     return null;
   }
 }
 
 export async function revokeInvite(code: string) {
+  const current = sessionGuard();
   try {
     await api.revokeInvite(code);
-    await loadInvites();
+    if (current()) await loadInvites();
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
 }
 
 export async function loadMembers() {
+  const current = sessionGuard();
   try {
-    setMembers(await api.adminUsers());
+    const result = await api.adminUsers();
+    if (current()) setMembers(result);
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
 }
 
@@ -60,23 +75,26 @@ export type MemberAction = 'kick' | 'ban' | 'unban' | 'make-admin' | 'make-moder
 
 /** Run a moderation action on a member and refresh the list (errors are shown, not thrown). `durationSecs`: a ban for that long. */
 export async function moderate(userId: string, action: MemberAction, durationSecs?: number) {
+  const current = sessionGuard();
   try {
     if (action === 'kick') await api.kickUser(userId);
     else if (action === 'ban') await (durationSecs ? api.banUser(userId, durationSecs) : api.banUser(userId));
     else if (action === 'unban') await api.unbanUser(userId);
     else await api.setUserRole(userId, action === 'make-admin' ? 'admin' : action === 'make-moderator' ? 'moderator' : 'member');
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
-  await loadMembers();
+  if (current()) await loadMembers();
 }
 
 /** A temporary password for a member (shown once by the caller); null if it failed, and the error is shown. */
 export async function resetPassword(userId: string): Promise<string | null> {
+  const current = sessionGuard();
   try {
-    return await api.resetPassword(userId);
+    const password = await api.resetPassword(userId);
+    return current() ? password : null;
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
     return null;
   }
 }
@@ -89,26 +107,30 @@ export const [auditHasMore, setAuditHasMore] = createSignal(false);
 
 /** Newest entries (replaces the list). */
 export async function loadAudit() {
+  const current = sessionGuard();
   try {
     const page = await api.auditLog(undefined, AUDIT_PAGE);
+    if (!current()) return;
     setAuditEntries(page);
     setAuditHasMore(page.length === AUDIT_PAGE);
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
 }
 
 /** The next older page. */
 export async function loadMoreAudit() {
+  const current = sessionGuard();
   const last = auditEntries()[auditEntries().length - 1];
   if (!last) return;
   try {
     const page = await api.auditLog(last.id, AUDIT_PAGE);
+    if (!current()) return;
     const known = new Set(auditEntries().map((entry) => entry.id));
     setAuditEntries([...auditEntries(), ...page.filter((entry) => !known.has(entry.id))]);
     setAuditHasMore(page.length === AUDIT_PAGE);
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
 }
 
@@ -144,47 +166,53 @@ export function describeAudit(entry: AuditEntry): string {
 export const [overview, setOverview] = createSignal<ServerOverview | null>(null);
 
 export async function loadOverview() {
+  const current = sessionGuard();
   try {
-    setOverview(await api.serverOverview());
+    const result = await api.serverOverview();
+    if (current()) setOverview(result);
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
 }
 
 export async function changeRegistration(mode: 'open' | 'invite') {
+  const current = sessionGuard();
   try {
     await api.setRegistration(mode);
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
-  await loadOverview();
+  if (current()) await loadOverview();
 }
 
 export async function makeBackup(): Promise<boolean> {
+  const current = sessionGuard();
   try {
     await api.backupNow();
-    await loadOverview();
-    return true;
+    if (current()) await loadOverview();
+    return current();
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
     return false;
   }
 }
 
 /** Staff: move someone who is in a voice room into another voice channel. */
 export async function moveVoice(userId: string, peerId: number, channelId: string) {
+  const current = sessionGuard();
   try {
     await api.moveVoice(userId, peerId, channelId);
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
 }
 
 /** Staff action on someone in a voice room. */
-export async function moderateVoice(userId: string, action: 'kick' | 'mute' | 'unmute') {
+export async function moderateVoice(userId: string, action: 'kick' | 'mute' | 'unmute', peerId: number) {
+  const current = sessionGuard();
   try {
-    await api.moderateVoice(userId, action);
+    await api.moderateVoice(userId, action, peerId);
   } catch (err) {
-    setAppError(describeError(err));
+    if (current()) setAppError(describeError(err));
   }
 }

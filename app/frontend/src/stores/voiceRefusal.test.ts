@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
-import { activeVoiceChannel, joinVoice, setActiveVoiceChannel } from './voiceStore';
+import { activeVoiceChannel, leaveVoice, joinVoice, setActiveVoiceChannel } from './voiceStore';
 import { appError, setAppError } from './notificationStore';
 import { sessionHandlers } from './sessionStore';
 import { startSharing } from './screenStore';
@@ -20,12 +20,30 @@ const roomB = { id: 'b', short_id: 2, name: 'B', channel_type: 'voice', position
 const joinRefused = { code: 429, message: 'Wait 3 s; too many room joins' };
 const shareRefused = { code: 429, message: 'Wait 3 s; too many screen shares' };
 
-it('puts back the room we were in when a join is refused right after it, without telling the server', async () => {
+it('FS-051 ignores a late leave after a new join', async () => {
+  setActiveVoiceChannel(roomA);
+  let release!: () => void;
+  vi.spyOn(api, 'leaveVoiceChannel').mockReturnValue(new Promise<void>(resolve => { release = resolve; }));
+  vi.spyOn(api, 'joinVoiceChannel').mockResolvedValue();
+  const leaving = leaveVoice();
+  await joinVoice(roomB);
+  release();
+  await leaving;
+  expect(activeVoiceChannel()?.id).toBe('b');
+});
+
+it('FS-050 refreshes the joined room title', () => {
+  setActiveVoiceChannel(roomA);
+  sessionHandlers['channel-updated']({ channel: { ...roomA, name: 'renamed' } });
+  expect(activeVoiceChannel()?.name).toBe('renamed');
+});
+
+it('FS-009 keeps the last confirmed room after refusal', async () => {
   vi.spyOn(api, 'joinVoiceChannel').mockResolvedValue(undefined);
   const leave = vi.spyOn(api, 'leaveVoiceChannel').mockResolvedValue(undefined);
   await joinVoice(roomA);
+  vi.mocked(api.joinVoiceChannel).mockRejectedValueOnce('refused');
   await joinVoice(roomB);
-  expect(activeVoiceChannel()?.id).toBe('b');
 
   sessionHandlers['server-error'](joinRefused);
 
@@ -35,7 +53,7 @@ it('puts back the room we were in when a join is refused right after it, without
 });
 
 it('clears the room when a first join is refused', async () => {
-  vi.spyOn(api, 'joinVoiceChannel').mockResolvedValue(undefined);
+  vi.spyOn(api, 'joinVoiceChannel').mockRejectedValue('refused');
   const leave = vi.spyOn(api, 'leaveVoiceChannel').mockResolvedValue(undefined);
   await joinVoice(roomA);
 

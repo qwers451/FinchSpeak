@@ -3,7 +3,7 @@ import { api } from '../services/api';
 import { setActiveVoiceChannel, setVoiceParticipants, voiceParticipants, toggleDeafen, toggleMute, isMuted, isDeafened, setIsMuted, setIsDeafened,
   availableDevices, selectedDevices, setSelectedDevices, loadAudioDevices, chooseAudioDevice, joinVoice } from './voiceStore';
 import { appError, setAppError } from './notificationStore';
-import { sessionHandlers } from './sessionStore';
+import { resetSessionState, sessionHandlers } from './sessionStore';
 
 beforeEach(() => {
   vi.restoreAllMocks();
@@ -14,6 +14,16 @@ beforeEach(() => {
   setVoiceParticipants([]);
   setIsMuted(false);
   setIsDeafened(false);
+});
+
+it.each([['mute', toggleMute], ['deafen', toggleDeafen]] as const)('FS-052 ignores delayed %s after session reset', async (_, toggle) => {
+  let release!: () => void;
+  vi.spyOn(api, 'setVoiceState').mockReturnValue(new Promise<void>((resolve) => { release = resolve; }));
+  const pending = toggle();
+  resetSessionState();
+  release();
+  await pending;
+  expect([isMuted(), isDeafened()]).toEqual([false, false]);
 });
 
 it('AUD-020 shows participants only from the active voice channel', () => {

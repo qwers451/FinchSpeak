@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
-import { setCurrentUser } from './authStore';
+import { currentUser, loginUser, logoutUser, setCurrentUser, setServerUrl } from './authStore';
+import { markRead } from './activityStore';
 import {
   discardFailed, handleIncomingMessage, handleMessageDeleted, handleMessageRejected, hasMoreHistory, loadOlder, messages,
   replyingTo, retryMessage, selectChannel, sendMessage, setActiveChannel, setMessages, setReplyingTo,
@@ -17,10 +18,68 @@ beforeEach(() => {
   localStorage.clear();
   setMessages([]);
   setActiveChannel(channel);
+  setServerUrl('https://one.example');
   setCurrentUser({ id: 'me', username: 'me', display_name: 'Me', role: 'member' });
 });
 
 describe('chat regressions', () => {
+  it('FS-002 binds storage to the actual login address even if the form changes while awaiting login', async () => {
+    const alice = currentUser()!;
+    vi.spyOn(api, 'logout').mockResolvedValue();
+    vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+    vi.spyOn(api, 'listChannels').mockResolvedValue([]);
+    vi.spyOn(api, 'login').mockImplementation(async () => {
+      setServerUrl('https://two.example');
+      return alice;
+    });
+    await loginUser('alice', 'test');
+    await sendMessage('private');
+    await logoutUser();
+    setServerUrl('https://two.example');
+    setCurrentUser(alice);
+    expect(readOutbox()).toEqual([]);
+    setServerUrl('https://one.example');
+    expect(readOutbox()).toMatchObject([{ content: 'private' }]);
+  });
+  it('FS-002 restores only this server and account outbox, leaving ownerless entries untouched', async () => {
+    const alice = currentUser()!;
+    const legacy = JSON.stringify([{ channel_id: 'chat', client_msg_id: 'old', content: 'legacy' }]);
+    localStorage.setItem('finchspeak.outbox', legacy);
+    vi.spyOn(api, 'logout').mockResolvedValue();
+    vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+    vi.spyOn(api, 'fetchChannelMessages').mockResolvedValue({ channel_id: 'chat', has_more: false, messages: [] });
+    setServerUrl('https://one.example/');
+    await sendMessage('private');
+    await logoutUser();
+    setCurrentUser({ ...alice, id: 'bob' });
+    await selectChannel(channel);
+    expect(messages()).toEqual([]);
+    await logoutUser();
+    setServerUrl('https://two.example');
+    setCurrentUser(alice);
+    await selectChannel(channel);
+    expect(messages()).toEqual([]);
+    await logoutUser();
+    setServerUrl('https://one.example');
+    setCurrentUser(alice);
+    await selectChannel(channel);
+    expect(messages()).toMatchObject([{ content: 'private', state: 'failed' }]);
+    expect(localStorage.getItem('finchspeak.outbox')).toBe(legacy);
+  });
+
+  it('FS-007 drops queued receipts on logout even when the next user reads another channel', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(api, 'logout').mockResolvedValue();
+      const report = vi.spyOn(api, 'markChannelRead').mockResolvedValue();
+      markRead('chat', 'before-logout');
+      await logoutUser();
+      setCurrentUser({ id: 'bob', username: 'bob', display_name: 'Bob', role: 'member' });
+      markRead('other', 'after-login');
+      vi.advanceTimersByTime(400);
+      expect(report.mock.calls).toEqual([['other', 'after-login']]);
+    } finally { vi.useRealTimers(); }
+  });
   it('AUD-053 sends a message with the signed-in author', async () => {
     vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
     await sendMessage('hello');

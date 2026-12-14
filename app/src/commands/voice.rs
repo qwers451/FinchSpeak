@@ -71,18 +71,19 @@ pub async fn join_voice_channel(
 ) -> Result<(), String> {
     let ch_uuid = Uuid::parse_str(&channel_id)
         .map_err(|e| format!("Invalid channel UUID: {}", e))?;
+    let generation = state.session_generation.load(Ordering::SeqCst);
     let bitrate_kbps = room_bitrate_kbps(&state, short_id).await;
     let _transition = state.voice_transition.lock().await;
 
     let tx_opt = state.control_tx.read().await.clone();
     let tx = tx_opt.ok_or_else(|| "Not connected via QUIC".to_string())?;
 
-    let switching = *state.current_voice_channel.read().await != Some(short_id);
-    // Nothing is stopped until the join is sent, so a failed send leaves our share running.
-    tx.send(ClientMessage::JoinVoice { channel_id: ch_uuid })
-        .await
-        .map_err(|e| format!("Failed to send JoinVoice: {}", e))?;
-
+    if state.session_generation.load(Ordering::SeqCst) != generation { return Err("Session changed".into()); }
+    let switching = *state.voice_uuid.read().await != Some(ch_uuid);
+    let ack = state.voice_ack.read().await.clone().ok_or("Voice session unavailable")?;
+    let conn = state.quic_connection.read().await.clone().ok_or("Disconnected")?;
+    ack.join(&tx, &conn, ch_uuid).await?;
+    *state.voice_uuid.write().await = Some(ch_uuid);
     *state.current_voice_channel.write().await = Some(short_id);
     state.music.set_room(Some(ch_uuid));
     state.mixer.lock().await.clear_playout();
@@ -167,6 +168,7 @@ pub(crate) async fn leave_room(state: &AppState) {
     state.stop_screen_share();
     state.stop_watching().await;
     *state.current_voice_channel.write().await = None;
+    *state.voice_uuid.write().await = None;
     state.music.set_room(None);
     state.mixer.lock().await.clear_playout();
 

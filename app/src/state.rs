@@ -150,6 +150,8 @@ pub struct AudioEngineHandle {
 struct ScreenShareLifecycle {
     generation: u64,
     active: bool,
+    attempt_id: u64,
+    last_attempt: u64,
 }
 
 #[derive(Clone)]
@@ -162,6 +164,8 @@ pub struct AppState {
     pub auth_token: Arc<RwLock<Option<String>>>,
     pub current_user: Arc<RwLock<Option<UserDto>>>,
     pub quic_connection: Arc<RwLock<Option<quinn::Connection>>>,
+    pub voice_uuid: Arc<RwLock<Option<uuid::Uuid>>>,
+    pub voice_ack: Arc<RwLock<Option<finch_client_core::session::VoiceAck>>>,
     pub control_tx: Arc<RwLock<Option<mpsc::Sender<ClientMessage>>>>,
     pub session_peer_id: Arc<AtomicU32>,
     pub current_voice_channel: Arc<RwLock<Option<u32>>>,
@@ -250,9 +254,28 @@ impl Default for AppState {
 }
 
 impl AppState {
-    pub(crate) fn reserve_screen_share(&self) -> Result<ScreenShareReservation, String> {
-        let generation = self.begin_screen_share()?;
+    pub(crate) fn reserve_screen_attempt(&self, attempt_id: u64) -> Result<ScreenShareReservation, String> {
+        let generation = self.begin_screen_attempt(attempt_id)?;
         Ok(ScreenShareReservation { state: self.clone(), generation, committed: false })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_screen_share(&self) -> Result<ScreenShareReservation, String> {
+        self.reserve_screen_attempt(self.screen_share_generation()? + 1)
+    }
+
+    /// Remember even a cancellation that overtook its start IPC. Invalidate preflight
+    /// immediately, including while Start is waiting for a control queue permit.
+    pub(crate) fn cancel_screen_attempt(&self, attempt_id: u64) -> Result<Option<u64>, String> {
+        let mut lifecycle = self.screen_share_lifecycle.lock().map_err(|_| "screen share state poisoned".to_string())?;
+        lifecycle.last_attempt = lifecycle.last_attempt.max(attempt_id);
+        if !lifecycle.active || lifecycle.attempt_id != attempt_id { return Ok(None); }
+        if self.screen_sharer.lock().map_err(|_| "screen share state poisoned".to_string())?.is_none() {
+            lifecycle.active = false;
+            return Ok(None);
+        }
+        // Installed workers need a serialized Stop alongside the control message.
+        Ok(Some(lifecycle.generation))
     }
 
     pub(crate) fn screen_share_generation(&self) -> Result<u64, String> {
@@ -260,14 +283,22 @@ impl AppState {
             .map_err(|_| "screen share state poisoned".to_string())
     }
 
-    /// Reserve one share identity before starting video or audio workers.
+    #[cfg(test)]
     pub(crate) fn begin_screen_share(&self) -> Result<u64, String> {
+        self.begin_screen_attempt(self.screen_share_generation()? + 1)
+    }
+
+    /// Reserve one share identity before starting video or audio workers.
+    fn begin_screen_attempt(&self, attempt_id: u64) -> Result<u64, String> {
         let mut lifecycle = self.screen_share_lifecycle.lock().map_err(|_| "screen share state poisoned".to_string())?;
+        if attempt_id <= lifecycle.last_attempt { return Err("screen-share-ended-before-start".into()); }
+        lifecycle.last_attempt = attempt_id;
         if lifecycle.active || self.screen_sharer.lock().map_err(|_| "screen share state poisoned".to_string())?.is_some() {
             return Err("You are already sharing your screen".into());
         }
         lifecycle.generation = lifecycle.generation.wrapping_add(1);
         lifecycle.active = true;
+        lifecycle.attempt_id = attempt_id;
         Ok(lifecycle.generation)
     }
 
@@ -324,6 +355,8 @@ impl AppState {
             auth_token: Arc::new(RwLock::new(None)),
             current_user: Arc::new(RwLock::new(None)),
             quic_connection: Arc::new(RwLock::new(None)),
+            voice_uuid: Arc::default(),
+            voice_ack: Arc::default(),
             control_tx: Arc::new(RwLock::new(None)),
             session_peer_id: Arc::new(AtomicU32::new(0)),
             current_voice_channel: Arc::new(RwLock::new(None)),

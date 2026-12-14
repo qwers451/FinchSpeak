@@ -1,6 +1,7 @@
 import { api } from '../services/api';
 import type { SessionEvents, ShareBitrate } from '../types';
-import { setViewerStats } from './screenState';
+import { pendingScreenStart, setPendingScreenStart, setViewerStats } from './screenState';
+import { nativeSessionGeneration, sessionGuard } from './sessionOwner';
 import { setAppError } from './notificationStore';
 import { t } from '../i18n';
 import { screenShareGeneration, setScreenShareGeneration, lastEndedScreenShareGeneration, setLastEndedScreenShareGeneration, endLocalScreenShare, screenShareEpoch, setScreenAudioSource, endedShare, isSharing, resetScreenState, setEndedShare, setIsSharing, setScreenSources, setSharingInfo, setShareStats, setWatching, sharingInfo, watching } from './screenState';
@@ -13,10 +14,16 @@ export { screenAudioSource, setScreenAudioSource, endedShare, isSharing, screenS
 
 export { screenAudioKey } from './volumeStore';
 
+let sourceRequest = 0;
 export async function loadScreenSources() {
+  const request = ++sourceRequest;
+  const current = sessionGuard();
   try {
-    setScreenSources(await api.listScreenSources());
+    const sources = await api.listScreenSources();
+    if (request === sourceRequest && current()) setScreenSources(sources);
   } catch (err) {
+    if (request !== sourceRequest || !current()) return;
+    setScreenSources({ monitors: [], windows: [] });
     setAppError(describeError(err));
   }
 }
@@ -28,21 +35,69 @@ export function lastShareStartedAt(): number {
   return shareStartedAt;
 }
 
+// A reloaded webview can talk to the same native process.
+let nextAttempt = Date.now() * 1000;
+type AudioEvent = SessionEvents['screen-audio-failed'] | SessionEvents['screen-audio-source'];
+const earlyAudio = new Map<number, AudioEvent>();
+function applyAudio(event: AudioEvent) {
+  if ('source' in event) {
+    if (sharingInfo()?.audio) setScreenAudioSource(event.source);
+    return;
+  }
+  setScreenAudioSource(null);
+  setSharingInfo(info => info && { ...info, audio: false });
+  setAppError(event.reason === 'window-audio-unavailable'
+    ? t('Screen sound is not shared: the selected window is no longer available.')
+    : t('Screen sound is not shared: {reason}', { reason: event.reason }));
+}
+
+function receiveAudio(event: AudioEvent) {
+  if (event.generation === screenShareGeneration()) applyAudio(event);
+  else if (pendingScreenStart) {
+    const previous = earlyAudio.get(event.generation);
+    if (!previous || !('reason' in previous)) earlyAudio.set(event.generation, event);
+  }
+}
+
 /** Start sharing; returns the reason when it did not work (the picker shows it), else `null`. */
-export async function startSharing(kind: 'monitor' | 'window', id: number, withAudio = false, label = '', audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps?: ShareBitrate): Promise<string | null> {
+export async function startSharing(kind: 'monitor' | 'window', id: number, withAudio = false, label = '', audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps?: ShareBitrate, controller = new AbortController()): Promise<string | null> {
+  pendingScreenStart?.abort();
+  const attempt = ++nextAttempt;
   const epoch = screenShareEpoch();
+  const current = sessionGuard();
+  const stopped = t('Screen sharing stopped before it could start.');
+  if (controller.signal.aborted) return stopped;
+  setPendingScreenStart(controller);
+  earlyAudio.clear();
+  const cancel = () => {
+    if (pendingScreenStart === controller) setPendingScreenStart(null);
+    void api.cancelScreenShare(attempt).catch(err => {
+      if (current() && attempt === nextAttempt) setAppError(describeError(err));
+    });
+  };
+  controller.signal.addEventListener('abort', cancel, { once: true });
   setScreenAudioSource(null);
   try {
-    const generation = await api.startScreenShare(kind, id, withAudio, audioScope, fps, bitrateKbps);
-    if (screenShareEpoch() !== epoch || (typeof generation === 'number' && generation <= lastEndedScreenShareGeneration())) return t('Screen sharing stopped before it could start.');
+    const generation = await api.startScreenShare(kind, id, withAudio, audioScope, fps, bitrateKbps, attempt, nativeSessionGeneration());
+    if (pendingScreenStart !== controller || !current() || screenShareEpoch() !== epoch || (typeof generation === 'number' && generation <= lastEndedScreenShareGeneration())) {
+      controller.abort();
+      return stopped;
+    }
+    const audio = typeof generation === 'number' && earlyAudio.get(generation);
     setScreenShareGeneration(typeof generation === 'number' ? generation : null);
     setIsSharing(true);
-    setSharingInfo({ label, audio: withAudio, fps });
+    setSharingInfo({ label, audio: withAudio && !(audio && 'reason' in audio), fps });
+    if (audio) applyAudio(audio);
     shareStartedAt = Date.now();
     return null;
   } catch (err) {
+    if (pendingScreenStart !== controller || !current()) return stopped;
     const reason = String(err).replace(/^Error:\s*/, '');
-    return reason === 'screen-share-ended-before-start' ? t('Screen sharing stopped before it could start.') : reason;
+    return reason === 'screen-share-ended-before-start' ? stopped : reason;
+  } finally {
+    controller.signal.removeEventListener('abort', cancel);
+    if (pendingScreenStart === controller) setPendingScreenStart(null);
+    if (attempt === nextAttempt) earlyAudio.clear();
   }
 }
 
@@ -125,7 +180,7 @@ export const screenHandlers: Pick<{ [K in keyof SessionEvents]: (payload: Sessio
     noteEnded(data.peer_id, data.reason);
     markSharing(data.peer_id, false);
   },
-  'screen-audio-source': (data) => setScreenAudioSource(data.source),
+  'screen-audio-source': receiveAudio,
   'screen-share-stats': ({ generation, ...stats }) => {
     if (generation !== screenShareGeneration()) return;
     setShareStats(stats);
@@ -135,9 +190,7 @@ export const screenHandlers: Pick<{ [K in keyof SessionEvents]: (payload: Sessio
   'screen-share-fps-fallback': ({ generation, fps }) => {
     if (generation === screenShareGeneration()) showFpsFallback(fps);
   },
-  'screen-audio-failed': (reason) => setAppError(reason === 'window-audio-unavailable'
-    ? t('Screen sound is not shared: the selected window is no longer available.')
-    : t('Screen sound is not shared: {reason}', { reason })),
+  'screen-audio-failed': receiveAudio,
   'screen-share-ended': (data) => {
     if (typeof data !== 'string') {
       setLastEndedScreenShareGeneration((previous) => Math.max(previous, data.generation));

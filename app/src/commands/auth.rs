@@ -286,6 +286,7 @@ async fn close_session_locally(state: &AppState, reason: &[u8]) {
     *state.api.write().await = None;
     *state.current_user.write().await = None;
     *state.current_voice_channel.write().await = None;
+    *state.voice_uuid.write().await = None;
 }
 
 /// Ends the session on this device only (no server revoke, the stored token stays). Used for a

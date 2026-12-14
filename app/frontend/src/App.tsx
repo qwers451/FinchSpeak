@@ -14,7 +14,7 @@ import { TreeView } from './components/tree/TreeView';
 import { nestView } from './stores/nestView';
 import { prefs } from './stores/settingsStore';
 import { startDesktopSync } from './stores/desktop';
-import { restoreAudioDevices, restoreVoiceSettings } from './stores/voiceStore';
+import { activeVoiceChannel, joinVoice, restoreAudioDevices, restoreVoiceSettings } from './stores/voiceStore';
 import { MembersPanel } from './components/MembersPanel';
 import { WinterTree } from './components/WinterTree';
 import { MemberActivity } from './components/MemberActivity';
@@ -127,7 +127,14 @@ export function App() {
                 <p class="t2">{t('Pick a channel on the left to start chatting or talking.')}</p>
               </div>
             }>
-              <Show when={activeChannel()?.channel_type === 'text'} fallback={<VoicePanel />}>
+              <Show when={activeChannel()?.channel_type === 'text'} fallback={
+                <Show when={activeVoiceChannel()?.id === activeChannel()?.id} fallback={
+                  <main class="main voice-room">
+                    <h3 class="room-title">{activeChannel()?.name}</h3>
+                    <button class="btn primary" onClick={() => { const room = activeChannel(); if (room) void joinVoice(room); }}>{t('Join voice room')}</button>
+                  </main>
+                }><VoicePanel /></Show>
+              }>
                 <ChatArea />
               </Show>
             </Show>

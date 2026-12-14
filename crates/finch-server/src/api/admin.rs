@@ -126,6 +126,9 @@ pub async fn set_role_handler(
         }
     }
     sqlx::query("UPDATE users SET role = ? WHERE id = ?").bind(&request.role).bind(id.to_string()).execute(&state.pool).await?;
+    state.sessions.broadcast_all(finch_protocol::messages::ServerMessage::RoleChanged {
+        user_id: id, role: request.role.clone(),
+    }).await;
     audit::record(&state.pool, &auth, "role_changed", Some(&name_of(&state, &id.to_string()).await), Some(&format!("{current} -> {}", request.role))).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -409,14 +412,19 @@ pub async fn moderate_voice_handler(
     let target_peer = if request.action == "move" {
         Some(request.peer_id.ok_or_else(|| ServerError::BadRequest("peer_id is required to move someone".into()))?)
     } else {
-        None
+        request.peer_id
     };
-    let in_room = state
+    let mut candidates = state
         .sessions
         .sessions
         .iter()
-        .find(|s| s.user_id == id && s.current_voice_channel.is_some() && target_peer.is_none_or(|peer| s.peer_id == peer))
-        .map(|s| (s.peer_id, s.current_voice_channel.unwrap_or_default(), s.control_tx.clone(), s.sharing_screen, s.supports_voice_extensions));
+        .filter(|s| s.user_id == id && s.current_voice_channel.is_some() && target_peer.is_none_or(|peer| s.peer_id == peer))
+        .map(|s| (s.peer_id, s.current_voice_channel.unwrap_or_default(), s.control_tx.clone(), s.sharing_screen, s.supports_voice_extensions))
+        .take(2).collect::<Vec<_>>();
+    if candidates.len() > 1 {
+        return Err(ServerError::BadRequest("Choose a voice device".into()));
+    }
+    let in_room = candidates.pop();
     let Some((peer_id, short_id, control_tx, was_sharing, supports_voice_extensions)) = in_room else {
         return Err(ServerError::BadRequest("They are not in a voice room".into()));
     };

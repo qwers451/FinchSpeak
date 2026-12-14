@@ -273,9 +273,10 @@ fn requested_audio_source(scope: Option<&str>, kind: &str, window_pid: Option<u3
 /// Reserve before any await, including membership reads and the first frame.
 async fn prepare_screen_share<T, F: std::future::Future<Output = Result<T, String>>>(
     state: &AppState,
+    attempt_id: u64,
     prepare: impl FnOnce(u64) -> F,
 ) -> Result<(ScreenShareReservation, T), String> {
-    let reservation = state.reserve_screen_share()?;
+    let reservation = state.reserve_screen_attempt(attempt_id)?;
     let prepared = prepare(reservation.generation()).await?;
     state.with_screen_share(reservation.generation(), || Ok(()))?;
     Ok((reservation, prepared))
@@ -328,6 +329,8 @@ async fn finish_screen_share(state: &AppState, generation: Option<u64>, on_stopp
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Preserve the flat IPC arguments used by existing clients.
 pub async fn start_screen_share(
+    attempt_id: u64,
+    expected_session: Option<u64>,
     kind: String,
     id: u32,
     with_audio: Option<bool>,
@@ -341,10 +344,13 @@ pub async fn start_screen_share(
     let preflight_state = (*state).clone();
     let source_kind = kind.clone();
     let (reservation, (source, width, height, short_id, tx, connection, sender_peer_id, session_generation)) =
-        prepare_screen_share(&state, move |generation| async move {
+        prepare_screen_share(&state, attempt_id, move |generation| async move {
             let (short_id, tx, connection, sender_peer_id, session_generation) = {
                 let _transition = preflight_state.voice_transition.lock().await;
                 preflight_state.with_screen_share(generation, || Ok(()))?;
+                if expected_session.is_some_and(|expected| expected != preflight_state.session_generation.load(Ordering::SeqCst)) {
+                    return Err("screen-share-ended-before-start".into());
+                }
                 let short_id = (*preflight_state.current_voice_channel.read().await)
                     .ok_or_else(|| "Join a voice channel before sharing your screen".to_string())?;
                 let tx = preflight_state.control_tx.read().await.clone().ok_or_else(|| "Not connected via QUIC".to_string())?;
@@ -418,7 +424,7 @@ pub async fn start_screen_share(
                         AudioSourceKind::OnlyProcess(_) => "only-process",
                         AudioSourceKind::Device => "device",
                     };
-                    let _ = source_app_handle.emit("screen-audio-source", serde_json::json!({ "source": source }));
+                    let _ = source_app_handle.emit("screen-audio-source", serde_json::json!({ "generation": generation, "source": source }));
                     Ok(Box::new(capturer) as Box<dyn AudioPacketSource>)
                 }))
         });
@@ -428,7 +434,7 @@ pub async fn start_screen_share(
                 Ok(())
             })?,
             Err(e) => state.with_screen_share(generation, || {
-                let _ = audio_app_handle.emit("screen-audio-failed", e);
+                let _ = audio_app_handle.emit("screen-audio-failed", serde_json::json!({ "generation": generation, "reason": e }));
                 Ok(())
             })?,
         }
@@ -436,6 +442,18 @@ pub async fn start_screen_share(
     state.with_screen_share(generation, || Ok(()))?;
     info!("Started sharing {kind} {id} ({width}x{height})");
     Ok(reservation.commit())
+}
+
+async fn cancel_attempt(state: &AppState, attempt_id: u64) -> Result<(), String> {
+    if let Some(generation) = state.cancel_screen_attempt(attempt_id)? {
+        finish_screen_share(state, Some(generation), |_| {}).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_screen_share(attempt_id: u64, state: State<'_, AppState>) -> Result<(), String> {
+    cancel_attempt(&state, attempt_id).await
 }
 
 #[tauri::command]
@@ -649,6 +667,21 @@ mod minimized_window_tests {
 #[cfg(test)]
 mod audio_scope_tests {
     use super::*;
+    #[tokio::test]
+    async fn cancel_attempt_blocks_delayed_start_and_spares_next_sender() {
+        let state = AppState::new();
+        cancel_attempt(&state, 1).await.unwrap();
+        assert!(state.reserve_screen_attempt(1).is_err());
+        let old = state.reserve_screen_attempt(2).unwrap();
+        cancel_attempt(&state, 2).await.unwrap();
+        assert!(state.with_screen_share(old.generation(), || Ok(())).is_err());
+        let current = state.reserve_screen_attempt(3).unwrap().commit();
+        drop(old);
+        cancel_attempt(&state, 2).await.unwrap();
+        assert!(state.with_screen_share(current, || Ok(())).is_ok());
+        cancel_attempt(&state, 3).await.unwrap();
+        assert!(state.with_screen_share(current, || Ok(())).is_err());
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stop_during_first_frame_prevents_start_announcement() {
         let state = AppState::new();
@@ -658,7 +691,7 @@ mod audio_scope_tests {
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         let worker_state = state.clone();
         let worker = tokio::spawn(async move {
-            let (reservation, ()) = prepare_screen_share(&worker_state, |_| async move {
+            let (reservation, ()) = prepare_screen_share(&worker_state, 1, |_| async move {
                 let _ = entered_tx.send(());
                 resume_rx.await.map_err(|e| e.to_string())?;
                 Ok(())
@@ -680,7 +713,7 @@ mod audio_scope_tests {
     #[tokio::test]
     async fn failed_first_frame_releases_the_start_reservation() {
         let state = AppState::new();
-        let result = prepare_screen_share(&state, |_| async { Err::<(), _>("capture failed".to_string()) }).await;
+        let result = prepare_screen_share(&state, 1, |_| async { Err::<(), _>("capture failed".to_string()) }).await;
         assert!(matches!(result, Err(ref reason) if reason == "capture failed"));
         assert!(state.begin_screen_share().is_ok());
         state.stop_screen_share();
@@ -755,7 +788,7 @@ mod audio_scope_tests {
         let worker_state = state.clone();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let worker = tokio::spawn(async move {
-            prepare_screen_share(&worker_state, |_| async move {
+            prepare_screen_share(&worker_state, 1, |_| async move {
                 let _ = entered_tx.send(());
                 std::future::pending::<Result<(), String>>().await
             }).await.is_ok()
@@ -781,6 +814,18 @@ mod audio_scope_tests {
             assert_eq!(result, Err("screen-share-ended-before-start".to_string()));
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn fs_048_windows_sharing_a_pid_have_the_same_audio_source() {
+        let windows = [(10, 7), (11, 7), (12, 8)];
+        let audio = |id| {
+            let pid = windows.iter().find(|(window, _)| *window == id).map(|(_, pid)| *pid);
+            requested_audio_source(Some("window"), "window", pid)
+        };
+        assert_eq!(audio(10), Ok(AudioSourceKind::OnlyProcess(7)));
+        assert_eq!(audio(10), audio(11));
+        assert_ne!(audio(10), audio(12));
     }
 
     #[test]

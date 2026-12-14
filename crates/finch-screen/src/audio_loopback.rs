@@ -349,16 +349,9 @@ pub fn list_loopback_devices() -> Result<Vec<String>, LoopbackAudioError> {
     Ok(names)
 }
 
-/// Helper to search output and input devices by name.
-fn find_device_by_name(host: &cpal::Host, target_name: &str) -> Option<cpal::Device> {
+/// WASAPI loopback opens an input stream on an output endpoint only.
+fn find_device_by_name<H: HostTrait>(host: &H, target_name: &str) -> Option<H::Device> {
     if let Ok(devices) = host.output_devices() {
-        for d in devices {
-            if d.name().is_ok_and(|name| name == target_name) {
-                return Some(d);
-            }
-        }
-    }
-    if let Ok(devices) = host.input_devices() {
         for d in devices {
             if d.name().is_ok_and(|name| name == target_name) {
                 return Some(d);
@@ -483,21 +476,25 @@ impl ScreenAudioCapturer {
     }
 
     fn start_device_capture(config: ScreenAudioConfig) -> Result<Self, LoopbackAudioError> {
-        let host = cpal::default_host();
+        Self::start_device_on(&cpal::default_host(), config)
+    }
+
+    fn start_device_on(
+        host: &impl HostTrait<Device = cpal::Device>,
+        config: ScreenAudioConfig,
+    ) -> Result<Self, LoopbackAudioError> {
         let device = match &config.device_name {
             Some(name) => {
-                find_device_by_name(&host, name).ok_or(LoopbackAudioError::NoDeviceAvailable)?
+                find_device_by_name(host, name).ok_or(LoopbackAudioError::NoDeviceAvailable)?
             }
             None => host
                 .default_output_device()
-                .or_else(|| host.default_input_device())
                 .ok_or(LoopbackAudioError::NoDeviceAvailable)?,
         };
 
         // In WASAPI loopback, default_output_config() returns the output format of the device.
         let supported_config = device
             .default_output_config()
-            .or_else(|_| device.default_input_config())
             .map_err(LoopbackAudioError::DefaultConfigError)?;
 
         let sample_format = supported_config.sample_format();
@@ -820,6 +817,43 @@ mod tests {
 #[cfg(test)]
 mod source_tests {
     use super::*;
+
+    struct NoOutput;
+    impl HostTrait for NoOutput {
+        type Device = cpal::Device;
+        type Devices = std::iter::Empty<Self::Device>;
+        fn is_available() -> bool {
+            true
+        }
+        fn devices(&self) -> Result<Self::Devices, cpal::DevicesError> {
+            Ok(std::iter::empty())
+        }
+        fn default_output_device(&self) -> Option<Self::Device> {
+            None
+        }
+        fn default_input_device(&self) -> Option<Self::Device> {
+            panic!("must never request the default microphone")
+        }
+        fn input_devices(&self) -> Result<cpal::InputDevices<Self::Devices>, cpal::DevicesError> {
+            panic!("must never search microphones by name")
+        }
+    }
+
+    #[test]
+    fn fs_047_process_failure_without_output_never_requests_a_microphone() {
+        for device_name in [None, Some("Headset".to_owned())] {
+            let result = ScreenAudioCapturer::start_with_sources(
+                ScreenAudioConfig {
+                    device_name,
+                    ..Default::default()
+                },
+                true,
+                |_, _| Err(LoopbackAudioError::Wasapi("activation failed".into())),
+                |config| ScreenAudioCapturer::start_device_on(&NoOutput, config),
+            );
+            assert!(matches!(result, Err(LoopbackAudioError::NoDeviceAvailable)));
+        }
+    }
     #[cfg(windows)]
     #[test]
     fn activation_timeout_still_reaches_device_fallback_before_forwarder_deadline() {

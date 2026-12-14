@@ -3,6 +3,7 @@ import { api } from '../services/api';
 import type { ChannelUnread, Message } from '../types';
 import { activeChannel, messages } from './chatStore';
 import { currentUser } from './authStore';
+import { sessionGuard } from './sessionOwner';
 
 // --- unread messages ---------------------------------------------------------------------------
 
@@ -45,14 +46,17 @@ export function noteIncoming(message: Pick<Message, 'channel_id' | 'author_id' |
 }
 
 let readTimer: ReturnType<typeof setTimeout> | undefined;
-const readPending = new Map<string, string>();
+const readPending = new Map<string, { message: string; current: () => boolean }>();
 
 /** Tell the server how far a channel has been read (batched: only the newest per channel is sent). */
 function reportRead(channelId: string, messageId: string) {
-  readPending.set(channelId, messageId);
+  if (!currentUser()) return;
+  readPending.set(channelId, { message: messageId, current: sessionGuard() });
   clearTimeout(readTimer);
   readTimer = setTimeout(() => {
-    for (const [channel, message] of readPending) void api.markChannelRead(channel, message).catch(() => { /* retried with the next message */ });
+    for (const [channel, { message, current }] of readPending) {
+      if (current()) void api.markChannelRead(channel, message).catch(() => { /* retried with the next message */ });
+    }
     readPending.clear();
   }, 300);
 }
@@ -114,6 +118,9 @@ if (typeof window !== 'undefined') {
 }
 
 export function resetActivity() {
+  clearTimeout(readTimer);
+  readTimer = undefined;
+  readPending.clear();
   setUnread({});
   setTyping({});
   lastTypingSent = 0;

@@ -866,6 +866,10 @@ async fn handle_client_message(
         }
 
         ClientMessage::JoinVoice { channel_id } => {
+            if !is_voice_channel(pool, channel_id).await {
+                refuse_call(sessions, peer_id, 404, "Voice room unavailable");
+                return;
+            }
             // Re-joining the room the session is already in changes nothing, so it is not counted.
             let already_in_room = sessions.channel_to_short.get(&channel_id).map(|s| *s).is_some_and(|short| {
                 sessions.sessions.get(&peer_id).and_then(|s| s.current_voice_channel) == Some(short)

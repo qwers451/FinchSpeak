@@ -1,5 +1,6 @@
 import { createSignal, onCleanup, onMount, Show } from 'solid-js';
 import { saveAvatar } from '../../stores/profileStore';
+import { sessionGuard } from '../../stores/sessionOwner';
 import { Button, Icon, Modal, Slider } from '../../ui';
 import { t } from '../../i18n';
 
@@ -84,15 +85,20 @@ export function AvatarCropDialog(props: { file: File; onClose: () => void; onDon
 
   const upload = async () => {
     if (!canvas || busy()) return;
+    const current = sessionGuard();
     setBusy(true);
     setError(null);
     const blob = await new Promise<Blob | null>((resolve) => canvas!.toBlob(resolve, 'image/png'));
+    if (!current()) return;
     if (!blob) {
       setBusy(false);
       setLocalError('The picture could not be prepared');
       return;
     }
-    const failure = await saveAvatar(new Uint8Array(await blob.arrayBuffer()), 'image/png');
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (!current()) return;
+    const failure = await saveAvatar(bytes, 'image/png');
+    if (!current()) return;
     setBusy(false);
     if (failure?.kind === 'local') setLocalError(failure.message);
     else if (failure) setError({ kind: 'external', text: failure.message });

@@ -70,6 +70,7 @@ async fn supersede_session(state: &AppState) -> u64 {
     state.stop_screen_share();
     state.stop_watching().await;
     *state.current_voice_channel.write().await = None;
+    *state.voice_uuid.write().await = None;
     *state.mixer.lock().await = finch_audio::AudioMixer::new();
     generation
 }
@@ -159,12 +160,14 @@ async fn activate_session(session: &Session, state: &AppState, app_handle: &taur
     state
         .session_peer_id
         .store(session.session_peer_id, Ordering::SeqCst);
+    *state.voice_ack.write().await = Some(session.voice_ack.clone());
     *state.control_tx.write().await = Some(session.control_tx.clone());
     *state.quic_connection.write().await = Some(session.connection.clone());
     let _ = app_handle.emit(
         "authenticated",
         serde_json::json!({
             "session_generation": generation,
+            "voice_uuid": *state.voice_uuid.read().await,
             "session_peer_id": session.session_peer_id,
             "user_id": session.user_id,
             "channels": session.channels,
@@ -177,6 +180,8 @@ async fn activate_session(session: &Session, state: &AppState, app_handle: &taur
 async fn stop_share_on_connection_loss(state: &AppState, generation: u64) -> bool {
     let _transition = state.voice_transition.lock().await;
     if state.session_generation.load(Ordering::SeqCst) != generation { return false; }
+    *state.quic_connection.write().await = None;
+    *state.control_tx.write().await = None;
     state.music.suspend();
     state.stop_screen_share();
     true
@@ -289,8 +294,11 @@ async fn reconnect(
                 session.connection.close(0u32.into(), b"session replaced");
                 return None;
             }
+            let restored = restore_voice_membership(state, &session, generation).await;
+            let _transition = state.voice_transition.lock().await;
+            if state.session_generation.load(Ordering::SeqCst) != generation { return None; }
             activate_session(&session, state, app_handle).await;
-            if restore_voice_membership(state, &session, generation).await {
+            if restored && state.current_voice_channel.read().await.is_some() {
                 // Same control stream, so this is processed after the rejoin above.
                 *state.screen_viewer.lock().await = ScreenViewer::new();
                 resubscribe(state).await;
@@ -309,11 +317,24 @@ async fn reconnect(
 async fn restore_voice_membership(state: &AppState, session: &Session, generation: u64) -> bool {
     let _transition = state.voice_transition.lock().await;
     if state.session_generation.load(Ordering::SeqCst) != generation { return false; }
-    let channel = (*state.current_voice_channel.read().await).and_then(|short_id|
-        session.channels.iter().find(|channel| channel.short_id == short_id).map(|channel| channel.id));
-    let Some(channel_id) = channel else { return false; };
-    if session.control_tx.send(ClientMessage::JoinVoice { channel_id }).await.is_err() { return false; }
-    state.music.set_room(Some(channel_id));
+    let Some(short) = *state.current_voice_channel.read().await else { return false; };
+    let expected = *state.voice_uuid.read().await;
+    let room = session.initial_state.channels.iter().find(|room|
+        Some(room.id) == expected && room.short_id == short &&
+        room.channel_type == finch_protocol::models::ChannelType::Voice);
+    let confirmed = match room {
+        Some(room) => session.voice_ack.join(&session.control_tx, &session.connection, room.id).await.is_ok(),
+        None => false,
+    };
+    if !confirmed {
+        state.audio_engine.lock().await.stop();
+        state.stop_watching().await;
+        state.music.set_room(None);
+        *state.current_voice_channel.write().await = None;
+        *state.voice_uuid.write().await = None;
+        return false;
+    }
+    state.music.set_room(expected);
     let _ = session.control_tx.send(ClientMessage::UpdateVoiceState {
         muted: state.is_muted.load(Ordering::SeqCst),
         deafened: state.is_deafened.load(Ordering::SeqCst),
@@ -506,6 +527,9 @@ fn emit_control(msg: ServerMessage, app_handle: &tauri::AppHandle) {
         }
         ServerMessage::UserTyping { channel_id, user_id, username } => {
             let _ = app_handle.emit("user-typing", serde_json::json!({ "channel_id": channel_id, "user_id": user_id, "username": username }));
+        }
+        ServerMessage::RoleChanged { user_id, role } => {
+            let _ = app_handle.emit("role-changed", serde_json::json!({ "user_id": user_id, "role": role }));
         }
         ServerMessage::UserProfileChanged { user_id, display_name } => {
             let _ = app_handle.emit("user-profile-changed", serde_json::json!({ "user_id": user_id, "display_name": display_name }));
@@ -795,6 +819,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reused_short_id_cannot_restore_another_voice_room() -> anyhow::Result<()> {
+        let server = TestServer::start().await?;
+        let client = TestClient::register(&server, "reusedroom").await?;
+        let mut session = client.session.clone();
+        let (tx, mut rx) = mpsc::channel(8);
+        session.control_tx = tx;
+        let state = AppState::new();
+        *state.current_voice_channel.write().await = Some(client.channel(finch_protocol::models::ChannelType::Voice).1);
+        *state.voice_uuid.write().await = Some(uuid::Uuid::nil());
+        assert!(!restore_voice_membership(&state, &session, 0).await);
+        assert!(state.current_voice_channel.read().await.is_none());
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pending_leave_prevents_reconnect_from_restoring_stale_membership() -> anyhow::Result<()> {
         let server = TestServer::start().await?;
         let client = TestClient::register(&server, "rejoinrace").await?;
@@ -803,12 +843,14 @@ mod tests {
         session.control_tx = tx;
         let state = AppState::new();
         *state.current_voice_channel.write().await = Some(client.channel(finch_protocol::models::ChannelType::Voice).1);
+        *state.voice_uuid.write().await = Some(client.channel(finch_protocol::models::ChannelType::Voice).0);
         let transition = state.voice_transition.lock().await;
         let cloned = state.clone();
         let restoring = tokio::spawn(async move { restore_voice_membership(&cloned, &session, 0).await });
         assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv()).await.is_err(),
             "automatic rejoin must wait until the explicit leave has completed");
         *state.current_voice_channel.write().await = None;
+        *state.voice_uuid.write().await = None;
         drop(transition);
         assert!(!restoring.await?);
         assert!(rx.try_recv().is_err());

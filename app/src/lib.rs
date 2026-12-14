@@ -324,6 +324,7 @@ pub fn run() {
             commands::screen::list_screen_sources,
             commands::screen::process_loopback_supported,
             commands::screen::start_screen_share,
+            commands::screen::cancel_screen_share,
             commands::screen::stop_screen_share,
         ])
         .build(tauri::generate_context!())

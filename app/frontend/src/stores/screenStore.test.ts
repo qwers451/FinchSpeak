@@ -165,13 +165,41 @@ it('AUD-018 the snapshot tells a late joiner who is already sharing', () => {
   expect(allVoiceParticipants()[0].is_sharing).toBe(true);
 });
 
+it('FS-041 a late start A cannot overwrite or stop B', async () => {
+  let resolve!: (generation: number) => void;
+  const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(28)
+    .mockImplementationOnce(() => new Promise<number>(done => { resolve = done; }));
+  const cancel = vi.spyOn(api, 'cancelScreenShare').mockResolvedValue();
+  const stop = vi.spyOn(api, 'stopScreenShare').mockResolvedValue();
+  const old = startSharing('monitor', 1, false, 'A');
+  await startSharing('monitor', 2, true, 'B');
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(start.mock.calls[0][6]);
+  expect(start.mock.calls[1][6]).toBeGreaterThan(start.mock.calls[0][6]);
+  resolve(27);
+  await old;
+  sessionHandlers['screen-audio-failed']({ generation: 27, reason: 'stale' });
+  expect(sharingInfo()).toMatchObject({ label: 'B', audio: true });
+  expect(appError()).toBeNull();
+  expect(stop).not.toHaveBeenCalled();
+});
+
+it('FS-043 handles an early audio failure only for the generation that started', async () => {
+  vi.spyOn(api, 'startScreenShare').mockResolvedValue(17);
+  const ready = startSharing('monitor', 1, true);
+  sessionHandlers['screen-audio-failed']({ generation: 17, reason: 'output lost' });
+  sessionHandlers['screen-audio-failed']({ generation: 16, reason: 'stale' });
+  await ready;
+  expect(sharingInfo()?.audio).toBe(false);
+  expect(appError()).toContain('output lost');
+});
+
 it('AUD-018 the screen sound is requested only when asked for, and failures are shown', async () => {
-  const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue();
+  const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(7);
   await startSharing('monitor', 1);
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30, undefined);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30, undefined, expect.any(Number), null);
   await startSharing('monitor', 1, true);
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, true, 'system', 30, undefined);
-  sessionHandlers['screen-audio-failed']('no output device');
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, true, 'system', 30, undefined, expect.any(Number), null);
+  sessionHandlers['screen-audio-failed']({ generation: 7, reason: 'no output device' });
   expect(appError()).toContain('no output device');
 });
 
@@ -181,18 +209,23 @@ it('AUD-018 the screen sound has its own volume key, apart from the voice', () =
 });
 
 it('tracks the actual screen audio source and clears it when sharing ends', async () => {
-  sessionHandlers['screen-audio-source']({ source: 'device' });
+  vi.spyOn(api, 'startScreenShare').mockResolvedValue(7);
+  await startSharing('monitor', 1, true);
+  sessionHandlers['screen-audio-source']({ generation: 7, source: 'device' });
   expect(screenAudioSource()).toBe('device');
   vi.spyOn(api, 'stopScreenShare').mockResolvedValue();
   await stopSharing();
   expect(screenAudioSource()).toBeNull();
-  sessionHandlers['screen-audio-source']({ source: 'all-except-self' });
+  sessionHandlers['screen-audio-source']({ generation: 7, source: 'all-except-self' });
+  expect(screenAudioSource()).toBeNull();
   sessionHandlers['screen-share-ended']('window closed');
   expect(screenAudioSource()).toBeNull();
 });
 
-it('explains a missing window without broadening the chosen audio scope', () => {
-  sessionHandlers['screen-audio-failed']('window-audio-unavailable');
+it('explains a missing window without broadening the chosen audio scope', async () => {
+  vi.spyOn(api, 'startScreenShare').mockResolvedValue(7);
+  await startSharing('window', 1, true, 'Notes', 'window');
+  sessionHandlers['screen-audio-failed']({ generation: 7, reason: 'window-audio-unavailable' });
   expect(appError()).toBe(t('Screen sound is not shared: the selected window is no longer available.'));
 });
 it('does not resurrect a share that ended while audio was starting', async () => {
@@ -257,7 +290,7 @@ it('a room-changed end of our current share stops it without an error message', 
 it('a 60 FPS share that the computer cannot keep up with falls back to 30 and says so', async () => {
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(10);
   await startSharing('monitor', 1, false, 'DISPLAY1', 'system', 60);
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60, undefined);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60, undefined, expect.any(Number), null);
   expect(sharingInfo()?.fps).toBe(60);
   sessionHandlers['screen-share-fps-fallback']({ generation: 10, fps: 30 });
   expect(sharingInfo()?.fps).toBe(30);

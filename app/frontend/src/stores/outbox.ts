@@ -1,3 +1,5 @@
+import { currentUser, sessionServer } from './authStore';
+
 // Messages that could not be sent are kept here so they survive a restart and can be sent again
 // with the same client id (the server ignores a second copy of an id it already stored).
 export interface OutboxEntry {
@@ -9,12 +11,24 @@ export interface OutboxEntry {
   timestamp: number;
 }
 
-const KEY = 'finchspeak.outbox';
+// The legacy finchspeak.outbox has no owner. Never read, migrate or erase it.
+function storageKey(): string | null {
+  const id = currentUser()?.id;
+  if (!id) return null;
+  try {
+    const url = new URL(sessionServer().trim());
+    if (url.origin === 'null') return null;
+    const server = url.origin + url.pathname.replace(/\/+$/, '');
+    return 'finchspeak.outbox.v2:' + JSON.stringify([server, id]);
+  } catch { return null; }
+}
 const MAX_ENTRIES = 50;
 
 export function readOutbox(): OutboxEntry[] {
   try {
-    const parsed = JSON.parse(localStorage.getItem(KEY) ?? '[]');
+    const key = storageKey();
+    if (!key) return [];
+    const parsed = JSON.parse(localStorage.getItem(key) ?? '[]');
     return Array.isArray(parsed) ? parsed.filter((entry) => entry && typeof entry.client_msg_id === 'string' && typeof entry.channel_id === 'string') : [];
   } catch {
     return [];
@@ -23,7 +37,8 @@ export function readOutbox(): OutboxEntry[] {
 
 function write(entries: OutboxEntry[]) {
   try {
-    localStorage.setItem(KEY, JSON.stringify(entries.slice(-MAX_ENTRIES)));
+    const key = storageKey();
+    if (key) localStorage.setItem(key, JSON.stringify(entries.slice(-MAX_ENTRIES)));
   } catch { /* storage unavailable: the message just does not survive a restart */ }
 }
 
@@ -41,5 +56,6 @@ export function outboxForChannel(channelId: string): OutboxEntry[] {
 }
 
 export function clearOutbox() {
-  try { localStorage.removeItem(KEY); } catch { /* nothing to clear */ }
+  const key = storageKey();
+  if (key) try { localStorage.removeItem(key); } catch { /* nothing to clear */ }
 }
