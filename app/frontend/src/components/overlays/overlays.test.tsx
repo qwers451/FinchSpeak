@@ -124,6 +124,19 @@ it('? opens the list of shortcuts unless a text field has the focus; Esc closes 
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 
+it('FS-021 keeps Ctrl+K inside an existing modal', async () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  dispose = render(() => <Overlays />, host);
+  const viewer = document.createElement('div');
+  viewer.setAttribute('aria-modal', 'true');
+  document.body.appendChild(viewer);
+  press('k', { code: 'KeyK', ctrlKey: true });
+  await flush();
+  expect(document.querySelector('input[aria-label="Channel name"]')).toBeNull();
+  viewer.remove();
+});
+
 it('Ctrl+K finds a channel by a part of its name and opens it with Enter', async () => {
   vi.spyOn(api, 'fetchChannelMessages').mockResolvedValue({ channel_id: 'c2', messages: [], has_more: false });
   const host = document.createElement('div');

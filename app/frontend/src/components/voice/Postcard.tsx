@@ -3,7 +3,7 @@ import { Portal } from 'solid-js/web';
 import { locale, t } from '../../i18n';
 import { api } from '../../services/api';
 import { MAX_ATTACHMENT_BYTES } from '../../stores/attachmentStore';
-import { channels } from '../../stores/chatStore';
+import { canQueueMessage, channels, observeDelivery, sendPostcard } from '../../stores/chatStore';
 import { currentUser } from '../../stores/authStore';
 import { currentSessionGeneration, knownUsers, nativeSessionGeneration } from '../../stores/sessionStore';
 import { activeVoiceChannel, voiceParticipants } from '../../stores/voiceStore';
@@ -57,7 +57,9 @@ function Preview(props: { close: () => void }) {
   const destinations = () => channels().filter(channel => channel.channel_type === 'text');
   const selected = () => destinations().find(channel => channel.id === target());
   createEffect(() => { if (target() && !selected()) setTarget(''); });
-  onCleanup(() => { disposed = true; });
+  let pending: { id: string; channel: string; attachment: string } | undefined;
+  let unsubscribe: (() => void) | undefined;
+  onCleanup(() => { disposed = true; unsubscribe?.(); });
   onMount(() => {
     paintPostcard(canvas, scene).then(setPng).catch(() => setError(t('Could not create the postcard.')));
   });
@@ -77,6 +79,7 @@ function Preview(props: { close: () => void }) {
     const file = png();
     const channel = selected();
     if (!file || !channel || sending() || sent()) return;
+    if (pending?.channel !== channel.id && !canQueueMessage()) return;
     if (file.size > MAX_ATTACHMENT_BYTES) {
       setError(t('The postcard is too large to send. Save it locally.'));
       return;
@@ -84,17 +87,30 @@ function Preview(props: { close: () => void }) {
     setSending(true);
     setError('');
     try {
-      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-      if (disposed || !valid() || selected()?.id !== channel.id) throw Error();
-      const info = await api.uploadFile(filename, 'image/png', bytes);
-      if (disposed || !valid() || selected()?.id !== channel.id || !info?.id) throw Error();
-      await api.sendTextMessage(channel.id, '', [info.id], crypto.randomUUID());
-      setSent(t('Sent to #{channel}', { channel: channel.name }));
-    } catch { setError(t('Could not send the postcard. Try again.')); }
-    finally { setSending(false); }
+      if (pending?.channel !== channel.id) {
+        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        if (disposed || !valid() || selected()?.id !== channel.id) throw Error();
+        const info = await api.uploadFile(filename, 'image/png', bytes);
+        if (disposed || !valid() || selected()?.id !== channel.id || !info?.id) throw Error();
+        pending = { id: crypto.randomUUID(), channel: channel.id, attachment: info.id };
+      }
+      unsubscribe?.();
+      unsubscribe = observeDelivery(pending.id, result => {
+        if (disposed || !valid() || selected()?.id !== channel.id) return;
+        setSending(false);
+        if (result === 'confirmed') {
+          setError('');
+          setSent(t('Sent to #{channel}', { channel: channel.name }));
+        } else setError(result === 'unknown' ? t('Delivery unconfirmed') : t('Could not send the postcard. Try again.'));
+      });
+      if (!sendPostcard(channel.id, pending.attachment, pending.id)) throw Error();
+    } catch {
+      setSending(false);
+      setError(t('Could not send the postcard. Try again.'));
+    }
   }
 
-  return <Modal open onClose={props.close} title={t('New Year postcard')} width="min(730px, 100%)">
+  return <Modal open focusClose onClose={props.close} title={t('New Year postcard')} width="min(730px, 100%)">
     <div class="postcard">
       <canvas ref={canvas} role="img" aria-label={[scene.title, scene.room, scene.date, ...scene.guests.map(g => g.name)].join(', ')} />
       <Show when={!png() && !error()}><span role="status">{t('Drawing the postcard…')}</span></Show>

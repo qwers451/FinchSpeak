@@ -1,9 +1,9 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from 'solid-js';
-import { closeEndedShare, endedShare, stopWatching, watching } from '../../stores/screenStore';
+import { closeEndedShare, endedShare, stopWatching } from '../../stores/screenStore';
 import { connectionStatus, knownUsers } from '../../stores/sessionStore';
 import { allVoiceParticipants, pingRtt } from '../../stores/voiceStore';
-import { viewerStats } from '../../stores/screenState';
+import { receiverReady, viewerStats, viewerTarget as watching } from '../../stores/screenState';
 import './stream.css';
 import { screenAudioKey, setVolume, volumeFor } from '../../stores/volumeStore';
 import { Button, Icon, Slider, pushToast } from '../../ui';
@@ -16,8 +16,8 @@ import { parseVideoChunk } from './videoChunk';
 const CODEC = 'avc1.42C033';
 /** The HUD fades out after this long without the mouse moving. */
 const HUD_HIDE_MS = 3000;
-/** One recovery burst can contain an IDR followed by all 64 buffered deltas. */
-const MAX_DECODE_QUEUE = 65;
+/** Cap decoder backlog to roughly 200 ms at 30 fps. */
+const MAX_DECODE_QUEUE = 6;
 
 const INITIAL: ViewerSnapshot = { status: 'connecting', endReason: null, fps: 0, bitrateKbps: 0, width: 0, height: 0, wantKeyFrame: false };
 
@@ -28,6 +28,7 @@ export function ViewerPanel() {
 }
 
 function Viewer(props: { peerId: number; userId: string }) {
+  const target = watching()!;
   // The share this panel subscribed to; it unsubscribes only while that is still what we watch.
   const ownUserId = props.userId;
   const ownPeerId = props.peerId;
@@ -69,12 +70,12 @@ function Viewer(props: { peerId: number; userId: string }) {
   };
 
   /** Throw the decoder away and start clean: the next picture must be a key frame, which we ask for now. */
-  const resyncDecoder = () => {
+  const resyncDecoder = (ask = true) => {
     if (closed) return;
     if (decoder && decoder.state !== 'closed') { try { decoder.close(); } catch { /* already closed */ } }
     waitingForKey = true;
     createDecoder();
-    askForKeyFrame();
+    if (ask) askForKeyFrame();
   };
 
   const createDecoder = () => {
@@ -161,6 +162,7 @@ function Viewer(props: { peerId: number; userId: string }) {
     onCleanup(() => document.removeEventListener('visibilitychange', onVisibility));
 
     if (typeof (window as unknown as { VideoDecoder?: unknown }).VideoDecoder === 'undefined') {
+      receiverReady(target, null);
       machine.unsupported();
       setView(machine.tick(performance.now()));
       return;
@@ -172,16 +174,20 @@ function Viewer(props: { peerId: number; userId: string }) {
       createDecoder();
       const onFrameChannel = new Channel<ArrayBuffer>();
       onFrameChannel.onmessage = (message: ArrayBuffer) => {
-        if (closed) return;
         const chunk = parseVideoChunk(message);
         if (!chunk) return;
+        if (chunk.ticket !== undefined) void invoke('ack_video_frame', { ticket: chunk.ticket }).catch(console.error);
+        if (closed) return;
         machine.chunk(chunk.data.byteLength);
         if (!decoder || decoder.state !== 'configured') return;
         if (pageHidden()) { waitingForKey = true; return; }
-        if (decoder.decodeQueueSize >= MAX_DECODE_QUEUE) { resyncDecoder(); return; }
+        if (decoder.decodeQueueSize >= MAX_DECODE_QUEUE) {
+          resyncDecoder(!chunk.isKey);
+          if (!chunk.isKey || !decoder || decoder.state !== 'configured') return;
+        }
         if (waitingForKey && !chunk.isKey) return;
         // Real time in microseconds; it must strictly increase for the decoder.
-        const now = Math.round(performance.now() * 1000);
+        const now = chunk.timestamp !== undefined ? chunk.timestamp * 1000 : Math.round(performance.now() * 1000);
         const timestamp = now > lastTimestamp ? now : lastTimestamp + 1;
         try {
           decoder.decode(new EncodedVideoChunk({ type: chunk.isKey ? 'key' : 'delta', timestamp, data: chunk.data }));
@@ -194,8 +200,10 @@ function Viewer(props: { peerId: number; userId: string }) {
           askForKeyFrame();
         }
       };
-      await invoke('register_video_channel', { onFrame: onFrameChannel });
+      receiverReady(target, onFrameChannel);
     } catch (err) {
+      if (closed) return;
+      receiverReady(target, null);
       console.error('Failed to initialize VideoDecoder:', err);
       machine.unsupported();
       setView(machine.tick(performance.now()));

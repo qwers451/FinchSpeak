@@ -2,9 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
 import { currentUser, loginUser, logoutUser, setCurrentUser, setServerUrl } from './authStore';
 import { markRead } from './activityStore';
+import { sessionHandlers } from './sessionStore';
 import {
-  discardFailed, handleIncomingMessage, handleMessageDeleted, handleMessageRejected, hasMoreHistory, loadOlder, messages,
-  replyingTo, retryMessage, selectChannel, sendMessage, setActiveChannel, setMessages, setReplyingTo,
+  activeChannel, channels, discardFailed, handleChannelCreated, handleChannelDeleted, handleChannelUpdated, handleIncomingMessage,
+  handleMessageDeleted, handleMessageEdited, handleMessageRejected, handleReactionChanged, hasMoreHistory, loadChannels, loadOlder, messages,
+  replyingTo, resetChatState, retryMessage, selectChannel, sendMessage, setActiveChannel, setChannels, setMessages, setReplyingTo,
 } from './chatStore';
 import { readOutbox } from './outbox';
 import { appError, setAppError } from './notificationStore';
@@ -16,18 +18,47 @@ const live = (id: string, content = id) => ({ message_id: id, channel_id: 'chat'
 beforeEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
-  setMessages([]);
+  resetChatState();
   setActiveChannel(channel);
+  setChannels([channel]);
   setServerUrl('https://one.example');
   setCurrentUser({ id: 'me', username: 'me', display_name: 'Me', role: 'member' });
 });
 
 describe('chat regressions', () => {
+  it('FS-057 missing echo after reconnect lets the author retry the same file and id', async () => {
+    const send = vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+    vi.spyOn(api, 'fetchChannelMessages').mockResolvedValue({ channel_id: 'chat', has_more: false, messages: [] });
+    await sendMessage('where?', ['file']);
+    const first = messages()[0];
+    sessionHandlers.reconnected(null);
+    await Promise.resolve();
+    expect(messages()[0].state).toBe('unknown');
+    await retryMessage(first.id);
+    expect(send.mock.calls[1]).toEqual(['chat', 'where?', ['file'], first.client_msg_id, undefined]);
+    handleIncomingMessage({ ...live('stored'), author_id: 'me', client_msg_id: first.client_msg_id });
+    expect(readOutbox()).toEqual([]);
+    expect(messages().map(message => message.id)).toEqual(['stored']);
+  });
+
+  it('FS-058 preserves the first attachment and reply when the queue fills', async () => {
+    const send = vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+    handleIncomingMessage(live('parent'));
+    setReplyingTo(messages()[0]);
+    for (let i = 0; i < 51; i++) await sendMessage('more-' + i, ['file-' + i]);
+    const first = messages()[1];
+    expect.soft(send).toHaveBeenCalledTimes(50);
+    expect.soft(messages()).toHaveLength(51);
+    handleMessageRejected({ client_msg_id: first.client_msg_id!, code: 429, message: 'slow down' });
+    await retryMessage(first.id);
+    expect(send).toHaveBeenLastCalledWith('chat', 'more-0', ['file-0'], first.client_msg_id, 'parent');
+    expect(readOutbox()).toHaveLength(50);
+  });
   it('FS-002 binds storage to the actual login address even if the form changes while awaiting login', async () => {
     const alice = currentUser()!;
     vi.spyOn(api, 'logout').mockResolvedValue();
     vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
-    vi.spyOn(api, 'listChannels').mockResolvedValue([]);
+    vi.spyOn(api, 'listChannels').mockResolvedValue([channel]);
     vi.spyOn(api, 'login').mockImplementation(async () => {
       setServerUrl('https://two.example');
       return alice;
@@ -63,7 +94,7 @@ describe('chat regressions', () => {
     setServerUrl('https://one.example');
     setCurrentUser(alice);
     await selectChannel(channel);
-    expect(messages()).toMatchObject([{ content: 'private', state: 'failed' }]);
+    expect(messages()).toMatchObject([{ content: 'private', state: 'unknown' }]);
     expect(localStorage.getItem('finchspeak.outbox')).toBe(legacy);
   });
 
@@ -170,13 +201,13 @@ describe('chat regressions', () => {
     expect(messages()).toHaveLength(2);
   });
 
-  it('keeps chronological order when refreshing the same channel', async () => {
+  it('replaces stored messages missing from a complete refresh of the same channel', async () => {
     setMessages([{ id: 'older', channel_id: 'chat', author_id: 'other', author_name: 'Other', content: 'older', attachments: [], timestamp: 1 }]);
     vi.spyOn(api, 'fetchChannelMessages').mockResolvedValue({ channel_id: 'chat', has_more: false, messages: [
       { id: 'newer', author_id: 'other', author_name: 'Other', content: 'newer', attachments: [], timestamp: 2 },
     ] });
     await selectChannel(channel);
-    expect(messages().map((message) => message.id)).toEqual(['older', 'newer']);
+    expect(messages().map((message) => message.id)).toEqual(['newer']);
   });
 
   it('reconciles pending messages included in history before their live echo', async () => {
@@ -191,6 +222,88 @@ describe('chat regressions', () => {
     await loading;
     handleIncomingMessage({ ...live('persisted', 'same'), author_id: 'me' });
     expect(messages().map((message) => message.id)).toEqual(['persisted']);
+    expect(readOutbox()).toEqual([]);
+  });
+
+  it('FS-053 reconnect drops deleted stored messages and keeps the local outbox', async () => {
+    const fetch = vi.spyOn(api, 'fetchChannelMessages')
+      .mockResolvedValueOnce({ channel_id: 'chat', has_more: false, messages: [stored('keep', 1), stored('deleted', 2)] })
+      .mockResolvedValueOnce({ channel_id: 'chat', has_more: false, messages: [stored('keep', 1)] });
+    vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+    await selectChannel(channel);
+    await sendMessage('local', ['file']);
+
+    sessionHandlers.reconnected(null);
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(messages()).toMatchObject([{ id: 'keep' }, { content: 'local', state: 'unknown' }]);
+    });
+  });
+
+  it('FS-054 reconnect pages from the refreshed continuous history', async () => {
+    const page = (first: number, last: number) => ({
+      channel_id: 'chat', has_more: first > 1,
+      messages: Array.from({ length: last - first + 1 }, (_, index) => stored('m' + (first + index), first + index)),
+    });
+    const fetch = vi.spyOn(api, 'fetchChannelMessages')
+      .mockResolvedValueOnce(page(1, 50))
+      .mockResolvedValueOnce(page(101, 150))
+      .mockResolvedValueOnce(page(51, 100))
+      .mockResolvedValueOnce(page(1, 50));
+    await selectChannel(channel);
+    sessionHandlers.reconnected(null);
+    await vi.waitFor(() => expect(messages().at(-1)?.id).toBe('m150'));
+    await loadOlder();
+    expect(fetch).toHaveBeenLastCalledWith('chat', undefined, 50, 'm101');
+    await loadOlder();
+    expect(fetch).toHaveBeenLastCalledWith('chat', undefined, 50, 'm51');
+    expect(messages().map(message => message.id)).toEqual(page(1, 150).messages.map(message => message.id));
+  });
+
+  it('FS-055 closes a channel missing from the authenticated snapshot', () => {
+    const fetch = vi.spyOn(api, 'fetchChannelMessages').mockResolvedValue({ channel_id: 'chat', has_more: false, messages: [] });
+    setMessages([{ ...stored('deleted-with-channel', 1), channel_id: 'chat' }]);
+    sessionHandlers.authenticated({
+      user_id: 'me', session_peer_id: 1, channels: [],
+      initial_state: { channels: [], online_users: [], voice_states: [] },
+    });
+    sessionHandlers.reconnected(null);
+    expect(activeChannel()).toBeNull();
+    expect(messages()).toEqual([]);
+    expect(sendMessage('do not send')).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('FS-056 applies edits, deletes and reactions over a late history page', async () => {
+    let finish!: (value: Awaited<ReturnType<typeof api.fetchChannelMessages>>) => void;
+    vi.spyOn(api, 'fetchChannelMessages').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const loading = selectChannel(channel);
+    handleMessageDeleted({ message_id: 'm7' });
+    handleMessageEdited({ message_id: 'm8', content: 'edited', edited_at: 20 });
+    handleReactionChanged({ message_id: 'm9', user_id: 'me', emoji: 'yes', added: true });
+    finish({ channel_id: 'chat', has_more: false, messages: [
+      stored('m7', 7), stored('m8', 8), stored('m9', 9),
+    ] });
+    await loading;
+    expect(messages()).toMatchObject([
+      { id: 'm8', content: 'edited', edited_at: 20 },
+      { id: 'm9', reactions: [{ emoji: 'yes', user_ids: ['me'] }] },
+    ]);
+  });
+
+  it('FS-060 preserves channel changes over a late list response', async () => {
+    const created = { ...channel, id: 'created', position: 2 };
+    const deleted = { ...channel, id: 'deleted', position: 1 };
+    let finish!: (value: Channel[]) => void;
+    vi.spyOn(api, 'listChannels').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    setChannels([channel, deleted]);
+    const loading = loadChannels();
+    handleChannelCreated(created);
+    handleChannelUpdated({ ...channel, name: 'renamed' });
+    handleChannelDeleted(deleted.id);
+    finish([channel, deleted]);
+    await loading;
+    expect(channels()).toEqual([{ ...channel, name: 'renamed' }, created]);
   });
 
   // --- AUD-036: messages are matched by the id the client chose, never by their text ---

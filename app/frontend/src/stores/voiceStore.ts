@@ -334,15 +334,21 @@ export function handlePushToTalk(pressed: boolean) {
 }
 
 let roomRequest = 0;
+export const [joiningVoiceChannelId, setJoiningVoiceChannelId] = createSignal<string | null>(null);
+
 export async function joinVoice(channel: Channel) {
   const request = ++roomRequest;
+  const owner = sessionGuard();
+  const valid = () => request === roomRequest && owner();
+  setJoiningVoiceChannelId(null);
   await restoreAudioDevices();
-  if (!await restoreVoiceSettings()) return;
+  if (!valid() || !await restoreVoiceSettings() || !valid()) return;
   try {
     const previous = activeVoiceChannel();
-    if (request !== roomRequest) return;
+    if (!valid()) return;
+    setJoiningVoiceChannelId(channel.id);
     await api.joinVoiceChannel(channel.id, channel.short_id);
-    if (request !== roomRequest) return;
+    if (!valid()) return;
     // The backend ends our share (announced by screen-share-ended) and stops the one we watched;
     // only the watched share is cleared here.
     if (previous && previous.id !== channel.id) {
@@ -352,18 +358,23 @@ export async function joinVoice(channel: Channel) {
     setActiveVoiceChannel(channel);
     feedback('join');
   } catch (err) {
-    if (request !== roomRequest || err === 'room refused') return;
+    if (!valid() || err === 'room refused') return;
     console.error('Failed to join voice channel:', err);
     setAppError(t('Could not join voice: {error}', { error: describeError(err) }));
+  } finally {
+    if (valid()) setJoiningVoiceChannelId(null);
   }
 }
 
 export async function leaveVoice() {
   const request = ++roomRequest;
+  const owner = sessionGuard();
+  const valid = () => request === roomRequest && owner();
+  setJoiningVoiceChannelId(null);
   const wasInRoom = activeVoiceChannel() !== null;
   try {
     await api.leaveVoiceChannel();
-    if (request !== roomRequest) return;
+    if (!valid()) return;
     resetScreenState();
     setActiveVoiceChannel(null);
     setSpeakingPeers(new Set<number>());

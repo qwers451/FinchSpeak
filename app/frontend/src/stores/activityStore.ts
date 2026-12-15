@@ -1,7 +1,7 @@
 import { createSignal } from 'solid-js';
 import { api } from '../services/api';
 import type { ChannelUnread, Message } from '../types';
-import { activeChannel, messages } from './chatStore';
+import { activeChannel } from './chatStore';
 import { currentUser } from './authStore';
 import { sessionGuard } from './sessionOwner';
 
@@ -25,9 +25,8 @@ export function isMentioned(message: Pick<Message, 'content' | 'mentions'>, user
 
 /** What the server says is unread (on sign-in and after a reconnect). */
 export function setUnreadFromServer(list: ChannelUnread[] | undefined) {
-  const open = activeChannel()?.id;
   setUnread(Object.fromEntries((list ?? [])
-    .filter((entry) => entry.count > 0 && !(entry.channel_id === open && document.hasFocus()))
+    .filter(entry => entry.count > 0)
     .map((entry) => [entry.channel_id, { count: entry.count, mention: entry.mentions > 0, mentions: entry.mentions, firstUnreadId: entry.first_unread_id ?? null }])));
 }
 
@@ -107,14 +106,6 @@ export function notifyTyping(channelId: string, now = Date.now()) {
   if (now - lastTypingSent < TYPING_SEND_EVERY_MS) return;
   lastTypingSent = now;
   void api.sendTyping(channelId).catch(() => { /* a missing hint is not worth an error */ });
-}
-
-// Coming back to the window marks the open channel as read.
-if (typeof window !== 'undefined') {
-  window.addEventListener('focus', () => {
-    const channel = activeChannel();
-    if (channel) markRead(channel.id, [...messages()].reverse().find((message) => !message.state)?.id);
-  });
 }
 
 export function resetActivity() {

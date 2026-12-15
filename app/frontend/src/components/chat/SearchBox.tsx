@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, Show } from 'solid-js';
+import { createEffect, on, createSignal, For, onCleanup, Show } from 'solid-js';
 import { api } from '../../services/api';
 import { activeChannel, revealMessage } from '../../stores/chatStore';
 import type { SearchHit } from '../../types';
@@ -33,11 +33,18 @@ export function SearchBox() {
   const [busy, setBusy] = createSignal(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let serial = 0;
-  onCleanup(() => clearTimeout(timer));
+  const invalidate = () => {
+    serial++;
+    clearTimeout(timer);
+    setHits(null);
+    setBusy(false);
+  };
+  onCleanup(invalidate);
 
   const run = async () => {
     const query = text().trim();
-    const mine = ++serial;
+    invalidate();
+    const mine = serial;
     if (!query) {
       setHits(null);
       return;
@@ -53,17 +60,17 @@ export function SearchBox() {
     }
   };
   const schedule = () => {
-    clearTimeout(timer);
+    invalidate();
     timer = setTimeout(() => void run(), DEBOUNCE_MS);
   };
   const close = () => {
-    serial++;
+    invalidate();
     setText('');
-    setHits(null);
   };
+  createEffect(on(() => activeChannel()?.id, close, { defer: true }));
   const open = async (hit: SearchHit) => {
     close();
-    if (!(await revealMessage(hit.channel_id, hit.message_id))) {
+    if (!(await revealMessage(hit.channel_id, hit.message_id)) && activeChannel()?.id === hit.channel_id && !text()) {
       pushToast({ kind: 'info', title: t('That message is too far back'), text: t('It is in #{channel}; scroll up to find it.', { channel: hit.channel_name }) });
     }
   };
@@ -77,7 +84,7 @@ export function SearchBox() {
           placeholder={t('Search')}
           aria-label={t('Search messages')}
           onInput={(event) => { setText(event.currentTarget.value); schedule(); }}
-          onKeyDown={(event) => { if (event.key === 'Escape') close(); if (event.key === 'Enter') { clearTimeout(timer); void run(); } }}
+          onKeyDown={(event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Escape') close(); if (event.key === 'Enter') { clearTimeout(timer); void run(); } }}
         />
         <Show when={text()}><button type="button" class="icon-close" aria-label={t('Clear search')} onClick={close}><Icon name="x" size="sm" /></button></Show>
       </div>

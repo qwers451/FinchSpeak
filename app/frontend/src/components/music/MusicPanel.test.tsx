@@ -219,3 +219,16 @@ it('seeks once when the slider is released, not on every move', async () => {
   expect(command).toHaveBeenCalledTimes(1);
   expect(command).toHaveBeenCalledWith({ kind: 'seek', position_ms: 30_000 });
 });
+
+it('FS-062 restores the volume slider when the player refuses the change', async () => {
+  setRoomMusic({ queue: [], playing: { entry: entry('e1', track('t1', 'Song', null), 'bob'), position_ms: 0, at_server_ms: 0, paused: true } });
+  mount(() => <MusicPanel onClose={() => {}} />);
+  await flush();
+  vi.mocked(api.musicSetVolume).mockRejectedValueOnce('Volume unavailable');
+  const slider = document.querySelector<HTMLInputElement>('input[type="range"][aria-label="My music volume"]')!;
+  expect(slider.getAttribute('value') ?? slider.value).toBe('50');
+  slider.value = '0';
+  slider.dispatchEvent(new Event('input', { bubbles: true }));
+  await flush();
+  expect(slider.value).toBe('50');
+});

@@ -58,7 +58,7 @@ it('AUD-018 shows who is sharing, and stops watching when they stop', async () =
 
   const subscribe = vi.spyOn(api, 'subscribeScreenShare').mockResolvedValue();
   await watchShare('alice', 20);
-  expect(subscribe).toHaveBeenCalledWith('alice', 20);
+  expect(subscribe).toHaveBeenCalledWith('alice', 20, expect.objectContaining({ attemptId: expect.any(Number) }));
   expect(watching()).toEqual({ user_id: 'alice', peer_id: 20 });
 
   sessionHandlers['screen-share-stopped']({ peer_id: 20 });
@@ -66,16 +66,48 @@ it('AUD-018 shows who is sharing, and stops watching when they stop', async () =
   expect(watching()).toBeNull();
 });
 
+it.each(['stop', 'logout', 'leave'])('FS-044/046 %s invalidates an in-flight subscription', async action => {
+  let resolve!: () => void;
+  vi.spyOn(api, 'subscribeScreenShare').mockImplementation(() => new Promise<void>(done => { resolve = done; }));
+  const ready = watchShare('alice', 20);
+  if (action === 'stop') sessionHandlers['screen-share-stopped']({ peer_id: 20 });
+  if (action === 'logout') resetSessionState();
+  if (action === 'leave') sessionHandlers['user-left-voice']({ channel_id: 'room', peer_id: 20, user_id: 'alice' });
+  resolve();
+  await ready;
+  expect(watching()).toBeNull();
+});
+
+it('FS-045 leaves no active viewer if the next subscription is refused', async () => {
+  vi.spyOn(api, 'subscribeScreenShare').mockResolvedValueOnce().mockRejectedValueOnce('screen-share-unavailable');
+  vi.spyOn(api, 'unsubscribeScreenShare').mockResolvedValue();
+  await watchShare('alice', 20);
+  await watchShare('bob', 21);
+  expect(watching()).toBeNull();
+  expect(appError()).toBeTruthy();
+});
+
+it('FS-044 delayed A cannot replace B after switching peers of the same user', async () => {
+  let resolve!: () => void;
+  vi.spyOn(api, 'subscribeScreenShare').mockImplementationOnce(() => new Promise<void>(done => { resolve = done; })).mockResolvedValue();
+  vi.spyOn(api, 'unsubscribeScreenShare').mockResolvedValue();
+  const old = watchShare('alice', 20);
+  await watchShare('alice', 21);
+  resolve();
+  await old;
+  expect(watching()).toEqual({ user_id: 'alice', peer_id: 21 });
+});
+
 it('AUD-018 watching another share first leaves the previous one', async () => {
   vi.spyOn(api, 'subscribeScreenShare').mockResolvedValue();
   const unsubscribe = vi.spyOn(api, 'unsubscribeScreenShare').mockResolvedValue();
   await watchShare('alice', 20);
   await watchShare('bob', 21);
-  expect(unsubscribe).toHaveBeenCalledWith('alice');
+  expect(unsubscribe).toHaveBeenCalledWith('alice', 20, expect.any(Number));
   expect(watching()?.peer_id).toBe(21);
 
   await stopWatching();
-  expect(unsubscribe).toHaveBeenLastCalledWith('bob');
+  expect(unsubscribe).toHaveBeenLastCalledWith('bob', 21, expect.any(Number));
   expect(watching()).toBeNull();
 });
 
@@ -102,11 +134,14 @@ const snapshot = (voice_states: { user_id: string; peer_id: number; sharing_scre
 });
 
 it('AUD-018 after a reconnect the watched share continues if its sharer is still sharing under the same peer id', async () => {
-  vi.spyOn(api, 'subscribeScreenShare').mockResolvedValue();
+  const subscribe = vi.spyOn(api, 'subscribeScreenShare').mockResolvedValue();
   const unsubscribe = vi.spyOn(api, 'unsubscribeScreenShare').mockResolvedValue();
   await watchShare('alice', 20);
   sessionHandlers['connection-lost']('network down');
   sessionHandlers.authenticated(snapshot([{ user_id: 'alice', peer_id: 20, sharing_screen: true }]));
+  sessionHandlers.reconnected(null);
+  await Promise.resolve();
+  expect(subscribe).toHaveBeenCalledTimes(2);
   expect(watching()).toEqual({ user_id: 'alice', peer_id: 20 });
   expect(unsubscribe).not.toHaveBeenCalled();
 });
@@ -119,7 +154,7 @@ it('AUD-018 after a reconnect a sharer who came back under a new peer id ends th
   sessionHandlers.authenticated(snapshot([{ user_id: 'alice', peer_id: 33, sharing_screen: true }]));
   expect(watching()).toBeNull();
   expect(endedShare()).toMatchObject({ user_id: 'alice', peer_id: 20 });
-  expect(unsubscribe).toHaveBeenCalledWith('alice');
+  expect(unsubscribe).toHaveBeenCalledWith('alice', 20, expect.any(Number));
 });
 
 it('AUD-018 after a reconnect a share that ended meanwhile is closed, and the server stops forwarding it', async () => {
@@ -129,7 +164,7 @@ it('AUD-018 after a reconnect a share that ended meanwhile is closed, and the se
   sessionHandlers['connection-lost']('network down');
   sessionHandlers.authenticated(snapshot([{ user_id: 'alice', peer_id: 20, sharing_screen: false }]));
   expect(watching()).toBeNull();
-  expect(unsubscribe).toHaveBeenCalledWith('alice');
+  expect(unsubscribe).toHaveBeenCalledWith('alice', 20, expect.any(Number));
 });
 
 it('AUD-018 watching ends on both sides when the share ends, and a restarted share is not followed', async () => {
@@ -140,7 +175,7 @@ it('AUD-018 watching ends on both sides when the share ends, and a restarted sha
   sessionHandlers['screen-share-stopped']({ peer_id: 20 });
   expect(watching()).toBeNull();
   expect(endedShare()).toMatchObject({ user_id: 'alice', peer_id: 20 });
-  expect(unsubscribe).toHaveBeenCalledWith('alice');
+  expect(unsubscribe).toHaveBeenCalledWith('alice', 20, expect.any(Number));
 
   sessionHandlers['screen-share-started']({ user_id: 'alice', peer_id: 44, width: 1280, height: 720, fps: 30 });
   expect(watching()).toBeNull();
@@ -148,13 +183,13 @@ it('AUD-018 watching ends on both sides when the share ends, and a restarted sha
   expect(unsubscribe).toHaveBeenCalledTimes(1);
 });
 
-it('AUD-018 a share that restarts under a new peer id while watched ends the watch instead of following it', async () => {
+it('FS-033 keeps watching the selected device when another device of the same account starts sharing', async () => {
   vi.spyOn(api, 'subscribeScreenShare').mockResolvedValue();
   const unsubscribe = vi.spyOn(api, 'unsubscribeScreenShare').mockResolvedValue();
   await watchShare('alice', 20);
   sessionHandlers['screen-share-started']({ user_id: 'alice', peer_id: 44, width: 1280, height: 720, fps: 30 });
-  expect(watching()).toBeNull();
-  expect(unsubscribe).toHaveBeenCalledWith('alice');
+  expect(watching()).toEqual({ user_id: 'alice', peer_id: 20 });
+  expect(unsubscribe).not.toHaveBeenCalled();
 });
 
 it('AUD-018 the snapshot tells a late joiner who is already sharing', () => {

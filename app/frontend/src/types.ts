@@ -108,8 +108,8 @@ export interface Message {
   reply_to?: ReplyRef | null;
   /** Ids of the users the text mentions. */
   mentions?: string[];
-  /** Not stored by the server yet: `sending`, or `failed` with the reason in `failure`. */
-  state?: 'sending' | 'failed';
+  /** Omitted once confirmed. Unknown means the acknowledgement was lost, so retry keeps the original id. */
+  state?: 'sending' | 'failed' | 'unknown';
   failure?: string;
 }
 
@@ -340,6 +340,7 @@ export interface SessionEvents {
   /** Our own share's measured frame rate and bitrate, about once every two seconds. */
   'screen-share-stats': {
     generation: number; captured_fps: number; sent_fps: number; encode_ms: number; bitrate_kbps: number; target_fps: number;
+    fresh_frames?: number; attempted_frames?: number; skipped_frames?: number;
     encoded_fps?: number; width?: number; height?: number; target_bitrate_kbps?: number; dropped_frames?: number;
   };
   'screen-viewer-stats': { peer_id: number; received_fps: number; dropped_frames: number; keyframe_requests: number; bitrate_kbps: number };

@@ -1,3 +1,4 @@
+import { nativeSessionGeneration } from '../stores/sessionOwner';
 import { Channel as IpcChannel, invoke } from '@tauri-apps/api/core';
 import { disable, enable, isEnabled } from '@tauri-apps/plugin-autostart';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -21,6 +22,10 @@ async function browserTree(style?: string): Promise<WinterTreeState> {
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();
 }
+
+// A reopened webview must not reuse attempts from the same native login.
+let voiceAttempt = Date.now() * 1000;
+const roomOperation = () => ({ expectedSession: nativeSessionGeneration(), attempt: ++voiceAttempt });
 
 export const api = {
   winterTree: (): Promise<WinterTreeState> => isTauri() ? invoke('winter_tree') : browserTree(),
@@ -388,13 +393,13 @@ export const api = {
   // Voice
   joinVoiceChannel: async (channelId: string, shortId: number): Promise<void> => {
     if (isTauri()) {
-      return invoke('join_voice_channel', { channelId, shortId });
+      return invoke('join_voice_channel', { channelId, shortId, ...roomOperation() });
     }
   },
 
   leaveVoiceChannel: async (): Promise<void> => {
     if (isTauri()) {
-      return invoke('leave_voice_channel');
+      return invoke('leave_voice_channel', roomOperation());
     }
   },
 
@@ -574,15 +579,22 @@ export const api = {
     }
   },
 
-  subscribeScreenShare: async (targetUserId: string, targetPeerId: number): Promise<void> => {
+  subscribeScreenShare: async (targetUserId: string, targetPeerId: number, request: {
+    attemptId: number; expectedSession: number | null; receiver: Promise<IpcChannel<ArrayBuffer> | null>; valid: () => boolean;
+  }): Promise<void> => {
     if (isTauri()) {
-      return invoke('subscribe_screen_share', { targetUserId, targetPeerId });
+      const onFrame = await request.receiver;
+      if (!request.valid()) return;
+      if (!onFrame) throw new Error('screen-decoder-unavailable');
+      return invoke('subscribe_screen_share', {
+        targetUserId, targetPeerId, onFrame, attemptId: request.attemptId, expectedSession: request.expectedSession,
+      });
     }
   },
 
-  unsubscribeScreenShare: async (targetUserId: string): Promise<void> => {
+  unsubscribeScreenShare: async (targetUserId: string, targetPeerId: number, attemptId: number): Promise<void> => {
     if (isTauri()) {
-      return invoke('unsubscribe_screen_share', { targetUserId });
+      return invoke('unsubscribe_screen_share', { targetUserId, targetPeerId, attemptId });
     }
   },
 

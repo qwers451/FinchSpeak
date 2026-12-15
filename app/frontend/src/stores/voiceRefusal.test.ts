@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
 import { activeVoiceChannel, leaveVoice, joinVoice, setActiveVoiceChannel } from './voiceStore';
 import { appError, setAppError } from './notificationStore';
-import { sessionHandlers } from './sessionStore';
+import { resetSessionState, sessionHandlers } from './sessionStore';
 import { startSharing } from './screenStore';
 import { isSharing, resetScreenState } from './screenState';
 
@@ -19,6 +19,15 @@ const roomA = { id: 'a', short_id: 1, name: 'A', channel_type: 'voice', position
 const roomB = { id: 'b', short_id: 2, name: 'B', channel_type: 'voice', position: 1, bitrate_kbps: 64 } as const;
 const joinRefused = { code: 429, message: 'Wait 3 s; too many room joins' };
 const shareRefused = { code: 429, message: 'Wait 3 s; too many screen shares' };
+
+it('FS-049 a delayed device restore cannot join on the next login', async () => {
+  const join = vi.spyOn(api, 'joinVoiceChannel').mockResolvedValue();
+  const pending = joinVoice(roomA);
+  resetSessionState();
+  await pending;
+  expect(join).not.toHaveBeenCalled();
+  expect(activeVoiceChannel()).toBeNull();
+});
 
 it('FS-051 ignores a late leave after a new join', async () => {
   setActiveVoiceChannel(roomA);

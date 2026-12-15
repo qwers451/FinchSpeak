@@ -36,7 +36,12 @@ export function SharerPill() {
                   <dt>{t('Capture rate')}</dt><dd>{formatNumber(stats().captured_fps, 1)} {unit('fps')}</dd>
                   <Show when={stats().encoded_fps !== undefined}><dt>{t('Encoding rate')}</dt><dd>{formatNumber(stats().encoded_fps!, 1)} {unit('fps')}</dd></Show>
                   <dt>{t('Encode time')}</dt><dd>{formatNumber(stats().encode_ms, 1)} {t('ms')}</dd>
-                  <dt>{t('Send rate')}</dt><dd>{formatNumber(stats().sent_fps, 1)} {unit('fps')}</dd>
+                  <Show when={stats().attempted_frames !== undefined}>
+                    <dt>{t('Fresh frames')}</dt><dd>{stats().fresh_frames}</dd>
+                    <dt>{t('Encode attempts')}</dt><dd>{stats().attempted_frames}</dd>
+                    <dt>{t('Encoder skips')}</dt><dd>{stats().skipped_frames}</dd>
+                  </Show>
+                  <dt>{t('Queued for sending')}</dt><dd>{formatNumber(stats().sent_fps, 1)} {unit('fps')}</dd>
                   <Show when={stats().target_bitrate_kbps}><dt>{t('Target bitrate')}</dt><dd>{formatBitrate(stats().target_bitrate_kbps!)}</dd></Show>
                   <Show when={stats().dropped_frames !== undefined}><dt>{t('Dropped frames')}</dt><dd>{stats().dropped_frames}</dd></Show>
                 </dl>

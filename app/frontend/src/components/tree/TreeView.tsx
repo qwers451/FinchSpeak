@@ -1,7 +1,7 @@
 import { WinterEntry } from '../WinterEntry';
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { setAdminOpen } from '../../stores/adminStore';
-import { markRead, unread } from '../../stores/activityStore';
+import { unread } from '../../stores/activityStore';
 import { setProfileOpen } from '../../stores/profileStore';
 import { activeChannel, channels, selectChannel } from '../../stores/chatStore';
 import {
@@ -40,7 +40,7 @@ function HouseIcon() {
 
 /** A text channel as a birdhouse row; the badge counts what is unread inside. */
 function HouseRow(props: { channel: Channel; onDialog: (dialog: ChannelDialog) => void }) {
-  const open = () => { void selectChannel(props.channel); markRead(props.channel.id); };
+  const open = () => void selectChannel(props.channel);
   const isOpen = () => activeChannel()?.id === props.channel.id;
   return (
     <div

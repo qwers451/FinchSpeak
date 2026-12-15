@@ -11,7 +11,7 @@ import { setScreenAudioSource, endedShare, setEndedShare, setIsSharing, setScree
 import { formatBitrate } from '../../i18n';
 import { resetSessionState, setConnectionStatus, setKnownUsers } from '../../stores/sessionStore';
 import { setPingRtt, setVoiceParticipants } from '../../stores/voiceStore';
-import { screenHandlers } from '../../stores/screenStore';
+import { screenHandlers, watchShare } from '../../stores/screenStore';
 import { setVolumes } from '../../stores/volumeStore';
 import { DEFAULT_PREFS, setPrefs } from '../../stores/settingsStore';
 import { clearToasts } from '../../ui';
@@ -306,12 +306,12 @@ it('passes the selected video bitrate to the encoder independently of frame rate
 it('separates measured capture, encoding and delivery in sender diagnostics', () => {
   setSharingInfo({ label: 'DISPLAY1', audio: false, fps: 60 });
   setShareStats({ captured_fps: 60, encoded_fps: 56, sent_fps: 54, encode_ms: 8, bitrate_kbps: 4700, target_fps: 60,
-    width: 1280, height: 720, target_bitrate_kbps: 5000, dropped_frames: 4 });
+    attempted_frames: 120, fresh_frames: 119, skipped_frames: 7, width: 1280, height: 720, target_bitrate_kbps: 5000, dropped_frames: 4 });
   const host = mount(() => <SharerPill />);
   const toggle = host.querySelector('summary');
   expect(toggle).not.toBeNull();
   toggle!.click();
-  for (const value of ['60 fps', '56 fps', '54 fps', '8 ms', '1280 × 720', formatBitrate(5000)]) {
+  for (const value of ['60 fps', '56 fps', '54 fps', 'Encoder skips', '8 ms', '1280 × 720', formatBitrate(5000)]) {
     expect(host.querySelector('details')?.textContent).toContain(value);
   }
 });
@@ -344,6 +344,36 @@ it('keeps the active decoder and subscription when the same share is selected ag
   expect(unsubscribe).not.toHaveBeenCalled();
 });
 
+it('FS-037 subscribes with a ready receiver and decodes an immediate first IDR', async () => {
+  let ready!: () => void;
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+  const decode = vi.fn();
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('EncodedVideoChunk', class {});
+  vi.stubGlobal('VideoDecoder', class {
+    static isConfigSupported = () => new Promise(done => { ready = () => done({ supported: true }); });
+    state = 'configured';
+    decodeQueueSize = 65;
+    configure() {}
+    close() {}
+    decode = decode;
+  });
+  mount(() => <ViewerPanel />);
+  const subscribed = watchShare('carol', 5);
+  await flush();
+  expect(core.invoke).not.toHaveBeenCalledWith('subscribe_screen_share', expect.anything());
+  type SubscribeArgs = { onFrame: { onmessage(data: ArrayBuffer): void } };
+  const dispatch = core.invoke as unknown as ReturnType<typeof vi.fn<(name: string, args: SubscribeArgs) => Promise<void>>>;
+  dispatch.mockImplementationOnce(async (name, args) => {
+    expect(name).toBe('subscribe_screen_share');
+    args.onFrame.onmessage(new Uint8Array([1, 42]).buffer);
+  });
+  ready();
+  await subscribed;
+  expect(decode).toHaveBeenCalledOnce();
+  expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
+});
+
 it('decodes an entire recovery burst but paints only its newest picture on the next refresh', async () => {
   vi.useFakeTimers();
   const painted: number[] = [];
@@ -355,16 +385,18 @@ it('decodes an entire recovery burst but paints only its newest picture on the n
     static isConfigSupported = async () => ({ supported: true });
     state = 'configured';
     decodeQueueSize = 0;
+    delivered = 0;
     constructor(private init: VideoDecoderInit) {}
     configure() {}
     close() {}
     decode() {
-      const timestamp = ++this.decodeQueueSize;
+      const timestamp = ++this.delivered;
       this.init.output({ displayWidth: 1280, displayHeight: 720, timestamp, close() { closed++; } } as VideoFrame);
     }
   });
-  setWatching({ user_id: 'carol', peer_id: 5 });
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
   mount(() => <ViewerPanel />);
+  await watchShare('carol', 5);
   await vi.advanceTimersByTimeAsync(0);
   const [, args] = core.invoke.mock.calls[0] as unknown as [string, { onFrame: { onmessage(data: ArrayBuffer): void } }];
   for (let i = 0; i < 65; i++) args.onFrame.onmessage(new Uint8Array([Number(i === 0), 42]).buffer);
@@ -444,7 +476,7 @@ it('a viewer that waits for its first picture says so and asks the sharer for a 
   expect(host.textContent).toContain('Carol');
   await new Promise((resolve) => setTimeout(resolve, 1600));
   expect(core.invoke).toHaveBeenCalledWith('request_idr_keyframe', { targetPeerId: 5 });
-  expect(core.invoke).toHaveBeenCalledWith('register_video_channel', expect.anything());
+  expect(core.invoke).not.toHaveBeenCalledWith('subscribe_screen_share', expect.anything());
 });
 
 it('Stop watching leaves the share', async () => {
@@ -455,7 +487,7 @@ it('Stop watching leaves the share', async () => {
   await flush();
   button('Stop watching').click();
   await flush();
-  expect(unsubscribe).toHaveBeenCalledWith('carol');
+  expect(unsubscribe).toHaveBeenCalledWith('carol', 5, expect.any(Number));
 });
 
 it('an ended share says why for each reason, and Back to the room closes it', () => {

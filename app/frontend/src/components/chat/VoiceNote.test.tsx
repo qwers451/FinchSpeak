@@ -4,6 +4,8 @@ import { DEFAULT_PREFS, setPrefs } from '../../stores/settingsStore';
 import type { AttachmentInfo, Channel, VoiceNote } from '../../types';
 import { api } from '../../services/api';
 import { resetChatState, setActiveChannel } from '../../stores/chatStore';
+import { setCurrentUser, setServerUrl } from '../../stores/authStore';
+import { removeFromOutbox, saveToOutbox } from '../../stores/outbox';
 import { Attachments } from './AttachmentView';
 import { beginRecording, cancelRecording, clock, finishRecording, isVoiceNote, MIN_VOICE_MS, nextSpeed, shouldSendVoiceNote, speedLabel, voiceMessagesAvailable, VoiceNotePlayer, VoiceRecordButton, waveformBars } from './VoiceNote';
 
@@ -46,6 +48,9 @@ const lockRecording = async () => {
 };
 
 beforeEach(() => {
+  localStorage.clear();
+  setServerUrl('https://one.example');
+  setCurrentUser({ id: 'me', username: 'me', display_name: 'Me', role: 'member' });
   setActiveChannel(originalChannel);
   setPrefs({ ...DEFAULT_PREFS, appearance: { ...DEFAULT_PREFS.appearance, language: 'en' } });
 });
@@ -204,6 +209,28 @@ it('switching channels during upload never sends the old note to the new channel
   expect(api.sendTextMessage).not.toHaveBeenCalled();
 });
 
+it('FS-058 keeps the uploaded recording available if the outbox fills before sending', async () => {
+  let finishUpload!: (value: AttachmentInfo) => void;
+  vi.mocked(api.uploadVoiceNote).mockImplementationOnce(() => new Promise(resolve => { finishUpload = resolve; }));
+  const host = await lockRecording();
+  const sending = finishRecording();
+  await flush();
+  for (let index = 0; index < 50; index++) {
+    saveToOutbox({ client_msg_id: 'queued-' + index, channel_id: otherChannel.id, content: '', attachments: ['file-' + index], timestamp: 1 });
+  }
+  finishUpload(voice);
+  await sending;
+  expect(api.sendTextMessage).not.toHaveBeenCalled();
+  const retry = host.querySelector<HTMLButtonElement>('[aria-label="Send voice message"]');
+  expect(retry).not.toBeNull();
+
+  removeFromOutbox('queued-0');
+  retry?.click();
+  await flush();
+  expect(api.sendTextMessage).toHaveBeenCalledWith(originalChannel.id, expect.any(String), [voice.id], expect.any(String), undefined);
+  expect(api.uploadVoiceNote).toHaveBeenCalledOnce();
+});
+
 it('unmounting during upload prevents the completed upload from sending', async () => {
   let resolveUpload!: (value: AttachmentInfo) => void;
   vi.mocked(api.uploadVoiceNote).mockImplementationOnce(() => new Promise((resolve) => { resolveUpload = resolve; }));
@@ -262,4 +289,58 @@ it('a cancelled native stop must finish before another recording can start', asy
   await beginRecording('locked');
   expect(api.voiceNoteStart).toHaveBeenCalledTimes(2);
   expect(api.uploadVoiceNote).not.toHaveBeenCalled();
+});
+
+it('FS-022 loads audio only after Play and lets a card retry a download refusal', async () => {
+  const download = vi.mocked(api.downloadFile)
+    .mockRejectedValueOnce(new Error('Voice download unavailable'))
+    .mockResolvedValueOnce(new ArrayBuffer(16));
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+  const host = mount(() => <VoiceNotePlayer attachment={{ ...voice, id: 'refused' }} />);
+  expect(download).not.toHaveBeenCalled();
+  const button = host.querySelector<HTMLButtonElement>('.voice-play')!;
+  expect(button.disabled).toBe(false);
+  button.click();
+  await flush();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Could not play the voice message');
+  expect(play).not.toHaveBeenCalled();
+
+  button.click();
+  await flush();
+  expect(download).toHaveBeenCalledTimes(2);
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(play).toHaveBeenCalledOnce();
+  play.mockRestore();
+});
+
+it('FS-023 bounds playback URLs and releases them on session reset', async () => {
+  const download = vi.mocked(api.downloadFile).mockResolvedValue(new ArrayBuffer(16));
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+  const created = new Set<string>();
+  const makeUrl = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+    const url = 'blob:' + crypto.randomUUID();
+    created.add(url);
+    return url;
+  });
+  const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(url => { created.delete(url); });
+  try {
+    const notes = Array.from({ length: 100 }, (_, index) => ({ ...voice, id: 'many-' + index }));
+    const host = mount(() => <>{notes.map(attachment => <VoiceNotePlayer attachment={attachment} />)}</>);
+    expect(download).not.toHaveBeenCalled();
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>('.voice-play')];
+    for (const button of buttons.slice(0, 20)) {
+      button.click();
+      await flush();
+    }
+    expect(download).toHaveBeenCalledTimes(20);
+    expect(created.size).toBeGreaterThan(0);
+    expect(created.size).toBeLessThan(20);
+    resetChatState();
+    expect(created.size).toBe(0);
+  } finally {
+    makeUrl.mockRestore();
+    revoke.mockRestore();
+    play.mockRestore();
+    download.mockReset().mockImplementation(() => new Promise(() => {}));
+  }
 });

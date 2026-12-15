@@ -3,6 +3,7 @@ import * as events from './sessionEvents';
 import * as session from '../stores/sessionStore';
 import { allVoiceParticipants, setActiveVoiceChannel, voiceParticipants, isLocalSpeaking, setIsLocalSpeaking, micTestPhase, setMicTestPhase, micLevelDb, setMicLevelDb } from '../stores/voiceStore';
 import { channels } from '../stores/chatStore';
+import { currentUser, setCurrentUser } from '../stores/authStore';
 import { api } from './api';
 import { messages, setActiveChannel, setMessages } from '../stores/chatStore';
 
@@ -162,6 +163,33 @@ it('replays voice and presence changes received while a snapshot is in flight', 
   expect(session.onlineUsers().map((user) => user.id)).toEqual(['bob']);
   expect(allVoiceParticipants()).toEqual([]);
   dispose();
+});
+
+it('keeps live channel and role changes when an older full snapshot resolves', async () => {
+  const { dispose, refresh } = await events.subscribeSessionEvents();
+  const me = { id: 'me', username: 'me', display_name: 'Me', role: 'moderator' as const };
+  const removed = { id: 'removed', short_id: 1, name: 'old', channel_type: 'text', position: 0, bitrate_kbps: 0 };
+  const renamed = { ...removed, id: 'renamed', short_id: 2, position: 1 };
+  const initial_state = { channels: [removed, renamed], voice_states: [], online_users: [me] };
+  setCurrentUser(me);
+  try {
+    emit('authenticated', { session_peer_id: 10, user_id: me.id, channels: initial_state.channels, initial_state });
+    let finish!: (value: unknown) => void;
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const refreshed = refresh();
+    emit('channel-deleted', { channel_id: removed.id });
+    emit('channel-updated', { channel: { ...renamed, name: 'new' } });
+    emit('role-changed', { user_id: me.id, role: 'member' });
+    finish({ connected: true, user_id: me.id, session_peer_id: 10, current_voice_channel: null,
+      muted: false, deafened: false, pending_tofu: null, initial_state });
+    await refreshed;
+    expect(channels()).toEqual([{ ...renamed, name: 'new' }]);
+    expect(session.knownUsers()).toMatchObject([{ id: me.id, role: 'member' }]);
+    expect(currentUser()?.role).toBe('member');
+  } finally {
+    setCurrentUser(null);
+    dispose();
+  }
 });
 
 it('refreshes active chat after reconnect so messages sent during an outage appear', async () => {

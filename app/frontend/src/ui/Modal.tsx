@@ -9,6 +9,8 @@ type ModalProps = {
   children: JSX.Element;
   /** CSS width of the card. */
   width?: string;
+  /** Focus the heading's close button for dialogs with scrollable content. */
+  focusClose?: boolean;
   /** Esc and a click outside close it (default). Turn off for decisions that must be answered. */
   dismissable?: boolean;
   /** Red border for warnings. */
@@ -38,11 +40,20 @@ export function Modal(props: ModalProps) {
   createEffect(() => {
     if (!props.open) return;
     const previous = document.activeElement as HTMLElement | null;
+    let open = true;
     queueMicrotask(() => {
-      const target = card?.querySelector<HTMLElement>('[data-autofocus] button, [data-autofocus]') ?? Array.from(card?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []).find((element) => !element.closest('.modal-heading'));
-      target?.focus();
+      if (!open) return;
+      const close = props.focusClose ? card?.querySelector<HTMLElement>('.modal-heading button') : undefined;
+      if (close) close.focus({ preventScroll: true });
+      else {
+        const target = card?.querySelector<HTMLElement>('[data-autofocus] button, [data-autofocus]') ?? Array.from(card?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []).find((element) => !element.closest('.modal-heading'));
+        target?.focus();
+      }
     });
-    onCleanup(() => previous?.focus?.());
+    onCleanup(() => {
+      open = false;
+      previous?.focus?.();
+    });
   });
 
   const onKeyDown = (event: KeyboardEvent) => {

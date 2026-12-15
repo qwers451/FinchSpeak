@@ -1,7 +1,9 @@
-import { createEffect, createResource, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
 import { listen } from '@tauri-apps/api/event';
 import { api } from '../../services/api';
-import { activeChannel, sendMessage } from '../../stores/chatStore';
+import { activeChannel, canQueueMessage, sendMessage } from '../../stores/chatStore';
+import { sessionGuard } from '../../stores/sessionOwner';
+import { cachedVoiceAudioUrl, forgetVoiceAudio, loadVoiceAudio } from '../../stores/attachmentStore';
 import { setAppError } from '../../stores/notificationStore';
 import type { AttachmentInfo } from '../../types';
 import { Button, Icon } from '../../ui';
@@ -55,34 +57,73 @@ export const isVoiceNote = (attachment: AttachmentInfo) =>
 
 // --- playing ----------------------------------------------------------------------------------
 
-const audioUrls = new Map<string, Promise<string>>();
-
-/** A `blob:` URL of the message audio, fetched once with our login. */
-function audioUrl(attachment: AttachmentInfo): Promise<string> {
-  const known = audioUrls.get(attachment.id);
-  if (known) return known;
-  const loading = api.downloadFile(attachment.id).then((bytes) => URL.createObjectURL(new Blob([bytes], { type: 'audio/ogg' })));
-  loading.catch(() => audioUrls.delete(attachment.id));
-  audioUrls.set(attachment.id, loading);
-  return loading;
-}
-
 /** The player of a voice message: play/pause, the waveform with the played part filled, length and speed. */
 export function VoiceNotePlayer(props: { attachment: AttachmentInfo }) {
-  const [url] = createResource(() => props.attachment.id, () => audioUrl(props.attachment));
+  const [requested, setRequested] = createSignal(false);
+  const [loading, setLoading] = createSignal(false);
+  const [failed, setFailed] = createSignal(false);
   const [playing, setPlaying] = createSignal(false);
   const [speed, setSpeed] = createSignal(1);
   const [positionMs, setPositionMs] = createSignal(0);
   const [durationMs, setDurationMs] = createSignal(props.attachment.duration_ms ?? 0);
   const bars = () => waveformBars(props.attachment.waveform);
   const progress = () => (durationMs() > 0 ? Math.min(1, positionMs() / durationMs()) : 0);
+  const source = () => requested() ? cachedVoiceAudioUrl(props.attachment.id) : undefined;
   let audio: HTMLAudioElement | undefined;
+  let attempt = 0;
 
-  const toggle = () => {
-    if (!audio) return;
-    if (audio.paused) void audio.play().catch(() => setPlaying(false));
-    else audio.pause();
+  const unload = (element: HTMLAudioElement) => {
+    if (!element.paused) element.pause();
+    element.removeAttribute('src');
+    element.load();
   };
+  createEffect(on(source, (url, previous) => {
+    if (!url && previous && audio) {
+      unload(audio);
+      setPlaying(false);
+      setPositionMs(0);
+    }
+  }, { defer: true }));
+  createEffect(on(() => props.attachment.id, () => {
+    attempt++;
+    setRequested(false);
+    setLoading(false);
+    setFailed(false);
+    setDurationMs(props.attachment.duration_ms ?? 0);
+  }, { defer: true }));
+  onCleanup(() => {
+    attempt++;
+    if (audio?.hasAttribute('src')) unload(audio);
+  });
+
+  async function toggle() {
+    const element = audio;
+    if (!element || loading()) return;
+    if (playing()) {
+      element.pause();
+      return;
+    }
+    const id = props.attachment.id;
+    const operation = ++attempt;
+    const current = sessionGuard();
+    const isCurrent = () => operation === attempt && current() && props.attachment.id === id;
+    setLoading(true);
+    setFailed(false);
+    try {
+      const url = await loadVoiceAudio(id);
+      if (!url || !isCurrent() || cachedVoiceAudioUrl(id) !== url) return;
+      setRequested(true);
+      if (element.getAttribute('src') !== url) element.setAttribute('src', url);
+      await element.play();
+    } catch {
+      if (isCurrent()) {
+        setPlaying(false);
+        setFailed(true);
+      }
+    } finally {
+      if (isCurrent()) setLoading(false);
+    }
+  }
   const cycleSpeed = () => {
     const next = nextSpeed(speed());
     setSpeed(next);
@@ -91,7 +132,8 @@ export function VoiceNotePlayer(props: { attachment: AttachmentInfo }) {
 
   return (
     <div class="voice-note" role="group" aria-label={t('Voice message')}>
-      <button type="button" class="voice-play" aria-label={playing() ? t('Pause') : t('Play')} disabled={!url()} onClick={toggle}>
+      <button type="button" class="voice-play" aria-label={failed() ? t('Retry') : playing() ? t('Pause') : t('Play')}
+        aria-busy={loading()} disabled={loading()} onClick={() => void toggle()}>
         <Show when={playing()} fallback={<Icon name="play" size="sm" />}>
           <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="0" width="3.5" height="12" rx="1" fill="currentColor" /><rect x="7.5" y="0" width="3.5" height="12" rx="1" fill="currentColor" /></svg>
         </Show>
@@ -107,8 +149,8 @@ export function VoiceNotePlayer(props: { attachment: AttachmentInfo }) {
       <button type="button" class="voice-speed" aria-label={t('Playback speed')} onClick={cycleSpeed}>{speedLabel(speed())}</button>
       <audio
         ref={audio}
-        src={url() ?? undefined}
-        preload="metadata"
+        src={source()}
+        preload="none"
         hidden
         onLoadedMetadata={(event) => {
           const seconds = event.currentTarget.duration;
@@ -118,7 +160,13 @@ export function VoiceNotePlayer(props: { attachment: AttachmentInfo }) {
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
         onEnded={() => { setPlaying(false); setPositionMs(0); }}
+        onError={() => {
+          if (!source()) return;
+          forgetVoiceAudio(props.attachment.id);
+          setFailed(true);
+        }}
       />
+      <Show when={failed()}><span class="tr fs12" role="alert">{t('Could not play the voice message. Try again.')}</span></Show>
     </div>
   );
 }
@@ -131,12 +179,14 @@ const [phase, setPhase] = createSignal<Phase>('idle');
 const [level, setLevel] = createSignal(0);
 const [startedAt, setStartedAt] = createSignal(0);
 interface RecordingSession {
+  current: () => boolean;
   channelId: string;
   start: Promise<void>;
   started: boolean;
   cancelled: boolean;
   stopping: boolean;
   stopped: boolean;
+  attachmentId?: string;
   cancelling?: Promise<void>;
 }
 let recording: RecordingSession | null = null;
@@ -145,7 +195,7 @@ let listening = false;
 export const isRecording = () => phase() !== 'idle';
 
 const isCurrentRecording = (session: RecordingSession) =>
-  recording === session && !session.cancelled && activeChannel()?.id === session.channelId;
+  recording === session && session.current() && !session.cancelled && activeChannel()?.id === session.channelId;
 
 function clearRecording(session: RecordingSession) {
   if (recording !== session) return;
@@ -155,8 +205,9 @@ function clearRecording(session: RecordingSession) {
 
 export async function beginRecording(mode: 'holding' | 'locked') {
   const channel = activeChannel();
-  if (recording || !channel || channel.channel_type !== 'text') return;
+  if (recording || !channel || channel.channel_type !== 'text' || !canQueueMessage()) return;
   const session: RecordingSession = {
+    current: sessionGuard(),
     channelId: channel.id, start: Promise.resolve(), started: false, cancelled: false, stopping: false, stopped: false,
   };
   recording = session;
@@ -183,17 +234,26 @@ export async function finishRecording() {
   if (!isCurrentRecording(session) || session.stopping) return;
   session.stopping = true;
   setPhase('sending');
+  let readyToRetry = false;
   try {
-    const note = await api.voiceNoteStop();
-    session.stopped = true;
-    if (!isCurrentRecording(session) || !shouldSendVoiceNote(note.duration_ms)) return;
-    const info = await api.uploadVoiceNote(note.bytes, note.duration_ms, note.waveform);
-    // sendMessage reads its channel synchronously. Never let a cancelled/stale upload reach it.
-    if (isCurrentRecording(session)) await sendMessage(VOICE_NOTE_TEXT, [info.id]);
+    if (!session.attachmentId) {
+      const note = await api.voiceNoteStop();
+      session.stopped = true;
+      if (!isCurrentRecording(session) || !shouldSendVoiceNote(note.duration_ms)) return;
+      const info = await api.uploadVoiceNote(note.bytes, note.duration_ms, note.waveform);
+      session.attachmentId = info.id;
+    }
+    if (!isCurrentRecording(session)) return;
+    const queued = sendMessage(VOICE_NOTE_TEXT, [session.attachmentId]);
+    readyToRetry = !queued;
+    await queued;
   } catch (err) {
     if (isCurrentRecording(session)) setAppError(t('Recording failed: {error}', { error: describeError(err) }));
   } finally {
-    clearRecording(session);
+    if (readyToRetry && isCurrentRecording(session)) {
+      session.stopping = false;
+      setPhase('locked');
+    } else clearRecording(session);
   }
 }
 
@@ -203,12 +263,12 @@ export async function cancelRecording() {
   if (!session) return;
   session.cancelled = true;
   if (session.cancelling) return session.cancelling;
-  if (session.stopping) {
-    // The old native worker detaches the shared tap on exit: reserve the recorder until stop
-    // settles. Once only upload remains, a new recording can safely start.
-    if (session.stopped) clearRecording(session);
+  // A stopped recording has already detached the native tap.
+  if (session.stopped) {
+    clearRecording(session);
     return;
   }
+  if (session.stopping) return;
   session.cancelling = (async () => {
     await session.start;
     try {

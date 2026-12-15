@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { notifyTyping } from '../../stores/activityStore';
-import { attachFiles, formatSize, pendingFiles, removePending, retryUpload, takePending } from '../../stores/attachmentStore';
+import { attachFiles, formatSize, pendingAttachments, pendingFiles, removePending, retryUpload, takePending } from '../../stores/attachmentStore';
 import { activeChannel, messageOverLimit, messages, replyingTo, sendMessage, setEditRequest, setReplyingTo } from '../../stores/chatStore';
 import { discardDraft, flushDraft, readDraft, saveDraftSoon } from '../../stores/drafts';
 import { connectionStatus, knownUsers, serverFeatures } from '../../stores/sessionStore';
@@ -32,7 +32,7 @@ export function Composer() {
   const over = createMemo(() => messageOverLimit(text()));
   const hasReady = () => pendingFiles().some((entry) => entry.status === 'ready');
   const busyUploading = () => pendingFiles().some((entry) => entry.status === 'uploading');
-  const canSend = () => !offline() && over() === 0 && !busyUploading() && (text().trim().length > 0 || hasReady());
+  const canSend = () => !isRecording() && !offline() && over() === 0 && !busyUploading() && (text().trim().length > 0 || hasReady());
 
   const mention = createMemo(() => {
     const found = mentionAt(text(), caret());
@@ -46,6 +46,10 @@ export function Composer() {
       .filter((user) => user.id !== me && (user.username.toLowerCase().startsWith(found.query) || (user.display_name ?? '').toLowerCase().startsWith(found.query)))
       .slice(0, 6);
   });
+
+  createEffect(on(() => candidates().length, size => {
+    setSelected(index => Math.max(0, Math.min(index, size - 1)));
+  }));
 
   // Every change of the field is a draft of the channel it was typed in.
   const saveText = (value: string) => {
@@ -81,15 +85,16 @@ export function Composer() {
     setSelected(0);
   };
 
-  const submit = async () => {
+  const submit = () => {
     if (!canSend()) return;
     const channelId = activeChannel()?.id ?? null;
-    const body = text();
+    const queued = sendMessage(text().trim() || '📎', pendingAttachments().map(info => info.id));
+    if (!queued) return;
+    takePending();
     setText('');
     setCaret(0);
     // Only the draft of the channel this was sent from goes; another channel's draft stays.
     if (channelId) discardDraft(channelId);
-    await sendMessage(body.trim() || '📎', takePending());
   };
 
   /** My last stored message in this channel, the one Up in an empty composer edits. */
@@ -100,11 +105,12 @@ export function Composer() {
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (isRecording() || event.isComposing || event.keyCode === 229) return;
     const list = candidates();
     if (list.length > 0) {
       if (event.key === 'ArrowDown') { event.preventDefault(); setSelected((selected() + 1) % list.length); return; }
       if (event.key === 'ArrowUp') { event.preventDefault(); setSelected((selected() - 1 + list.length) % list.length); return; }
-      if (event.key === 'Enter' || event.key === 'Tab') { event.preventDefault(); pickMention(list[selected()].username); return; }
+      if (event.key === 'Enter' || event.key === 'Tab') { event.preventDefault(); pickMention(list[Math.min(selected(), list.length - 1)].username); return; }
       if (event.key === 'Escape') { event.preventDefault(); setDismissedAt(mention()!.start); return; }
     }
     // Up in an empty field, caret at the start, no modifier, no picker open: edit my last message here.

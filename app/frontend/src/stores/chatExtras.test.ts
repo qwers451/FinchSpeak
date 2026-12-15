@@ -192,11 +192,28 @@ it('several dropped files upload side by side, and one failure can be retried al
   expect(pendingFiles()).toEqual([]);
 });
 
-it('a failed upload is dropped when the message is sent without it', async () => {
+it('FS-005 an upload that finishes after navigation stays with its original channel and owner', async () => {
+  vi.spyOn(api, 'uploadFile').mockResolvedValue({ id: 'file-A', filename: 'a', size_bytes: 1, content_type: 'text/plain', url: '' });
+  const pending = attachFile(new File(['x'], 'a'));
+  setActiveChannel({ ...activeChannel()!, id: 'B' });
+  await pending;
+  expect(pendingFiles()).toEqual([]);
+  expect(takePending()).toEqual([]);
+  setActiveChannel(channel);
+  setCurrentUser({ ...me, id: 'bob' });
+  expect(pendingFiles()).toEqual([]);
+  setCurrentUser(me);
+  expect(takePending()).toEqual(['file-A']);
+});
+
+it('FS-019 a failed upload stays available for retry when the message is sent without it', async () => {
   vi.spyOn(api, 'uploadFile').mockRejectedValue(new Error('offline'));
   await attachFile(new File(['x'], 'x.txt'));
   expect(takePending()).toEqual([]);
-  expect(pendingFiles()).toEqual([]);
+  expect(pendingFiles()).toMatchObject([{ name: 'x.txt', status: 'failed' }]);
+  vi.spyOn(api, 'uploadFile').mockResolvedValue({ id: 'retry' });
+  await retryUpload(pendingFiles()[0].key);
+  expect(takePending()).toEqual(['retry']);
 });
 
 it('removing a chip works by key or by file id', async () => {

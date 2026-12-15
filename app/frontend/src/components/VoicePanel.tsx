@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
-import { endedShare, watching } from '../stores/screenStore';
+import { endedShare } from '../stores/screenStore';
+import { viewerTarget as watching } from '../stores/screenState';
 import { localPeerId, serverFeatures } from '../stores/sessionStore';
 import { activeVoiceChannel, pingRtt, speakingPeers, voiceParticipants } from '../stores/voiceStore';
 import { Avatar, Button, Icon } from '../ui';

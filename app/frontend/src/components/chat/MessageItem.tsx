@@ -25,6 +25,7 @@ type Props = {
 const countLabel = (count: number) => (count > 99 ? '99+' : String(count));
 
 export function MessageItem(props: Props) {
+  const [saving, setSaving] = createSignal(false);
   const [editing, setEditing] = createSignal(false);
   const [draft, setDraft] = createSignal('');
   const over = createMemo(() => messageOverLimit(draft()));
@@ -75,9 +76,14 @@ export function MessageItem(props: Props) {
   };
   const finishEdit = async (save: boolean) => {
     const text = draft();
-    if (save && (!text.trim() || over())) return;
+    if (saving() || (save && (!text.trim() || over()))) return;
+    if (save && text.trim() !== msg().content) {
+      setSaving(true);
+      try {
+        if (!await editMessage(msg().id, text)) return;
+      } finally { setSaving(false); }
+    }
     setEditing(false);
-    if (save && text.trim() && text.trim() !== msg().content) await editMessage(msg().id, text);
   };
   const copy = () => void navigator.clipboard?.writeText(msg().content);
   // The composer's Up key asks for my last message: open it exactly as the Edit button does.
@@ -132,6 +138,7 @@ export function MessageItem(props: Props) {
             <span class="time">{msg().state === 'sending' ? t('sending…') : clock(msg().timestamp)}</span>
             <Show when={msg().state === 'sending'}><span class="spin mini" /></Show>
             <Show when={msg().state === 'failed'}><span class="tr fs12 b">{t('Not sent')}</span></Show>
+            <Show when={msg().state === 'unknown'}><span class="ty fs12 b">{t('Delivery unconfirmed')}</span></Show>
             <Show when={msg().edited_at}><span class="edited" title={t('Edited')}>({t('edited')})</span></Show>
             <Show when={author()?.role === 'admin'}><span class="tag admin">{t('Admin')}</span></Show>
           </div>
@@ -156,11 +163,13 @@ export function MessageItem(props: Props) {
               <textarea
                 class="txt edit-box"
                 rows={Math.min(8, Math.max(1, draft().split('\n').length))}
+                readOnly={saving()}
                 value={draft()}
                 aria-label={t('Edit message')}
                 ref={(el) => queueMicrotask(() => { el.focus(); el.setSelectionRange(el.value.length, el.value.length); })}
                 onInput={(event) => setDraft(event.currentTarget.value)}
                 onKeyDown={(event) => {
+                  if (event.isComposing || event.keyCode === 229) return;
                   if (event.key === 'Escape') { event.preventDefault(); void finishEdit(false); }
                   else if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void finishEdit(true); }
                 }}
@@ -170,16 +179,16 @@ export function MessageItem(props: Props) {
               <span class="t3 fs12 grow">{t('Esc to cancel · Enter to save')}</span>
               <Show when={over()}><span class="tr fs12 b">{t('{count} over', { count: over() })}</span></Show>
               <Button size="sm" variant="secondary" onClick={() => void finishEdit(false)}>{t('Cancel')}</Button>
-              <Button size="sm" variant="primary" disabled={!draft().trim() || over() > 0} onClick={() => void finishEdit(true)}>{t('Save')}</Button>
+              <Button size="sm" variant="primary" disabled={saving() || !draft().trim() || over() > 0} onClick={() => void finishEdit(true)}>{t('Save')}</Button>
             </div>
           </div>
         </Show>
 
         <Show when={msg().attachments.length > 0}><Attachments attachments={msg().attachments} gallery={messages().flatMap(message => message.attachments)} /></Show>
 
-        <Show when={msg().state === 'failed'}>
+        <Show when={msg().state === 'failed' || msg().state === 'unknown'}>
           <div class="row g12" style={{ 'margin-top': '4px' }}>
-            <Show when={msg().failure}><span class="t3 fs12 trunc" title={msg().failure}>{msg().failure}</span></Show>
+            <Show when={msg().failure && msg().failure !== 'Not sent' && msg().failure !== t('Not sent')}><span class="t3 fs12 trunc" title={msg().failure}>{msg().failure}</span></Show>
             <button type="button" class="link-btn ty" style={{ margin: 0 }} onClick={() => void retryMessage(msg().id)}>{t('Retry')}</button>
             <button type="button" class="link-btn t2" style={{ margin: 0 }} onClick={() => discardFailed(msg().id)}>{t('Delete')}</button>
           </div>

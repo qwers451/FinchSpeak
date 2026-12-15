@@ -9,6 +9,7 @@ export interface OutboxEntry {
   attachments: string[];
   reply_to?: string | null;
   timestamp: number;
+  failed?: boolean;
 }
 
 // The legacy finchspeak.outbox has no owner. Never read, migrate or erase it.
@@ -35,15 +36,22 @@ export function readOutbox(): OutboxEntry[] {
   }
 }
 
-function write(entries: OutboxEntry[]) {
+function write(entries: OutboxEntry[]): boolean {
   try {
     const key = storageKey();
-    if (key) localStorage.setItem(key, JSON.stringify(entries.slice(-MAX_ENTRIES)));
-  } catch { /* storage unavailable: the message just does not survive a restart */ }
+    if (!key) return false;
+    localStorage.setItem(key, JSON.stringify(entries));
+    return true;
+  } catch { return false; }
 }
 
-export function saveToOutbox(entry: OutboxEntry) {
-  write([...readOutbox().filter((existing) => existing.client_msg_id !== entry.client_msg_id), entry]);
+export function outboxFull() {
+  return readOutbox().length >= MAX_ENTRIES;
+}
+
+export function saveToOutbox(entry: OutboxEntry): boolean {
+  const others = readOutbox().filter(existing => existing.client_msg_id !== entry.client_msg_id);
+  return others.length < MAX_ENTRIES && write([...others, entry]);
 }
 
 export function removeFromOutbox(clientMsgId: string) {

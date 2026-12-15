@@ -1,7 +1,6 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { logoutUser } from '../../stores/authStore';
 import { activeChannel, channels, selectChannel } from '../../stores/chatStore';
-import { markRead } from '../../stores/activityStore';
 import { END_TEXT, sessionEnded, setSessionEnded } from '../../stores/sessionEnd';
 import { activeVoiceChannel, joinVoice } from '../../stores/voiceStore';
 import type { Channel } from '../../types';
@@ -38,6 +37,8 @@ export function Overlays() {
   });
 
   const onKey = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        document.querySelector('[aria-modal="true"], [role="alertdialog"]')) return;
     if ((event.ctrlKey || event.metaKey) && event.code === 'KeyK') { // the physical key: `key` is "л" in a Russian layout
       event.preventDefault();
       setQuery('');
@@ -56,8 +57,7 @@ export function Overlays() {
   const go = (channel: Channel) => {
     setSwitcher(false);
     void selectChannel(channel);
-    if (channel.channel_type === 'text') markRead(channel.id);
-    else if (activeVoiceChannel()?.id !== channel.id) void joinVoice(channel);
+    if (channel.channel_type === 'voice' && activeVoiceChannel()?.id !== channel.id) void joinVoice(channel);
   };
 
   return (

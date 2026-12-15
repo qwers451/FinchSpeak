@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import { markRead, typingNames, unread } from '../stores/activityStore';
 import { attachFiles } from '../stores/attachmentStore';
 import { currentUser } from '../stores/authStore';
-import { activeChannel, chatLoading, hasMoreHistory, loadingOlder, loadOlder, messages, revealTarget, setRevealTarget, setReplyingTo } from '../stores/chatStore';
+import { activeChannel, chatLoading, hasMoreHistory, latestHistorySynced, loadingOlder, loadOlder, messages, revealTarget, setRevealTarget, setReplyingTo } from '../stores/chatStore';
 import type { Message } from '../types';
 import { FinchBird } from '../ui/FinchBird';
 import { Button, Icon, pushToast } from '../ui';
@@ -86,7 +86,16 @@ export function ChatArea() {
   });
   const byId = createMemo(() => new Map(messages().map((message) => [rowKey(message), message])));
   const ids = createMemo(() => messages().map(rowKey));
-  const lastStored = () => [...messages()].reverse().find((message) => !message.state)?.id ?? null;
+  const lastStored = (channelId: string) => messages().findLast(message => message.channel_id === channelId && !message.state)?.id;
+  let firstReadPending = true;
+  const readDisplayed = () => {
+    const channelId = activeChannel()?.id;
+    if (!channelId || chatLoading() || !document.hasFocus()) return;
+    const latest = lastStored(channelId);
+    if (!latest) return;
+    firstReadPending = false;
+    markRead(channelId, latest);
+  };
   const nearBottom = () => !list || list.scrollHeight - list.scrollTop - list.clientHeight < STICK_TO_BOTTOM_PX;
   const measure = () => { if (list) setAway(list.scrollHeight - list.scrollTop - list.clientHeight > list.clientHeight); };
   // Pictures load after the text: if the reader was at the bottom, keep them there as the list grows.
@@ -109,15 +118,25 @@ export function ChatArea() {
       else toBottom();
     });
   };
-  // Opening a channel: remember where the unread part starts, then count the channel as read.
+  // Remember the divider before the receipt clears the unread count.
   createEffect(on(() => activeChannel()?.id, (channelId) => {
     setDivider(channelId ? unread()[channelId]?.firstUnreadId ?? null : null);
     setUnseen(0);
-    if (channelId) markRead(channelId, lastStored());
-    // The history usually arrives after the channel is shown: position once the first messages are there.
+    firstReadPending = true;
     openPending = true;
     if (messages().length > 0) positionOnOpen();
+    readDisplayed();
   }));
+
+  createEffect(on(latestHistorySynced, () => {
+    if (firstReadPending || nearBottom()) readDisplayed();
+  }, { defer: true }));
+
+  onMount(() => {
+    const onFocus = () => { if (firstReadPending || nearBottom()) readDisplayed(); };
+    window.addEventListener('focus', onFocus);
+    onCleanup(() => window.removeEventListener('focus', onFocus));
+  });
 
   // New messages: follow them when at the bottom (or when they are ours), otherwise say how many.
   let knownLast: string | null = null;
@@ -134,7 +153,7 @@ export function ChatArea() {
     const ours = newest.author_id === currentUser()?.id;
     if (ours || nearBottom()) {
       queueMicrotask(toBottom);
-      if (document.hasFocus()) markRead(channel.id, lastStored());
+      readDisplayed();
     } else {
       setUnseen((count) => count + 1);
     }
@@ -158,8 +177,7 @@ export function ChatArea() {
     if (list.scrollTop < LOAD_OLDER_PX && hasMoreHistory()) void loadOlder();
     if (nearBottom() && unseen() > 0) {
       setUnseen(0);
-      const channel = activeChannel();
-      if (channel && document.hasFocus()) markRead(channel.id, lastStored());
+      readDisplayed();
     }
   };
 

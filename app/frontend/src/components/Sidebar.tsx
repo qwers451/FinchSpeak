@@ -1,7 +1,7 @@
 import { WinterEntry } from './WinterEntry';
 import { createSignal, For, Show } from 'solid-js';
 import { moveVoice, setAdminOpen } from '../stores/adminStore';
-import { markRead, unread } from '../stores/activityStore';
+import { unread } from '../stores/activityStore';
 import { setProfileOpen } from '../stores/profileStore';
 import { channels, activeChannel, selectChannel, loadChannels } from '../stores/chatStore';
 import {
@@ -194,8 +194,8 @@ export function Sidebar(props: { onOpenTree?: () => void; onOpenActivity?: () =>
                 role="button"
                 tabindex="0"
                 aria-current={activeChannel()?.id === channel.id ? 'page' : undefined}
-                onClick={() => { void selectChannel(channel); markRead(channel.id); }}
-                onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void selectChannel(channel); markRead(channel.id); } }}
+                onClick={() => { void selectChannel(channel); }}
+                onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void selectChannel(channel); } }}
               >
                 <Icon name="hash" size="sm" />
                 <span class="trunc" title={channel.name}>{channel.name}</span>

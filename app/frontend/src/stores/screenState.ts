@@ -1,4 +1,5 @@
 import { createSignal } from 'solid-js';
+import type { Channel } from '@tauri-apps/api/core';
 import type { SessionEvents, ScreenSources, WatchedShare } from '../types';
 
 // Signals only, no imports from other stores: voiceStore and screenStore both need them.
@@ -18,10 +19,33 @@ export const [shareStats, setShareStats] = createSignal<Omit<SessionEvents['scre
 /** The share we are watching, if any. */
 const [watchedShare, setWatchedShare] = createSignal<WatchedShare | null>(null);
 export { watchedShare as watching };
+// Mount the decoder before asking for media. Only watchedShare denotes a confirmed subscription.
+export const [viewerTarget, setViewerTarget] = createSignal<WatchedShare | null>(null);
+let watchAttempt = Date.now() * 1000;
+export const currentWatchAttempt = () => watchAttempt;
+let deliverChannel: ((channel: Channel<ArrayBuffer> | null) => void) | undefined;
+export function beginWatch(target: WatchedShare) {
+  setWatching(null);
+  const receiver = new Promise<Channel<ArrayBuffer> | null>(resolve => { deliverChannel = resolve; });
+  const attemptId = watchAttempt;
+  setViewerTarget(target);
+  return { attemptId, receiver };
+}
+export function receiverReady(target: WatchedShare, channel: Channel<ArrayBuffer> | null) {
+  if (target !== viewerTarget()) return;
+  deliverChannel?.(channel);
+  deliverChannel = undefined;
+}
 export const [viewerStats, setViewerStats] = createSignal<SessionEvents['screen-viewer-stats'] | null>(null);
 export function setWatching(share: WatchedShare | null) {
   const previous = watchedShare();
   if (share && previous?.peer_id === share.peer_id && previous.user_id === share.user_id) return;
+  if (!share) {
+    watchAttempt++;
+    deliverChannel?.(null);
+    deliverChannel = undefined;
+  }
+  setViewerTarget(share);
   setViewerStats(null);
   setWatchedShare(share);
 }
@@ -47,6 +71,7 @@ export function endLocalScreenShare() {
 
 /** Our own share ends with the connection; what we watch is resumed after a reconnect. */
 export function resetScreenStateOnDisconnect() {
+  if (!watchedShare()) setWatching(null);
   setViewerStats(null);
   endLocalScreenShare();
 }

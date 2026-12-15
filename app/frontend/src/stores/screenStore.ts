@@ -1,6 +1,6 @@
 import { api } from '../services/api';
 import type { SessionEvents, ShareBitrate } from '../types';
-import { pendingScreenStart, setPendingScreenStart, setViewerStats } from './screenState';
+import { beginWatch, currentWatchAttempt, pendingScreenStart, setPendingScreenStart, setViewerStats, viewerTarget } from './screenState';
 import { nativeSessionGeneration, sessionGuard } from './sessionOwner';
 import { setAppError } from './notificationStore';
 import { t } from '../i18n';
@@ -112,25 +112,47 @@ export async function stopSharing() {
 
 /** Start watching someone's screen. Only one share is watched at a time. */
 export async function watchShare(userId: string, peerId: number) {
-  const previous = watching();
+  const previous = viewerTarget();
+  if (previous?.peer_id === peerId && previous.user_id === userId) return;
+  const oldAttempt = currentWatchAttempt();
+  const current = sessionGuard();
+  const target = { user_id: userId, peer_id: peerId };
   setEndedShare(null);
+  const pending = beginWatch(target);
+  const valid = () => current() && currentWatchAttempt() === pending.attemptId;
+  const request = { ...pending, expectedSession: nativeSessionGeneration(), valid };
   try {
-    if (previous && previous.user_id !== userId) await api.unsubscribeScreenShare(previous.user_id);
-    await api.subscribeScreenShare(userId, peerId);
-    setWatching({ user_id: userId, peer_id: peerId });
+    if (previous) await api.unsubscribeScreenShare(previous.user_id, previous.peer_id, oldAttempt);
+    if (!valid()) return;
+    await api.subscribeScreenShare(userId, peerId, request);
+    if (valid()) setWatching(target);
   } catch (err) {
-    setAppError(describeError(err));
+    if (!valid()) return;
+    setWatching(null);
+    const error = String(err);
+    if (error.includes('screen-decoder-unavailable')) setAppError(t('This computer cannot play the video'));
+    else if (error.includes('screen-peer-unavailable')) setAppError(t('This server cannot confirm which device is sharing. Update the server to watch.'));
+    else setAppError(t('Could not confirm this screen share. Choose a live stream and try again.'));
   }
 }
 
+export async function resumeWatching() {
+  const previous = watching();
+  if (!previous) return;
+  setWatching(null);
+  await watchShare(previous.user_id, previous.peer_id);
+}
+
 export async function stopWatching() {
-  const current = watching();
+  const current = viewerTarget();
+  const attempt = currentWatchAttempt();
+  const valid = sessionGuard();
   setWatching(null);
   if (!current) return;
   try {
-    await api.unsubscribeScreenShare(current.user_id);
+    await api.unsubscribeScreenShare(current.user_id, current.peer_id, attempt);
   } catch (err) {
-    setAppError(describeError(err));
+    if (valid() && currentWatchAttempt() === attempt + 1) setAppError(describeError(err));
   }
 }
 
@@ -141,15 +163,16 @@ export function closeEndedShare() {
 
 /** The share we watch is over: say so, and tell the server to stop forwarding it to us. */
 export function endWatching(watched: { user_id: string; peer_id: number }, reason: string | undefined) {
+  const attempt = currentWatchAttempt();
   const name = allVoiceParticipants().find((participant) => participant.peer_id === watched.peer_id)?.username ?? t('The sharer');
   setEndedShare({ user_id: watched.user_id, peer_id: watched.peer_id, name, reason: endReasonFromServer(reason) });
   setWatching(null);
   // Best effort: the backend has already stopped watching; this only stops the server's forwarding.
-  api.unsubscribeScreenShare(watched.user_id).catch(() => undefined);
+  api.unsubscribeScreenShare(watched.user_id, watched.peer_id, attempt).catch(() => undefined);
 }
 
 function noteEnded(peerId: number, reason: string | undefined) {
-  const watched = watching();
+  const watched = viewerTarget();
   if (!watched || watched.peer_id !== peerId) return;
   endWatching(watched, reason);
 }
@@ -170,12 +193,7 @@ export const screenHandlers: Pick<{ [K in keyof SessionEvents]: (payload: Sessio
   'screen-viewer-stats': (stats) => {
     if (stats.peer_id === watching()?.peer_id) setViewerStats(stats);
   },
-  'screen-share-started': (data) => {
-    markSharing(data.peer_id, true);
-    // The share we watch restarted under a new peer id: it is not followed, watching ends.
-    const watched = watching();
-    if (watched && watched.user_id === data.user_id && watched.peer_id !== data.peer_id) endWatching(watched, undefined);
-  },
+  'screen-share-started': (data) => markSharing(data.peer_id, true),
   'screen-share-stopped': (data) => {
     noteEnded(data.peer_id, data.reason);
     markSharing(data.peer_id, false);
