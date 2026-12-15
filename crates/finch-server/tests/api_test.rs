@@ -25,6 +25,53 @@ fn open_registration() -> finch_server::config::ServerConfig {
 }
 
 
+#[tokio::test]
+async fn fs_028_message_and_channel_delete_remove_previews_only_after_commit() -> anyhow::Result<()> {
+    let pool = init_db("sqlite::memory:").await?;
+    let app = create_router(pool.clone(), open_registration(), finch_server::session::SessionManager::new());
+    let request = Request::builder().method("POST").uri("/api/auth/register")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"username":"alice", "password":"password_123"}).to_string()))?;
+    let response = app.clone().oneshot(request).await?;
+    let auth: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let token = auth["token"].as_str().unwrap();
+    let user: String = sqlx::query_scalar("SELECT id FROM users").fetch_one(&pool).await?;
+    let channel = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO channels (id, short_id, name, channel_type, position, created_at) VALUES (?, 9, 'files', 'text', 1, 0)")
+        .bind(&channel).execute(&pool).await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("photo");
+    let thumb = dir.path().join("photo.thumb");
+    for target in ["messages", "channels"] {
+        std::fs::write(&file, b"photo")?;
+        std::fs::write(&thumb, b"preview")?;
+        let message = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO messages (id, channel_id, author_id, content, created_at) VALUES (?, ?, ?, '', 0)")
+            .bind(&message).bind(&channel).bind(&user).execute(&pool).await?;
+        sqlx::query("INSERT INTO attachments (id, message_id, uploader_id, filename, content_type, size_bytes, storage_path, thumb_path, created_at)
+                     VALUES ('a', ?, ?, 'photo.png', 'image/png', 5, ?, ?, 0)")
+            .bind(&message).bind(&user).bind(file.to_string_lossy()).bind(thumb.to_string_lossy()).execute(&pool).await?;
+        let id = if target == "messages" { &message } else { &channel };
+        let request = || Request::builder().method("DELETE").uri(format!("/api/{target}/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty());
+        let reject = format!(
+            "CREATE TRIGGER reject_delete AFTER DELETE ON {target}
+             WHEN (SELECT COUNT(*) FROM pending_attachment_deletes) = 2
+             BEGIN SELECT RAISE(ABORT, 'rollback'); END"
+        );
+        sqlx::query(&reject).execute(&pool).await?;
+        assert!(app.clone().oneshot(request()?).await?.status().is_server_error());
+        assert!(file.exists() && thumb.exists());
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_attachment_deletes")
+            .fetch_one(&pool).await?;
+        assert_eq!(queued, 0, "{target} queued paths from a rolled-back delete");
+        sqlx::query("DROP TRIGGER reject_delete").execute(&pool).await?;
+        assert_eq!(app.clone().oneshot(request()?).await?.status(), StatusCode::NO_CONTENT);
+        assert!(!file.exists() && !thumb.exists(), "{target} left files on disk");
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aud038_concurrent_first_registrations_create_one_admin() -> anyhow::Result<()> {
     let pool = init_db("sqlite::memory:").await?;

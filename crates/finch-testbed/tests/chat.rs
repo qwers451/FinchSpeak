@@ -233,7 +233,7 @@ async fn rejection_names_the_rejected_message() -> anyhow::Result<()> {
 /// The server echoes the sender's id, remembers it in the history, and a resend with the same id
 /// (a client retrying after a reconnect) does not create a second message (AUD-036).
 #[tokio::test]
-async fn client_message_id_is_echoed_stored_and_idempotent() -> anyhow::Result<()> {
+async fn fs_027_client_message_id_is_echoed_stored_and_idempotent() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let mut a = TestClient::register(&server, "alice").await?;
     let mut b = TestClient::register(&server, "bob").await?;
@@ -258,13 +258,20 @@ async fn client_message_id_is_echoed_stored_and_idempotent() -> anyhow::Result<(
         assert_eq!(echoed, Some(id));
     }
 
-    // Retry with the same id: nothing new is broadcast or stored.
-    a.send(send("once")).await?;
+    // Only the sender gets the original result, even if the retry contains different text.
+    a.send(send("changed")).await?;
+    let replay = a.expect_control(WAIT, |m| match m {
+        ServerMessage::NewMessage { client_msg_id: Some(key), message_id, content, .. } if *key == id =>
+            Some((*message_id, content.clone())),
+        _ => None,
+    }).await?;
+    assert_eq!(replay.1, "once");
     b.expect_no_control(Duration::from_millis(400), |m| matches!(m, ServerMessage::NewMessage { .. })).await?;
 
     let history = a.api.fetch_messages(text_id, None, 50).await?;
     let matching: Vec<_> = history.messages.iter().filter(|m| m.content == "once").collect();
     assert_eq!(matching.len(), 1, "the retry created a duplicate");
     assert_eq!(matching[0].client_msg_id, Some(id));
+    assert_eq!(matching[0].id, replay.0);
     Ok(())
 }

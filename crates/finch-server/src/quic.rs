@@ -14,7 +14,7 @@ use finch_protocol::codec::{decode_message, encode_message};
 use finch_protocol::media::{MediaHeader, MAX_KEYFRAME_BYTES, MEDIA_HEADER_SIZE};
 use finch_protocol::messages::{ClientMessage, ServerMessage};
 use finch_protocol::models::{
-    AttachmentInfo, ChannelMapping, ShareEndReason, UserStatus,
+    ChannelMapping, ShareEndReason, UserStatus,
 };
 
 use crate::api::auth::check_active_jwt;
@@ -289,6 +289,8 @@ pub async fn handle_connection(
         muted: false,
         deafened: false,
         sharing_screen: false,
+        screen_epoch: 0,
+        screen_generation: 0,
         server_muted: false,
         supports_voice_extensions,
         client_level,
@@ -401,6 +403,12 @@ pub async fn handle_connection(
     let uni_task = tokio::spawn(async move {
         let readers = Arc::new(tokio::sync::Semaphore::new(KEYFRAME_READERS));
         while let Ok(mut recv) = conn_uni.accept_uni().await {
+            // A legacy stream can wait for a reader across a restart with the same wire epoch.
+            let Some(accepted_generation) = sfu_uni.active_share_generation(peer_id) else {
+                TRAFFIC.datagrams_dropped.fetch_add(1, Ordering::Relaxed);
+                let _ = recv.stop(0u32.into());
+                continue;
+            };
             let sfu = sfu_uni.clone();
             let readers = readers.clone();
             tokio::spawn(async move {
@@ -411,17 +419,19 @@ pub async fn handle_connection(
                     tracing::debug!("Peer {peer_id}: malformed key frame header");
                     return;
                 };
-                if !sfu.keyframe_wanted(hdr.channel_id, peer_id) {
+                let Some(generation) = sfu.keyframe_generation(peer_id, &hdr)
+                    .filter(|&generation| generation == accepted_generation)
+                else {
                     TRAFFIC.datagrams_dropped.fetch_add(1, Ordering::Relaxed);
                     let _ = recv.stop(0u32.into());
                     return;
-                }
+                };
                 // One budget follows a body through reading, queued forwarding and Quinn's
                 // retransmit buffers; no payload is read while waiting for it.
                 let Ok(global) = KEYFRAME_GLOBAL_READERS.clone().acquire_owned().await else { return };
                 match tokio::time::timeout(KEYFRAME_READ_TIMEOUT, read_keyframe_body(&mut recv, global)).await {
                     Ok(Some(payload)) => {
-                        sfu.route_uni_keyframe(hdr.channel_id, peer_id, &hdr, payload).await;
+                        sfu.route_uni_keyframe(peer_id, generation, &hdr, payload).await;
                     }
                     Ok(None) => tracing::debug!("Peer {peer_id}: malformed or oversized key frame stream"),
                     Err(_) => {
@@ -484,15 +494,6 @@ pub async fn handle_connection(
     tracing::info!("User '{}' ({user_id}) session {peer_id} disconnected", claims.username);
 
     Ok(())
-}
-
-/// Attachments linked to a message, in the shape clients receive them.
-async fn linked_attachments(pool: &SqlitePool, message_id: Uuid) -> Vec<AttachmentInfo> {
-    crate::chat::attachments_for(pool, &[message_id.to_string()])
-        .await
-        .unwrap_or_default()
-        .remove(&message_id.to_string())
-        .unwrap_or_default()
 }
 
 /// If `peer_id` is sharing its screen, clear that and tell the voice room `short_id`.
@@ -765,116 +766,31 @@ async fn handle_client_message(
                 .await;
                 return;
             }
-            let channel_type: Option<String> =
-                sqlx::query_scalar("SELECT channel_type FROM channels WHERE id = ?")
-                    .bind(channel_id.to_string())
-                    .fetch_optional(pool)
-                    .await
-                    .unwrap_or(None);
-            if channel_type.as_deref() != Some("text") {
-                reject_message(sessions, peer_id, client_msg_id, 400, "Unknown text channel".to_string()).await;
-                return;
-            }
-
-            // A reply must answer a message of the same channel.
-            if let Some(original) = reply_to {
-                let same_channel: Option<i64> = sqlx::query_scalar("SELECT 1 FROM messages WHERE id = ? AND channel_id = ?")
-                    .bind(original.to_string())
-                    .bind(channel_id.to_string())
-                    .fetch_optional(pool)
-                    .await
-                    .unwrap_or(None);
-                if same_channel.is_none() {
-                    reject_message(sessions, peer_id, client_msg_id, 400, "The message you reply to no longer exists".to_string()).await;
-                    return;
+            use crate::chat::{Delivery, PendingMessage};
+            let pending = PendingMessage { channel_id, author_id: user_id, content, attachments, client_msg_id, reply_to };
+            match pending.save(pool, username).await {
+                Ok(Delivery::Broadcast(event)) => sessions.broadcast_all(event).await,
+                Ok(Delivery::Replay(event)) => send_to(sessions, peer_id, event).await,
+                Err(crate::error::ServerError::BadRequest(reason)) => {
+                    reject_message(sessions, peer_id, client_msg_id, 400, reason).await;
                 }
-            }
-
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-
-            // Generate UUID v7 for time-sorted message ID
-            let message_id = Uuid::now_v7();
-
-            let res = sqlx::query(
-                "INSERT INTO messages (id, channel_id, author_id, content, created_at, client_msg_id, reply_ref) VALUES (?, ?, ?, ?, ?, ?, ?)"
-            )
-            .bind(message_id.to_string())
-            .bind(channel_id.to_string())
-            .bind(user_id.to_string())
-            .bind(&content)
-            .bind(now)
-            .bind(client_msg_id.map(|id| id.to_string()))
-            .bind(reply_to.map(|id| id.to_string()))
-            .execute(pool)
-            .await;
-
-            match &res {
-                // A retry with an id this author already used: already stored and broadcast.
-                Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return,
-                Err(e) => {
-                    tracing::error!("Failed to store message from peer {peer_id}: {e}");
-                    reject_message(sessions, peer_id, client_msg_id, 500, "Message could not be saved".to_string())
-                        .await;
+                Err(error) => {
+                    tracing::error!("Failed to store message from peer {peer_id}: {error}");
+                    reject_message(sessions, peer_id, client_msg_id, 500, "Message could not be saved".into()).await;
                 }
-                Ok(_) => {}
-            }
-
-            if res.is_ok() {
-                // Link attachments to this message: only the uploader's own, not yet used files.
-                for att_id in &attachments {
-                    let _ = sqlx::query(
-                        "UPDATE attachments SET message_id = ? WHERE id = ? AND uploader_id = ? AND message_id IS NULL",
-                    )
-                    .bind(message_id.to_string())
-                    .bind(att_id.to_string())
-                    .bind(user_id.to_string())
-                    .execute(pool)
-                    .await;
-                }
-                let linked = linked_attachments(pool, message_id).await;
-                let mentions = crate::chat::resolve_mentions(pool, &content).await;
-                for mentioned in &mentions {
-                    let _ = sqlx::query("INSERT OR IGNORE INTO message_mentions (message_id, user_id) VALUES (?, ?)")
-                        .bind(message_id.to_string())
-                        .bind(mentioned.to_string())
-                        .execute(pool)
-                        .await;
-                }
-                let quote = match reply_to {
-                    Some(original) => Some(crate::chat::reply_ref(pool, original).await),
-                    None => None,
-                };
-
-                // Broadcast NewMessage to all connected users
-                let new_msg = ServerMessage::NewMessage {
-                    message_id,
-                    channel_id,
-                    author_id: user_id,
-                    author_name: username.to_string(),
-                    content,
-                    attachments: linked,
-                    timestamp: now,
-                    client_msg_id,
-                    reply_to: quote,
-                    mentions,
-                };
-                sessions.broadcast_all(new_msg).await;
             }
         }
 
         ClientMessage::JoinVoice { channel_id } => {
-            if !is_voice_channel(pool, channel_id).await {
-                refuse_call(sessions, peer_id, 404, "Voice room unavailable");
-                return;
-            }
             // Re-joining the room the session is already in changes nothing, so it is not counted.
             let already_in_room = sessions.channel_to_short.get(&channel_id).map(|s| *s).is_some_and(|short| {
                 sessions.sessions.get(&peer_id).and_then(|s| s.current_voice_channel) == Some(short)
             });
             if !already_in_room && refuse_voice_change(sessions, peer_id, user_id, "join_voice", "room joins") {
+                return;
+            }
+            if !is_voice_channel(pool, channel_id).await {
+                refuse_call(sessions, peer_id, 404, "Voice room unavailable");
                 return;
             }
             if let Some(short_id) = sessions.channel_to_short.get(&channel_id).map(|s| *s) {
@@ -932,7 +848,7 @@ async fn handle_client_message(
         }
 
         ClientMessage::StartScreenShare {
-            codec,
+            epoch, codec,
             width,
             height,
             fps,
@@ -940,9 +856,7 @@ async fn handle_client_message(
             if refuse_voice_change(sessions, peer_id, user_id, "screen_start", "screen shares") {
                 return;
             }
-            let short_id = sessions.sessions.get(&peer_id).and_then(|s| s.current_voice_channel);
-            if let Some(short_id) = short_id {
-                sessions.set_sharing(peer_id, true);
+            if let Some(short_id) = sessions.start_screen_share(peer_id, epoch) {
                 let event = ServerMessage::ScreenShareStarted {
                     user_id,
                     peer_id,
@@ -959,9 +873,30 @@ async fn handle_client_message(
             let short_id = sessions.sessions.get(&peer_id).and_then(|s| s.current_voice_channel);
             if let Some(short_id) = short_id {
                 sessions.set_sharing(peer_id, false);
+                sessions.clear_screen_subscriptions(short_id, peer_id);
                 let event = ServerMessage::ScreenShareStopped { peer_id, reason: ShareEndReason::Stopped };
                 sessions.broadcast_voice(short_id, event, Some(peer_id)).await;
             }
+        }
+
+        ClientMessage::SubscribeScreenPeer { target_user_id, target_peer_id, attempt_id } => {
+            if !sessions.sessions.get(&peer_id).is_some_and(|s| s.client_level >= finch_protocol::CLIENT_LEVEL_1_8_3) {
+                return;
+            }
+            let epoch = sessions.screen_subscription(peer_id, target_user_id, target_peer_id, None);
+            send_to(sessions, peer_id, ServerMessage::ScreenSubscriptionResult { attempt_id, target_peer_id, epoch }).await;
+        }
+
+        ClientMessage::ConfirmScreenSubscription { target_user_id, target_peer_id, attempt_id, epoch } => {
+            if !sessions.sessions.get(&peer_id).is_some_and(|s| s.client_level >= finch_protocol::CLIENT_LEVEL_1_8_3) {
+                return;
+            }
+            let accepted = sessions.screen_subscription(peer_id, target_user_id, target_peer_id, Some(epoch)).is_some();
+            send_to(sessions, peer_id, ServerMessage::ScreenSubscriptionConfirmed { attempt_id, target_peer_id, accepted }).await;
+        }
+
+        ClientMessage::UnsubscribeScreenPeer { target_peer_id } => {
+            sessions.unsubscribe_screen(peer_id, target_peer_id);
         }
 
         ClientMessage::SubscribeScreenShare { target_user_id } => {
@@ -1036,14 +971,17 @@ async fn handle_client_message(
                 .await;
         }
 
-        ClientMessage::RequestKeyframe { target_peer_id } => {
+        ClientMessage::RequestKeyframe { target_peer_id, loss } => {
             // Only a viewer of that share may ask its streamer for a keyframe, and not more than twice a second.
             if !sessions.is_screen_viewer(peer_id, target_peer_id) || !sessions.allow_keyframe_request(peer_id, target_peer_id) {
                 return;
             }
-            let tx = sessions.sessions.get(&target_peer_id).map(|s| s.control_tx.clone());
-            if let Some(tx) = tx {
-                let _ = tx.send(ServerMessage::KeyframeRequested).await;
+            let target = sessions.sessions.get(&target_peer_id).map(|s| (s.control_tx.clone(), s.client_level));
+            if let Some((tx, level)) = target {
+                let message = if loss && level >= finch_protocol::CLIENT_LEVEL_1_8_3 {
+                    ServerMessage::ScreenLoss
+                } else { ServerMessage::KeyframeRequested };
+                let _ = tx.send(message).await;
             }
         }
 

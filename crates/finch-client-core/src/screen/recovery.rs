@@ -163,6 +163,12 @@ mod windows_source {
     }
 
     impl FrameSource for RecoveringSource {
+        fn set_capture_fps(&mut self, fps: u8) {
+            self.fps = fps;
+            if let Some(Backend::Graphics(source)) = self.source.as_mut() {
+                source.set_capture_fps(fps);
+            }
+        }
         fn next_frame(&mut self) -> Result<RawFrame, String> {
             match self.poll_frame() {
                 FramePoll::Frame(f) => Ok(f),

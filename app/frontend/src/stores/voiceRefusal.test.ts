@@ -29,6 +29,15 @@ it('FS-049 a delayed device restore cannot join on the next login', async () => 
   expect(activeVoiceChannel()).toBeNull();
 });
 
+it('FS-051 ignores a stale removal from the previous room', async () => {
+  const leave = vi.spyOn(api, 'leaveVoiceChannel').mockResolvedValue();
+  setActiveVoiceChannel(roomB);
+  sessionHandlers['voice-kicked']({ channel_id: roomA.id });
+  await Promise.resolve();
+  expect(leave).not.toHaveBeenCalled();
+  expect(activeVoiceChannel()?.id).toBe('b');
+});
+
 it('FS-051 ignores a late leave after a new join', async () => {
   setActiveVoiceChannel(roomA);
   let release!: () => void;

@@ -35,11 +35,15 @@ export function openParticipantMenu(anchor: PopoverAnchor, userId: string, parti
     ...(canCallHere() ? [{ kind: 'item' as const, label: t('Call here'), icon: 'vol' as const, onSelect: () => void callUserHere(userId) }] : []),
   ];
   const canModerate = () => !self() && !!voice() && mayModerate(userId);
+  // Legacy servers ignore peer_id on silence and kick. Check again at click
+  // time in case another device joined while the menu was open.
+  const precise = () => serverFeatures().includes('peer-moderation') ||
+    allVoiceParticipants().filter(p => p.user_id === userId).length === 1;
   if (canModerate()) {
     items.push(
       { kind: 'separator' },
-      { kind: 'item', label: t(voice()?.server_muted ? 'Allow to speak' : 'Silence for everyone'), icon: 'shield',
-        onSelect: () => { const p = voice(); if (p && canModerate()) void moderateVoice(userId, p.server_muted ? 'unmute' : 'mute', p.peer_id); } },
+      ...(precise() ? [{ kind: 'item' as const, label: t(voice()?.server_muted ? 'Allow to speak' : 'Silence for everyone'), icon: 'shield' as const,
+        onSelect: () => { const p = voice(); if (p && precise() && canModerate()) void moderateVoice(userId, p.server_muted ? 'unmute' : 'mute', p.peer_id); } }] : []),
       { kind: 'submenu', label: t('Move to…'), icon: 'vol',
         items: channels().filter((room) => room.channel_type === 'voice' && room.id !== voice()?.channel_id)
           .map((room) => ({ kind: 'item', label: room.name, onSelect: () => {
@@ -48,8 +52,8 @@ export function openParticipantMenu(anchor: PopoverAnchor, userId: string, parti
               void moveVoice(userId, target.peer_id, room.id);
             }
           } })) },
-      { kind: 'item', label: t('Remove from the room'), icon: 'door', danger: true,
-        onSelect: () => { const p = voice(); if (p && canModerate()) void moderateVoice(userId, 'kick', p.peer_id); } },
+      ...(precise() ? [{ kind: 'item' as const, label: t('Remove from the room'), icon: 'door' as const, danger: true,
+        onSelect: () => { const p = voice(); if (p && precise() && canModerate()) void moderateVoice(userId, 'kick', p.peer_id); } }] : []),
     );
   }
   openContextMenu(anchor, items);

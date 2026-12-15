@@ -6,7 +6,7 @@ import type { DeviceSession, SessionEvents, SessionSnapshot, User, UserStatus } 
 import { setPendingMismatch, setPendingTofu } from './tofuStore';
 import { receiveInviteLink, setPendingInvite } from './inviteLink';
 import { activeChannel, applyChannelSnapshot, channels, handleChannelCreated, handleChannelDeleted, handleChannelUpdated, handleIncomingMessage, handleMessageRejected, interruptDeliveries, selectChannel } from './chatStore';
-import { activeVoiceChannel, allVoiceParticipants, handlePushToTalk, toggleMute, handleHotkey, handleMicLevel, handleMicTest, handleVoiceQuality, handleUserSpeaking, joinVoice, leaveVoice, setJoiningVoiceChannelId, resetMicPreview, setActiveVoiceChannel, setIsMuted, setIsDeafened, setIsLocalSpeaking, setPingRtt, setSpeakingPeers, setVoiceParticipants } from './voiceStore';
+import { activeVoiceChannel, allVoiceParticipants, handlePushToTalk, toggleMute, handleHotkey, handleMicLevel, handleMicTest, handleVoiceQuality, handleUserSpeaking, joinVoice, leaveVoice, joiningVoiceChannelId, setJoiningVoiceChannelId, resetMicPreview, setActiveVoiceChannel, setIsMuted, setIsDeafened, setIsLocalSpeaking, setPingRtt, setSpeakingPeers, setVoiceParticipants } from './voiceStore';
 import { setAppError } from './notificationStore';
 import { t } from '../i18n';
 import { classifyEnd, sessionEnded, setSessionEnded } from './sessionEnd';
@@ -225,7 +225,8 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
   'push-to-talk': ({ pressed }) => handlePushToTalk(pressed),
   'server-mute-changed': ({ peer_id, server_muted }) => setVoiceParticipants((previous) => previous.map((participant) =>
     participant.peer_id === peer_id ? { ...participant, server_muted } : participant)),
-  'voice-kicked': () => {
+  'voice-kicked': ({ channel_id }) => {
+    if (activeVoiceChannel()?.id !== channel_id && joiningVoiceChannelId() !== channel_id) return;
     void leaveVoice();
     pushToast({ kind: 'warn', title: t('You were removed from the voice room'), text: t('A moderator sent you out. You can join again.') });
   },

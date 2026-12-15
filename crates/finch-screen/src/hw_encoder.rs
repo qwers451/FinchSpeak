@@ -126,6 +126,8 @@ pub struct H264VideoEncoder {
     config: VideoEncoderConfig,
     next_frame_id: u16,
     frame_count: u64,
+    recent_skips: u16,
+    motion_mode: bool,
     force_keyframe_pending: bool,
     is_initialized: bool,
     /// Reused I420 buffer for packed-pixel input.
@@ -153,25 +155,30 @@ impl H264VideoEncoder {
     pub fn with_config(config: VideoEncoderConfig) -> Result<Self, H264EncoderError> {
         validate_dimensions(config.width, config.height)?;
 
-        let openh264_config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(config.bitrate_bps))
-            .max_frame_rate(FrameRate::from_hz(config.fps.max(1) as f32))
-            .usage_type(UsageType::ScreenContentRealTime)
-            .rate_control_mode(RateControlMode::Bitrate)
-            // Bitrate control only holds the rate when the encoder may drop frames that do not fit.
-            .skip_frames(true);
-
-        let encoder = Encoder::with_api_config(OpenH264API::from_source(), openh264_config)?;
-
+        let encoder = Self::software_encoder(&config, UsageType::ScreenContentRealTime)?;
         Ok(Self {
             encoder,
             config,
             next_frame_id: 0,
             frame_count: 0,
+            recent_skips: 0,
+            motion_mode: false,
             force_keyframe_pending: false,
             is_initialized: false,
             yuv_scratch: Vec::new(),
         })
+    }
+
+    fn software_encoder(config: &VideoEncoderConfig, usage: UsageType) -> Result<Encoder, H264EncoderError> {
+        let openh264_config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(config.bitrate_bps))
+            .max_frame_rate(FrameRate::from_hz(config.fps.max(1) as f32))
+            .usage_type(usage)
+            .rate_control_mode(RateControlMode::Bitrate)
+            // Bitrate control only holds the rate when the encoder may drop frames that do not fit.
+            .skip_frames(true);
+
+        Ok(Encoder::with_api_config(OpenH264API::from_source(), openh264_config)?)
     }
 
     /// Returns the current encoder configuration.
@@ -315,6 +322,13 @@ impl H264VideoEncoder {
         &mut self,
         yuv: &T,
     ) -> Result<EncodeOutcome, H264EncoderError> {
+        // Screen mode can discard nearly every frame on noisy moving scenes.
+        // Switch once per encoder, keeping the bitrate cap and the transport frame sequence.
+        if !self.motion_mode && self.recent_skips.count_ones() >= 5 {
+            self.encoder = Self::software_encoder(&self.config, UsageType::CameraVideoRealTime)?;
+            self.motion_mode = true;
+            self.force_keyframe_pending = true;
+        }
         if self.force_keyframe_pending {
             self.encoder.force_intra_frame();
             self.force_keyframe_pending = false;
@@ -345,6 +359,7 @@ impl H264VideoEncoder {
         self.frame_count = self.frame_count.wrapping_add(1);
         self.is_initialized = true;
 
+        self.recent_skips = ((self.recent_skips << 1) | u16::from(bytes.is_empty())) & 0x0fff;
         if bytes.is_empty() {
             return Ok(EncodeOutcome::Skipped);
         }
@@ -434,6 +449,19 @@ mod tests {
         assert_eq!(super::hardware::keyframe(&[0,0,1,0x65,1]), Some(true));
         assert_eq!(super::hardware::keyframe(&[0,0,0,1,0x41,1]), Some(false));
         assert_eq!(super::hardware::keyframe(&[0,0,1,0x67,1]), None);
+    }
+
+    #[test]
+    fn sustained_rate_control_skips_switch_to_motion_with_a_decodable_keyframe() {
+        let mut encoder = H264VideoEncoder::new(320, 180, 30, 500_000).unwrap();
+        let data = generate_test_yuv(320, 180, 120);
+        let first = encoded(encoder.encode_frame(&data).unwrap());
+        for _ in 0..5 {
+            encoder.finish_bitstream(vec![], FrameType::Skip).unwrap();
+        }
+        let next = encoded(encoder.encode_frame(&data).unwrap());
+        assert!(next.is_keyframe);
+        assert_eq!(next.frame_id, first.frame_id + 1);
     }
 
     #[test]

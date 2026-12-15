@@ -70,7 +70,7 @@ pub async fn server_state(
         Some(user_id) => crate::chat::unread_for(pool, user_id).await?,
         None => Vec::new(),
     };
-    let mut features = vec!["activity".into()];
+    let mut features = vec!["activity".into(), "screen-peer".into(), "peer-moderation".into()];
     if sessions.music.get().is_some_and(|music| music.config.enabled) { features.push("music".into()); }
     if sessions.soundboard.get().is_none_or(|soundboard| soundboard.enabled) { features.push("soundboard".into()); }
     features.extend(["voice-messages", "flock", "health", "long_chat_messages", "member_activity", "winter_tree"].map(String::from));

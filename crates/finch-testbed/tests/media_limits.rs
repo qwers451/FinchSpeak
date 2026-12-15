@@ -31,7 +31,7 @@ async fn streamer_and_viewer(server: &TestServer) -> anyhow::Result<(TestClient,
     let mut b = TestClient::register(server, "bob").await?;
     let (_, voice_short) = a.join_voice().await?;
     b.join_voice().await?;
-    a.send(ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 1920, height: 1080, fps: 60 }).await?;
+    a.send(ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 1920, height: 1080, fps: 60 }).await?;
     let a_peer = a.session.session_peer_id;
     b.expect_control(Duration::from_secs(2), |m| match m {
         finch_protocol::messages::ServerMessage::ScreenShareStarted { peer_id, .. } if *peer_id == a_peer => Some(()),

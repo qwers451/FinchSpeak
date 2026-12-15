@@ -72,7 +72,7 @@ async fn late_viewer_gets_a_keyframe_on_request_and_decodes_the_stream() -> anyh
     let a_peer = a.session.session_peer_id;
     let a_user = a.session.user_id;
 
-    a.send(ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: WIDTH, height: HEIGHT, fps: 30 })
+    a.send(ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: WIDTH, height: HEIGHT, fps: 30 })
         .await?;
     let sharer = Arc::new(ScreenSharer::start(
         a.session.connection.clone(),
@@ -110,7 +110,7 @@ async fn late_viewer_gets_a_keyframe_on_request_and_decodes_the_stream() -> anyh
     while decoded < 20 && Instant::now() < deadline {
         let now = Instant::now();
         if viewer.take_keyframe_request(now) {
-            b.send(ClientMessage::RequestKeyframe { target_peer_id: a_peer }).await?;
+            b.send(ClientMessage::RequestKeyframe { loss: false, target_peer_id: a_peer }).await?;
         }
         viewer.tick(now);
         let frames = match b.next_event(Duration::from_millis(50)).await {

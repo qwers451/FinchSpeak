@@ -295,7 +295,7 @@ async fn test_full_sfu_load_and_screen_share_suite() -> anyhow::Result<()> {
     let streamer_peer_id = clients[0].session_peer_id;
 
     // Client 0 starts screen share
-    let start_screen_msg = ClientMessage::StartScreenShare {
+    let start_screen_msg = ClientMessage::StartScreenShare { epoch: 0,
         codec: VideoCodec::H264,
         width: 1920,
         height: 1080,

@@ -50,9 +50,9 @@ async fn download_requires_auth() -> anyhow::Result<()> {
 /// Attachments arrive with the real-time message, and nobody can take over someone
 /// else's attachment (AUD-015).
 #[tokio::test]
-async fn attachments_are_delivered_and_cannot_be_stolen() -> anyhow::Result<()> {
+async fn fs_027_attachments_are_delivered_and_cannot_be_stolen() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
-    let mut a = TestClient::register(&server, "alice").await?;
+    let a = TestClient::register(&server, "alice").await?;
     let mut b = TestClient::register(&server, "bob").await?;
     let (text_id, _) = a.channel(ChannelType::Text);
 
@@ -82,11 +82,13 @@ async fn attachments_are_delivered_and_cannot_be_stolen() -> anyhow::Result<()> 
         reply_to: None,
     })
     .await?;
-    a.expect_control(WAIT, |m| match m {
-        ServerMessage::NewMessage { content, .. } if content == "mine now" => Some(()),
+    let refused = b.expect_control(WAIT, |m| match m {
+        ServerMessage::Error { code: 400, .. } => Some(true),
+        ServerMessage::NewMessage { content, .. } if content == "mine now" => Some(false),
         _ => None,
     })
     .await?;
+    assert!(refused, "an unavailable attachment must reject the entire message");
 
     let history = a.api.fetch_messages(text_id, None, 50).await?;
     let attachments_of = |content: &str| -> Vec<uuid::Uuid> {
@@ -98,7 +100,38 @@ async fn attachments_are_delivered_and_cannot_be_stolen() -> anyhow::Result<()> 
             .unwrap_or_default()
     };
     assert_eq!(attachments_of("look"), vec![file.id]);
-    assert!(attachments_of("mine now").is_empty());
+    assert!(!history.messages.iter().any(|message| message.content == "mine now"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fs_027_missing_upload_rolls_back_the_whole_batch_and_allows_retry() -> anyhow::Result<()> {
+    let server = TestServer::start().await?;
+    let mut a = TestClient::register(&server, "alice").await?;
+    let (channel_id, _) = a.channel(ChannelType::Text);
+    let file = a.api.upload_file("data.txt", vec![1], "text/plain").await?;
+    let id = uuid::Uuid::new_v4();
+    let send = |attachments| ClientMessage::SendMessage {
+        channel_id, content: String::new(), attachments, client_msg_id: Some(id), reply_to: None,
+    };
+    a.send(send(vec![file.id, uuid::Uuid::new_v4()])).await?;
+    let refused = a.expect_control(WAIT, |m| match m {
+        ServerMessage::MessageRejected { client_msg_id, code: 400, .. } if *client_msg_id == id => Some(true),
+        ServerMessage::NewMessage { .. } => Some(false),
+        _ => None,
+    }).await?;
+    assert!(refused, "a missing upload cannot produce a partial message");
+    assert!(a.api.fetch_messages(channel_id, None, 50).await?.messages.is_empty());
+    for _ in 0..2 {
+        a.send(send(vec![file.id, file.id])).await?;
+        let files = a.expect_control(WAIT, |m| match m {
+            ServerMessage::NewMessage { client_msg_id: Some(key), attachments, .. } if *key == id => Some(attachments.clone()),
+            _ => None,
+        }).await?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id, file.id);
+    }
+    assert_eq!(a.api.fetch_messages(channel_id, None, 50).await?.messages.len(), 1);
     Ok(())
 }
 

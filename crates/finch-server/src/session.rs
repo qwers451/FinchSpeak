@@ -26,6 +26,9 @@ pub struct ClientSession {
     pub deafened: bool,
     /// True while this peer is sharing its screen in its voice channel.
     pub sharing_screen: bool,
+    pub screen_epoch: u8,
+    /// Server-side identity for a started share, including shares whose wire epoch is zero.
+    pub screen_generation: u64,
     /// Silenced by a moderator; cleared when the person leaves the room.
     pub server_muted: bool,
     /// Accepts `VoiceMoved` and `JoinSoundChanged` on the control stream.
@@ -350,7 +353,16 @@ impl SessionManager {
         room.participants.insert(peer_id);
     }
 
-    /// Leave a voice room.
+    /// Start a new share and return its voice room.
+    pub fn start_screen_share(&self, peer_id: u32, epoch: u8) -> Option<u32> {
+        let mut session = self.sessions.get_mut(&peer_id)?;
+        let channel = session.current_voice_channel?;
+        session.screen_epoch = epoch & finch_protocol::media::SCREEN_EPOCH_MASK;
+        session.screen_generation = session.screen_generation.wrapping_add(1);
+        session.sharing_screen = true;
+        Some(channel)
+    }
+
     /// Mark whether `peer_id` is sharing its screen. Returns the previous value.
     pub fn set_sharing(&self, peer_id: u32, sharing: bool) -> bool {
         self.sessions
@@ -359,6 +371,7 @@ impl SessionManager {
             .unwrap_or(false)
     }
 
+    /// Leave a voice room.
     pub fn leave_voice(&self, peer_id: u32, short_id: u32) {
         if let Some(mut session) = self.sessions.get_mut(&peer_id)
             && session.current_voice_channel == Some(short_id)
@@ -402,7 +415,33 @@ impl SessionManager {
         evicted
     }
 
-    /// Subscribe viewer to streamer's screen share.
+    /// Validate the selected device and return its current share epoch. Media can go out over
+    /// separate QUIC paths, so install the subscription only after the viewer confirms readiness.
+    pub fn screen_subscription(&self, viewer: u32, user: Uuid, peer: u32, ready_epoch: Option<u8>) -> Option<u8> {
+        if viewer == peer { return None; }
+        let channel = self.sessions.get(&viewer).and_then(|s| s.current_voice_channel)?;
+        // Same lock order as broadcast_voice.
+        let mut room = self.voice_rooms.get_mut(&channel)?;
+        let streamer = self.sessions.get(&peer)?;
+        if streamer.user_id != user || !streamer.sharing_screen || streamer.current_voice_channel != Some(channel)
+            || !room.participants.contains(&viewer) || !room.participants.contains(&peer)
+        {
+            return None;
+        }
+        let epoch = streamer.screen_epoch;
+        if let Some(ready_epoch) = ready_epoch {
+            if ready_epoch != epoch { return None; }
+            room.screen_subscribers.entry(peer).or_default().insert(viewer);
+        }
+        Some(epoch)
+    }
+
+    pub fn clear_screen_subscriptions(&self, room_id: u32, streamer_peer_id: u32) {
+        if let Some(mut room) = self.voice_rooms.get_mut(&room_id) {
+            room.screen_subscribers.remove(&streamer_peer_id);
+        }
+    }
+
     /// Subscribe a viewer to a streamer's screen; only members of the same voice room may watch.
     pub fn subscribe_screen(&self, viewer_peer_id: u32, streamer_peer_id: u32) {
         let short_id = self.sessions.get(&streamer_peer_id).and_then(|s| s.current_voice_channel);
@@ -579,7 +618,7 @@ mod tests {
             manager.register_session(ClientSession {
                 token_id: String::new(), peer_id, user_id,
                 username: "client".into(), role: "member".into(), current_voice_channel: None,
-                muted: false, deafened: false, sharing_screen: false, server_muted: false,
+                muted: false, deafened: false, sharing_screen: false, screen_epoch: 0, screen_generation: 0, server_muted: false,
                 supports_voice_extensions: true, client_level, activity: None, last_activity_update: None,
                 connection: connection.clone(), control_tx, media: manager.media_budget(user_id),
                 wrong_channel_warn: Default::default(),
@@ -629,7 +668,7 @@ mod tests {
             manager.register_session(ClientSession {
                 token_id: String::new(),
                 peer_id, user_id, username: "alice".into(), role: "member".into(),
-                current_voice_channel: None, muted: false, deafened: false, sharing_screen: false, server_muted: false,
+                current_voice_channel: None, muted: false, deafened: false, sharing_screen: false, screen_epoch: 0, screen_generation: 0, server_muted: false,
                 supports_voice_extensions: false, client_level: 0, activity: None, last_activity_update: None,
                 connection: connection.clone(), control_tx, media: manager.media_budget(user_id),
                 wrong_channel_warn: Default::default(),

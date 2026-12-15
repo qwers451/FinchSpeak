@@ -91,7 +91,8 @@ async fn viewers_receive_the_screen_sound_even_when_the_sharer_is_muted() -> any
     let mut b = TestClient::register(&server, "bob").await?;
     let (_, voice_short) = a.join_voice().await?;
     b.join_voice().await?;
-    a.send(ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
+    let epoch = 5;
+    a.send(ClientMessage::StartScreenShare { epoch, codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
     let a_peer = a.session.session_peer_id;
     b.expect_control(WAIT, |m| match m {
         ServerMessage::ScreenShareStarted { peer_id, .. } if *peer_id == a_peer => Some(()),
@@ -105,7 +106,7 @@ async fn viewers_receive_the_screen_sound_even_when_the_sharer_is_muted() -> any
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let (tx, rx) = mpsc::channel();
-    let mut forwarder = ScreenAudioForwarder::start(a.session.connection.clone(), move || Ok(Box::new(rx)))
+    let mut forwarder = ScreenAudioForwarder::start_with_epoch(a.session.connection.clone(), epoch, move || Ok(Box::new(rx)))
         .map_err(|e| anyhow::anyhow!(e))?;
     for packet in screen_audio_packets(voice_short, a_peer, 10) {
         tx.send(packet)?;
@@ -117,6 +118,7 @@ async fn viewers_receive_the_screen_sound_even_when_the_sharer_is_muted() -> any
         let header = MediaHeader::from_slice(&datagram[..MEDIA_HEADER_SIZE])?;
         if header.media_type == MediaType::ScreenAudio {
             assert_eq!(header.sender_peer_id, a_peer);
+            assert_eq!(header.screen_epoch(), epoch);
             received += 1;
         }
     }
@@ -187,7 +189,7 @@ async fn screen_media_without_a_share_is_not_forwarded() -> anyhow::Result<()> {
     );
 
     // Once the share starts, the same media is forwarded.
-    a.send(ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
+    a.send(ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
     b.expect_control(WAIT, |m| matches!(m, ServerMessage::ScreenShareStarted { peer_id, .. } if *peer_id == a_peer).then_some(())).await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     send_screen_media(&a, voice_short, a_peer, 10).await?;
@@ -210,7 +212,7 @@ async fn a_server_muted_sharer_keeps_video_but_not_screen_sound() -> anyhow::Res
     b.join_voice().await?;
     let a_peer = a.session.session_peer_id;
 
-    a.send(ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
+    a.send(ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
     b.expect_control(WAIT, |m| matches!(m, ServerMessage::ScreenShareStarted { peer_id, .. } if *peer_id == a_peer).then_some(())).await?;
     b.send(ClientMessage::SubscribeScreenShare { target_user_id: a.session.user_id }).await?;
     tokio::time::sleep(Duration::from_millis(200)).await;

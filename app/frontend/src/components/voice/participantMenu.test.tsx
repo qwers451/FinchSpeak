@@ -2,7 +2,7 @@ import { render } from 'solid-js/web';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ContextMenuHost, closeContextMenu } from '../../ui/ContextMenu';
 import { setCurrentUser } from '../../stores/authStore';
-import { setKnownUsers, setLocalPeerId } from '../../stores/sessionStore';
+import { setKnownUsers, setLocalPeerId, setServerFeatures } from '../../stores/sessionStore';
 import { setVoiceParticipants } from '../../stores/voiceStore';
 import { setChannels } from '../../stores/chatStore';
 import { api } from '../../services/api';
@@ -19,6 +19,7 @@ beforeEach(() => {
   setCurrentUser(me);
   setKnownUsers([me, bob]);
   setLocalPeerId(1);
+  setServerFeatures([]);
   setVoiceParticipants([participant]);
   setChannels([{ id: 'room', name: 'Room', channel_type: 'voice', short_id: 1, position: 0, bitrate_kbps: 64 }]);
 });
@@ -29,6 +30,26 @@ function mount() {
   dispose = render(() => <><ContextMenuHost /><ParticipantTile participant={participant} isMe={false} avatarSize={72} /><Sidebar /><MembersPanel /></>, root);
   return root;
 }
+
+it('FS-010 a server without peer moderation must not mute the wrong device', async () => {
+  setCurrentUser({ ...me, role: 'admin' });
+  const root = mount();
+  const moderate = vi.spyOn(api, 'moderateVoice').mockResolvedValue();
+  const showMenu = async () => {
+    root.querySelector('.vc')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    await flush();
+    return [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(e => e.textContent?.includes('Silence for everyone'));
+  };
+  const old = await showMenu();
+  setVoiceParticipants([participant, { ...participant, peer_id: 3 }]);
+  old!.click();
+  expect(moderate).not.toHaveBeenCalled();
+  expect(await showMenu()).toBeUndefined();
+  closeContextMenu();
+  setServerFeatures(['peer-moderation']);
+  (await showMenu())!.click();
+  expect(moderate).toHaveBeenCalledWith(bob.id, 'mute', participant.peer_id);
+});
 
 it('opens shared volume and mute actions from tile, sidebar and member row with mouse or keyboard', async () => {
   const root = mount();

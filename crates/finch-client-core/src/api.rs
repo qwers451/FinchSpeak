@@ -1,7 +1,7 @@
 //! REST API client for authentication, channels, message history and files.
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -862,25 +862,19 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Streams a track into `dest` through `dest.part` and renames it when complete. Returns the bytes written.
-    pub async fn download_music_file(&self, track_id: Uuid, dest: &Path) -> Result<u64, ClientError> {
+    /// Streams a track to the caller's staging file and returns the bytes written.
+    pub async fn download_music_file(&self, track_id: Uuid, mut file: tokio::fs::File) -> Result<u64, ClientError> {
         let req = self
             .authorized(self.http.get(self.url(&format!("/api/music/tracks/{track_id}/file"))))
             .timeout(MUSIC_TRANSFER_TIMEOUT);
         let mut resp = check_status(self.send(req).await?).await?;
-        let mut part_name = dest.as_os_str().to_owned();
-        part_name.push(".part");
-        let part = PathBuf::from(part_name);
-        let written = match write_stream(&mut resp, &part).await {
-            Ok(written) => written,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(error);
-            }
-        };
-        tokio::fs::rename(&part, dest)
-            .await
-            .map_err(|e| ClientError::Network(format!("Could not save music file: {e}")))?;
+        let io_error = |e: std::io::Error| ClientError::Network(format!("Could not save music file: {e}"));
+        let mut written = 0u64;
+        while let Some(chunk) = resp.chunk().await? {
+            file.write_all(&chunk).await.map_err(io_error)?;
+            written = written.saturating_add(chunk.len() as u64);
+        }
+        file.flush().await.map_err(io_error)?;
         Ok(written)
     }
 
@@ -914,18 +908,6 @@ async fn parse_json<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, C
     Ok(resp.json().await?)
 }
 
-/// Copies the body chunk by chunk into `part`. The file is closed before this returns.
-async fn write_stream(resp: &mut reqwest::Response, part: &Path) -> Result<u64, ClientError> {
-    let io_error = |e: std::io::Error| ClientError::Network(format!("Could not save music file: {e}"));
-    let mut file = tokio::fs::File::create(part).await.map_err(io_error)?;
-    let mut written = 0u64;
-    while let Some(chunk) = resp.chunk().await? {
-        file.write_all(&chunk).await.map_err(io_error)?;
-        written = written.saturating_add(chunk.len() as u64);
-    }
-    file.flush().await.map_err(io_error)?;
-    Ok(written)
-}
 
 /// QUIC address of a server: the host of its REST URL and the port the server announced,
 /// falling back to [`resolve_quic_addr`]'s guess for servers that do not announce one.

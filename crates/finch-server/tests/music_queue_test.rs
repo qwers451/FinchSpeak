@@ -63,6 +63,8 @@ impl Room {
                 current_voice_channel: None,
                 muted: false,
                 deafened: false,
+                screen_epoch: 0,
+                screen_generation: 0,
                 sharing_screen: false,
                 server_muted: false,
                 supports_voice_extensions: true,

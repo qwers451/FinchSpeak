@@ -6,6 +6,8 @@
 
 #[cfg(any(windows, test))]
 mod recovery;
+#[cfg(test)]
+mod bench;
 #[cfg(windows)]
 pub use recovery::RecoveringSource;
 
@@ -108,6 +110,7 @@ pub struct ScreenPacketizer {
     // Encoders restart their local counter on each quality change.
     next_frame_id: u16,
     previous_limits: Vec<(u32, u32)>,
+    epoch: u8,
     force_key: bool,
     /// Current target rate (`None` until the first frame says how big the picture is).
     bitrate_bps: Option<u32>,
@@ -151,6 +154,7 @@ impl ScreenPacketizer {
             sequence: 0,
             next_frame_id: 0,
             previous_limits: Vec::new(),
+            epoch: 0,
             force_key: false,
             bitrate_bps: config.bitrate_bps,
             start_bitrate_bps: config.bitrate_bps,
@@ -290,7 +294,7 @@ impl ScreenPacketizer {
                 self.force_key = true;
                 return Ok(OutgoingVideo::Dropped);
             }
-            let header = MediaHeader::new_video_key(
+            let mut header = MediaHeader::new_video_key(
                 self.channel_id,
                 self.sender_peer_id,
                 self.next_sequence(1),
@@ -298,6 +302,7 @@ impl ScreenPacketizer {
                 frame_id,
                 false,
             );
+            header.set_screen_epoch(self.epoch);
             return Ok(OutgoingVideo::KeyFrame { header, data: encoded.data });
         }
 
@@ -318,7 +323,10 @@ impl ScreenPacketizer {
         match packets {
             Some(packets) if !packets.is_empty() => {
                 self.sequence = self.sequence.wrapping_add(packets.len() as u16);
-                Ok(OutgoingVideo::Delta(packets.iter().map(|p| p.encode()).collect()))
+                Ok(OutgoingVideo::Delta(packets.into_iter().map(|mut p| {
+                    p.header.set_screen_epoch(self.epoch);
+                    p.encode()
+                }).collect()))
             }
             _ => {
                 self.force_key = true;
@@ -469,6 +477,8 @@ pub struct ViewerStats {
 /// chain to the decoder and allow an IDR to supersede older pending frames.
 #[derive(Default)]
 pub struct ScreenViewer {
+    epoch: Option<u8>,
+    gap: bool,
     pending: HashMap<u16, PendingDelta>,
     last: Option<MediaHeader>,
     synced: bool,
@@ -482,12 +492,30 @@ impl ScreenViewer {
         Self::default()
     }
 
+    pub fn expect_epoch(&mut self, epoch: u8) {
+        if self.epoch != Some(epoch) {
+            *self = Self { epoch: Some(epoch), ..Self::default() };
+        }
+    }
+
+    /// Whether this media belongs to the share the receiver is prepared to watch.
+    pub fn accepts_epoch(&self, header: &MediaHeader) -> bool {
+        self.epoch.is_none_or(|epoch| header.screen_epoch() == epoch)
+    }
+
+    pub fn reset_decoder(&mut self) {
+        self.lose_sync();
+        self.gap = false;
+    }
+
+    pub fn has_network_gap(&self) -> bool { self.gap }
+
     pub fn take_stats(&mut self) -> ViewerStats {
         std::mem::take(&mut self.stats)
     }
 
     pub fn take_keyframe_request(&mut self, now: Instant) -> bool {
-        if self.synced || self.stream.is_some()
+        if (self.synced && !self.gap) || self.stream.is_some()
             || self.last_request.is_some_and(|at| now.duration_since(at) < KEYFRAME_REQUEST_INTERVAL)
         {
             return false;
@@ -498,15 +526,11 @@ impl ScreenViewer {
     }
 
     fn accepts_key(&self, header: &MediaHeader) -> bool {
-        self.last.is_none_or(|last| newer(header, &last))
-            && self.stream.is_none_or(|(key, _)| !newer(&key, header))
+        self.accepts_epoch(header) && self.last.is_none_or(|last| newer(header, &last))
     }
 
     pub fn keyframe_stream_started(&mut self, header: &MediaHeader, now: Instant) {
         if self.accepts_key(header) && self.stream.is_none_or(|(key, _)| newer(header, &key)) {
-            let before = self.pending.len();
-            self.pending.retain(|_, entry| newer(&entry.header, header));
-            self.stats.dropped_frames += (before - self.pending.len()) as u32;
             self.stream = Some((*header, now));
         }
     }
@@ -515,7 +539,9 @@ impl ScreenViewer {
         if !self.accepts_key(header) {
             return Vec::new();
         }
-        self.stream = None;
+        // A later stream may still be in flight. Its header must not stall a completed IDR.
+        self.stream = self.stream.filter(|(key, _)| newer(key, header));
+        self.gap = false;
         self.synced = true;
         self.last = Some(*header);
         self.pending.retain(|_, entry| {
@@ -534,9 +560,8 @@ impl ScreenViewer {
 
     pub fn on_delta_fragment(&mut self, header: &MediaHeader, payload: Bytes, now: Instant) -> Vec<AssembledFrame> {
         let mut frames = Vec::new();
-        if header.fragment_index >= header.total_fragments || payload.is_empty()
+        if !self.accepts_epoch(header) || header.fragment_index >= header.total_fragments || payload.is_empty()
             || self.last.is_some_and(|last| !newer(header, &last))
-            || self.stream.is_some_and(|(key, _)| !newer(header, &key))
         {
             return frames;
         }
@@ -561,7 +586,7 @@ impl ScreenViewer {
         }
         entry.bytes += payload.len();
         entry.complete = entry.assembler.push_fragment(header, payload, now);
-        if entry.complete.is_some() && self.synced && self.stream.is_none() {
+        if entry.complete.is_some() && self.synced {
             self.drain(&mut frames);
         }
         frames
@@ -576,6 +601,7 @@ impl ScreenViewer {
             self.pending.remove(&expected);
             frames.push(frame);
         }
+        if self.pending.is_empty() { self.gap = false; }
         self.stats.frames += frames.len() as u32;
         self.stats.bytes += frames.iter().map(|frame| frame.data.len()).sum::<usize>();
     }
@@ -589,12 +615,12 @@ impl ScreenViewer {
         }
         let Some(oldest) = self.pending.values().map(|entry| entry.since).min() else { return };
         let age = now.duration_since(oldest);
-        if age >= KEYFRAME_STREAM_TIMEOUT {
+        if (age >= Duration::from_millis(450) && self.last.is_some()) || age >= KEYFRAME_STREAM_TIMEOUT {
             self.lose_sync();
         } else if age >= REORDER_TIMEOUT {
             // Request a replacement, but keep the chain in case a relay is
             // still reading the original IDR and has not forwarded its header.
-            self.synced = false;
+            self.gap = self.last.is_some();
         }
     }
 
@@ -620,6 +646,7 @@ pub enum FramePoll {
 }
 
 pub trait FrameSource: Send + 'static {
+    fn set_capture_fps(&mut self, _fps: u8) {}
     /// Set once for the first picture after a capture restart.
     fn take_discontinuity(&mut self) -> bool { false }
     fn next_frame(&mut self) -> Result<RawFrame, String>;
@@ -637,6 +664,9 @@ pub trait FrameSource: Send + 'static {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShareStats {
     pub captured_fps: f32,
+    pub fresh_frames: u32,
+    pub attempted_frames: u32,
+    pub skipped_frames: u32,
     pub encoded_fps: f32,
     pub dropped_frames: u32,
     pub width: u32,
@@ -654,13 +684,57 @@ pub struct ShareStats {
 /// Optional callbacks of a share; both run on the encoder thread and must return quickly.
 #[derive(Default)]
 pub struct ShareHooks {
+    pub epoch: u8,
     pub on_stats: Option<Box<dyn Fn(ShareStats) + Send>>,
     pub on_fps_fallback: Option<Box<dyn Fn(u8) + Send>>,
+}
+
+/// Encoder work per useful picture. Repeats of a stationary screen are not motion.
+#[derive(Default, Debug)]
+struct EncodeLoad {
+    fresh: u32,
+    attempts: u32,
+    skipped: u32,
+    total: Duration,
+}
+
+impl EncodeLoad {
+    // At a sustained loss of two thirds of fresh attempts, don't wait three
+    // seconds to reduce the pixel count. No shortcut on a still desktop.
+    fn ready(&self, span: Duration) -> bool {
+        span >= Duration::from_secs(3) || (span >= Duration::from_millis(400)
+            && self.fresh >= 9 && self.skipped * 3 >= self.attempts * 2)
+    }
+
+    fn resize(&self, dimensions: (u32, u32), span: Duration) -> Option<(u32, u32)> {
+        if !self.ready(span) { return None; }
+        if span < Duration::from_secs(3) {
+            let (w,h) = dimensions;
+            return RESOLUTIONS.into_iter().find(|&(mw,mh)| w > mw || h > mh);
+        }
+        lower_resolution_on_overload(dimensions, self.cost(30), span)
+    }
+
+    fn cost(&self, fps: u8) -> Duration {
+        if self.fresh == 0 { return Duration::ZERO; }
+        let produced = (self.attempts - self.skipped).max(1);
+        let work = self.total / produced;
+        if self.fresh >= 6 && self.skipped * 4 >= self.attempts {
+            // Rate control can drop almost all pictures while CPU time stays low.
+            let period = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+            return work.max(period * self.attempts / produced);
+        }
+        work
+    }
 }
 
 /// Counts of one reporting window.
 #[derive(Debug, Default)]
 struct StatsWindow {
+    fresh: u32,
+    attempted: u32,
+    encoded: u32,
+    skipped: u32,
     sent: u32,
     dropped: u32,
     dimensions: (u32, u32),
@@ -670,8 +744,18 @@ struct StatsWindow {
 }
 
 impl StatsWindow {
-    fn record_sent(&mut self, encode_time: Duration) {
-        self.sent += 1;
+    fn record_key_result(&mut self, result: Result<usize, ()>) {
+        match result {
+            Ok(bytes) => {
+                self.sent += 1;
+                self.sent_bytes += bytes;
+            }
+            Err(()) => self.dropped += 1,
+        }
+    }
+
+    fn record_encoded(&mut self, encode_time: Duration) {
+        self.encoded += 1;
         self.encode_total += encode_time;
     }
 
@@ -679,14 +763,17 @@ impl StatsWindow {
     fn take(&mut self, captured: u32, elapsed: Duration, target_fps: u8) -> ShareStats {
         let secs = elapsed.as_secs_f32();
         let per_second = |count: u32| if secs > 0.0 { count as f32 / secs } else { 0.0 };
-        let encode_ms = if self.sent > 0 {
-            self.encode_total.as_secs_f32() * 1000.0 / self.sent as f32
+        let encode_ms = if self.encoded > 0 {
+            self.encode_total.as_secs_f32() * 1000.0 / self.encoded as f32
         } else {
             0.0
         };
         let stats = ShareStats {
             captured_fps: per_second(captured),
-            encoded_fps: per_second(self.sent + self.dropped),
+            encoded_fps: per_second(self.encoded),
+            fresh_frames: self.fresh,
+            attempted_frames: self.attempted,
+            skipped_frames: self.skipped,
             sent_fps: per_second(self.sent),
             dropped_frames: self.dropped,
             width: self.dimensions.0,
@@ -779,6 +866,7 @@ impl WgcSource {
 
 #[cfg(windows)]
 impl FrameSource for WgcSource {
+    fn set_capture_fps(&mut self, fps: u8) { self.capture.limit_fps(fps); }
     fn next_frame(&mut self) -> Result<RawFrame, String> {
         let frame = self.capture.take_frame(Self::FIRST_FRAME).ok_or_else(|| "Windows Graphics Capture delivered no picture".to_string())?;
         self.primed = Some(frame.clone());
@@ -873,6 +961,8 @@ impl ScreenSharer {
         let mut threads = Vec::new();
         // Frames captured so far (counted by the capture thread, read by the encoder for stats).
         let captured = Arc::new(AtomicU32::new(0));
+        let capture_rate = Arc::new(std::sync::atomic::AtomicU8::new(config.fps));
+        let requested_rate = capture_rate.clone();
 
         // Capture thread: as fast as the source delivers, keeping only the newest frame.
         let (capture_stop, capture_slot, capture_count) = (stop.clone(), slot.clone(), captured.clone());
@@ -880,10 +970,16 @@ impl ScreenSharer {
             std::thread::Builder::new()
                 .name("screen-capture".into())
                 .spawn(move || {
+                    let mut active_rate = config.fps;
                     let mut failures = 0u32;
                     let reason = loop {
                         if capture_stop.load(Ordering::Relaxed) {
                             return;
+                        }
+                        let fps = requested_rate.load(Ordering::Relaxed);
+                        if active_rate != fps {
+                            source.set_capture_fps(fps);
+                            active_rate = fps;
                         }
                         match source.poll_frame() {
                             FramePoll::Idle => {
@@ -928,6 +1024,7 @@ impl ScreenSharer {
                         sender_peer_id,
                         Box::new(finch_screen::hw_encoder::preferred_encoder),
                     );
+                    packetizer.epoch = hooks.epoch;
                     let mut target_fps = config.fps.max(1);
                     let mut interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
                     let started = Instant::now();
@@ -941,8 +1038,8 @@ impl ScreenSharer {
                     let mut stats_since = Instant::now();
                     let mut log_since = Instant::now();
                     // Track encoding cost separately from the reported frame and bitrate statistics.
-                    let mut fallback_total = Duration::ZERO;
-                    let mut fallback_frames = 0u32;
+                    let mut load = EncodeLoad::default();
+                    let (key_done, writes) = std::sync::mpsc::channel::<Result<usize, ()>>();
                     let mut fallback_since = Instant::now();
                     let reason = loop {
                         if stop_flag.load(Ordering::Relaxed) {
@@ -973,11 +1070,17 @@ impl ScreenSharer {
                                 },
                             }
                         };
+                        for result in writes.try_iter() {
+                            if result.is_err() { key_flag.store(true, Ordering::Relaxed); }
+                            stats.record_key_result(result);
+                        }
                         let key_requested = key_flag.swap(false, Ordering::Relaxed);
                         let send = fresh.is_some() || resend_last(key_requested, last_sent.elapsed());
                         let resumed = fresh.is_some() && resumed_after_pause(last_fresh.elapsed());
                         if fresh.is_some() {
                             last_fresh = Instant::now();
+                            stats.fresh += 1;
+                            load.fresh += 1;
                         }
                         if let Some(frame) = fresh {
                             last_frame = Some(frame);
@@ -997,16 +1100,21 @@ impl ScreenSharer {
                             let encode_start = Instant::now();
                             let outcome = packetizer.push_frame(frame, timestamp, max_datagram);
                             let encode_time = encode_start.elapsed();
-                            fallback_total += encode_time;
-                            fallback_frames += 1;
+                            load.total += encode_time;
+                            load.attempts += 1;
+                            stats.attempted += 1;
+                            if !matches!(outcome, Ok(OutgoingVideo::Skipped) | Err(_)) {
+                                stats.record_encoded(encode_time);
+                            }
                             match outcome {
                                 Ok(OutgoingVideo::KeyFrame { header, data }) => {
-                                    stats.sent_bytes += data.len();
-                                    stats.record_sent(encode_time);
+                                    let done = key_done.clone();
                                     last_sent = Instant::now();
                                     let connection = connection.clone();
                                     runtime.spawn(async move {
-                                        let _ = crate::session::send_keyframe_on(&connection, &header, &data).await;
+                                        let sent = tokio::time::timeout(Duration::from_secs(3),
+                                            crate::session::send_keyframe_on(&connection, &header, &data)).await;
+                                        let _ = done.send(if matches!(sent, Ok(Ok(()))) { Ok(data.len()) } else { Err(()) });
                                     });
                                 }
                                 Ok(OutgoingVideo::Delta(datagrams)) => {
@@ -1025,7 +1133,7 @@ impl ScreenSharer {
                                         true
                                     });
                                     if complete {
-                                        stats.record_sent(encode_time);
+                                        stats.sent += 1;
                                     } else {
                                         stats.dropped += 1;
                                     }
@@ -1035,7 +1143,7 @@ impl ScreenSharer {
                                     packetizer.report_loss(timestamp);
                                 }
                                 // Not sent: the window does not count it, and `last_sent` stays put.
-                                Ok(OutgoingVideo::Skipped) => {}
+                                Ok(OutgoingVideo::Skipped) => { stats.skipped += 1; load.skipped += 1; }
                                 Err(e) => break e.to_string(),
                             }
                         }
@@ -1045,16 +1153,13 @@ impl ScreenSharer {
 
                         // First reduce 60 FPS to 30. If 30 FPS is still too expensive, send a smaller picture.
                         let fallback_elapsed = fallback_since.elapsed();
-                        if fallback_elapsed >= Duration::from_secs(3) {
-                            let average = if fallback_frames > 0 {
-                                fallback_total / fallback_frames
-                            } else {
-                                Duration::ZERO
-                            };
+                        if fallback_elapsed >= Duration::from_secs(3) || (target_fps == 30 && load.ready(fallback_elapsed)) {
+                            let average = load.cost(target_fps);
                             if should_fall_back(target_fps, average, fallback_elapsed) {
                                 target_fps = 30;
                                 interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
                                 packetizer.set_fps(target_fps);
+                                capture_rate.store(target_fps, Ordering::Relaxed);
                                 tracing::warn!(
                                     "screen share: encoding takes {:.1} ms per frame, falling back to 30 fps",
                                     average.as_secs_f32() * 1000.0
@@ -1063,9 +1168,8 @@ impl ScreenSharer {
                                     on_fallback(target_fps);
                                 }
                             } else if target_fps == 30
-                                && fallback_frames >= 4
                                 && let Some(dimensions) = packetizer.dimensions()
-                                && let Some(limit) = lower_resolution_on_overload(dimensions, average, fallback_elapsed)
+                                && let Some(limit) = load.resize(dimensions, fallback_elapsed)
                             {
                                 // push_frame reinitializes the encoder and sends a new key frame.
                                 packetizer.lower_resolution(limit, started.elapsed().as_millis() as u32);
@@ -1078,8 +1182,7 @@ impl ScreenSharer {
                                     "Lowering screen share resolution to sustain 30 FPS"
                                 );
                             }
-                            fallback_total = Duration::ZERO;
-                            fallback_frames = 0;
+                            load = EncodeLoad::default();
                             fallback_since = Instant::now();
                         }
 
@@ -1129,7 +1232,11 @@ impl ScreenSharer {
     /// the bitrate.
     pub fn request_keyframe(&self) {
         self.keyframe.store(true, Ordering::Relaxed);
-        self.loss.store(true, Ordering::Relaxed);
+    }
+
+    pub fn request_refresh(&self, loss: bool) {
+        if loss { self.loss.store(true, Ordering::Relaxed); }
+        self.request_keyframe();
     }
 
     /// True while the share is active; false once it has ended or been stopped.
@@ -1202,6 +1309,15 @@ impl ScreenAudioForwarder {
         connection: quinn::Connection,
         make_source: impl FnOnce() -> Result<Box<dyn AudioPacketSource>, String> + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_with_epoch(connection, 0, make_source)
+    }
+
+    /// Forward screen audio with the same share epoch as its video.
+    pub fn start_with_epoch(
+        connection: quinn::Connection,
+        epoch: u8,
+        make_source: impl FnOnce() -> Result<Box<dyn AudioPacketSource>, String> + Send + 'static,
+    ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -1220,7 +1336,8 @@ impl ScreenAudioForwarder {
                 };
                 while !stop_flag.load(Ordering::Relaxed) {
                     match source.poll(Duration::from_millis(50)) {
-                        AudioPoll::Packet(packet) => {
+                        AudioPoll::Packet(mut packet) => {
+                            packet.header.set_screen_epoch(epoch);
                             // A dropped packet is a short glitch; the stream carries on.
                             let _ = connection.send_datagram(packet.encode());
                         }
@@ -1353,6 +1470,29 @@ mod tests {
     }
 
     #[test]
+    fn skip_pressure_and_very_slow_encoding_lower_resolution_but_idle_does_not() {
+        let span = Duration::from_secs(3);
+        for (attempts, skipped, cost) in [(213, 200, 2000), (3, 0, 3300)] {
+            let demand = EncodeLoad { fresh: attempts, attempts, skipped, total: Duration::from_millis(cost) };
+            assert!(lower_resolution_on_overload((1920,1080), demand.cost(30), span).is_some());
+        }
+        let idle = EncodeLoad { attempts: 3, skipped: 2, total: span, ..Default::default() };
+        assert_eq!(idle.cost(30), Duration::ZERO);
+        let stalled = EncodeLoad { fresh: 12, attempts: 12, skipped: 10, total: Duration::from_millis(100) };
+        assert_eq!(stalled.resize((1920,1080), Duration::from_millis(450)), Some((1280,720)));
+        assert!(!idle.ready(Duration::from_millis(450)));
+    }
+
+    #[test]
+    fn failed_key_write_is_not_reported_as_sent() {
+        let mut window = StatsWindow::default();
+        window.record_key_result(Err(()));
+        let stats = window.take(1, Duration::from_secs(1), 30);
+        assert_eq!(stats.sent_fps, 0.0);
+        assert_eq!(stats.dropped_frames, 1);
+    }
+
+    #[test]
     fn falls_back_only_for_a_slow_60_fps_share_over_three_seconds() {
         let slow = Duration::from_millis(16);
         let window = Duration::from_secs(3);
@@ -1375,7 +1515,9 @@ mod tests {
     #[test]
     fn stats_include_encoded_pictures_lost_before_send() {
         let mut window = StatsWindow::default();
-        window.record_sent(Duration::from_millis(5));
+        window.record_encoded(Duration::from_millis(5));
+        window.record_encoded(Duration::from_millis(5));
+        window.sent = 1;
         window.dropped = 1;
         let stats = window.take(3, Duration::from_secs(2), 30);
         assert_eq!(stats.encoded_fps, 1.0);
@@ -1388,7 +1530,8 @@ mod tests {
         let mut window = StatsWindow::default();
         for _ in 0..60 {
             window.sent_bytes += 1_000;
-            window.record_sent(Duration::from_millis(5));
+            window.record_encoded(Duration::from_millis(5));
+            window.sent += 1;
         }
         let stats = window.take(60, Duration::from_secs(2), 30);
         assert_eq!(stats.sent_fps, 30.0);

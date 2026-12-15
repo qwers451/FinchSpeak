@@ -282,13 +282,52 @@ fn viewer_overflow_discards_an_undecodable_chain_and_counts_it_once() {
 }
 
 #[test]
+fn late_packets_do_not_rewind_a_new_share() {
+    let mut v = ScreenViewer::new();
+    v.expect_epoch(2);
+    let now = Instant::now();
+    let mut old = key_header(10);
+    old.timestamp = 600000;
+    old.flags = 1 << 2;
+    let mut current = key_header(0);
+    current.flags = 2 << 2;
+    assert!(v.on_keyframe(&old, payload(), now).is_empty());
+    assert_eq!(v.on_keyframe(&current, payload(), now).len(), 1);
+    assert!(v.on_keyframe(&old, payload(), now).is_empty());
+}
+
+#[test]
+fn late_complete_chain_can_still_recover() {
+    for delay in [90, 210] {
+        let mut v = ScreenViewer::new();
+        let now = Instant::now();
+        v.on_keyframe(&key_header(20), payload(), now);
+        v.on_delta_fragment(&delta_header(22), payload(), now);
+        let then = now + Duration::from_millis(delay);
+        v.tick(then);
+        assert_eq!(v.on_delta_fragment(&delta_header(21), payload(), then).len(), 2);
+    }
+}
+
+#[test]
+fn overlapping_keys_do_not_starve_playback() {
+    let mut v = ScreenViewer::new();
+    let now = Instant::now();
+    for i in 1..=8 {
+        v.keyframe_stream_started(&key_header(i), now);
+        v.keyframe_stream_started(&key_header(i+1), now);
+        assert_eq!(v.on_keyframe(&key_header(i), payload(), now).len(), 1);
+    }
+}
+
+#[test]
 fn viewer_wraps_and_ignores_an_older_stream_finishing_out_of_order() {
     let mut v = ScreenViewer::new();
     let t = Instant::now();
     v.keyframe_stream_started(&key_header(65534), t);
     v.keyframe_stream_started(&key_header(65535), t);
     assert!(v.on_delta_fragment(&delta_header(0), payload(), t).is_empty());
-    assert!(v.on_keyframe(&key_header(65534), payload(), t).is_empty());
+    assert_eq!(v.on_keyframe(&key_header(65534), payload(), t).len(), 1);
     let frames = v.on_keyframe(&key_header(65535), payload(), t);
     assert_eq!(frames.iter().map(|frame| frame.frame_id).collect::<Vec<_>>(), [65535, 0]);
 }

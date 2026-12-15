@@ -43,6 +43,7 @@ struct Shared {
     slot: Mutex<Option<RawFrame>>,
     ready: Condvar,
     closed: AtomicBool,
+    limit: std::sync::atomic::AtomicU8,
 }
 
 impl Shared {
@@ -51,6 +52,7 @@ impl Shared {
             slot: Mutex::new(None),
             ready: Condvar::new(),
             closed: AtomicBool::new(false),
+            limit: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -97,7 +99,8 @@ impl GraphicsCaptureApiHandler for FrameHandler {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        if let Some(interval) = self.copy_interval {
+        let limit = self.shared.limit.load(Ordering::Relaxed);
+        if let Some(interval) = (limit > 0).then(|| min_update_interval(limit)).or(self.copy_interval) {
             let Some(next) = next_copy_at(self.next_copy, Instant::now(), interval) else { return Ok(()) };
             self.next_copy = Some(next);
         }
@@ -170,6 +173,10 @@ fn next_copy_at(previous: Option<Instant>, now: Instant, interval: Duration) -> 
 }
 
 impl WgcCapture {
+    /// Apply a lower rate before GPU readback, including on Windows builds with OS pacing.
+    pub fn limit_fps(&self, fps: u8) {
+        self.shared.limit.store(fps, Ordering::Relaxed);
+    }
     /// Start capturing at most `max_fps` frames per second. Errors (unsupported Windows, target not found, session refused) are returned, never panicked.
     pub fn start(target: WgcTarget, max_fps: u8) -> Result<Self, ScreenCaptureError> {
         let shared = Arc::new(Shared::new());

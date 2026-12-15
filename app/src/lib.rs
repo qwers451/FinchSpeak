@@ -153,6 +153,11 @@ pub fn run() {
         .setup(|app| {
             tracing::info!("Tauri setup initialized");
             load_known_servers(app)?;
+            if let Ok(cache) = app.path().app_cache_dir()
+                && let Err(error) = music::remove_abandoned_downloads(&cache.join("music"))
+            {
+                tracing::warn!("Could not scan for abandoned music downloads: {error}");
+            }
             #[cfg(windows)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
@@ -317,9 +322,9 @@ pub fn run() {
             commands::admin::delete_channel,
             commands::admin::reorder_channels,
             // Screen
-            commands::screen::register_video_channel,
             commands::screen::subscribe_screen_share,
             commands::screen::unsubscribe_screen_share,
+            commands::screen::ack_video_frame,
             commands::screen::request_idr_keyframe,
             commands::screen::list_screen_sources,
             commands::screen::process_loopback_supported,

@@ -62,8 +62,19 @@ pub async fn call_user(user_id: String, state: State<'_, AppState>) -> Result<()
     send_call(&state, ClientMessage::CallUser { user_id }).await
 }
 
+// Register only under voice_transition so a stale login cannot invalidate the new one.
+fn accept_room_attempt(state: &AppState, expected: u64, attempt: u64) -> Result<(), String> {
+    if state.session_generation.load(Ordering::SeqCst) != expected
+        || state.room_attempt.fetch_max(attempt, Ordering::SeqCst) >= attempt {
+        return Err("Room request superseded".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn join_voice_channel(
+    expected_session: u64,
+    attempt: u64,
     channel_id: String,
     short_id: u32,
     state: State<'_, AppState>,
@@ -71,14 +82,18 @@ pub async fn join_voice_channel(
 ) -> Result<(), String> {
     let ch_uuid = Uuid::parse_str(&channel_id)
         .map_err(|e| format!("Invalid channel UUID: {}", e))?;
-    let generation = state.session_generation.load(Ordering::SeqCst);
+    {
+        let _transition = state.voice_transition.lock().await;
+        accept_room_attempt(&state, expected_session, attempt)?;
+    }
     let bitrate_kbps = room_bitrate_kbps(&state, short_id).await;
     let _transition = state.voice_transition.lock().await;
 
     let tx_opt = state.control_tx.read().await.clone();
     let tx = tx_opt.ok_or_else(|| "Not connected via QUIC".to_string())?;
 
-    if state.session_generation.load(Ordering::SeqCst) != generation { return Err("Session changed".into()); }
+    if state.session_generation.load(Ordering::SeqCst) != expected_session
+        || state.room_attempt.load(Ordering::SeqCst) != attempt { return Err("Session changed".into()); }
     let switching = *state.voice_uuid.read().await != Some(ch_uuid);
     let ack = state.voice_ack.read().await.clone().ok_or("Voice session unavailable")?;
     let conn = state.quic_connection.read().await.clone().ok_or("Disconnected")?;
@@ -158,6 +173,10 @@ fn lookup_bitrate_kbps(lookup: Result<Option<u32>, String>) -> u32 {
 /// Leave command and when the app quits.
 pub(crate) async fn leave_room(state: &AppState) {
     let _transition = state.voice_transition.lock().await;
+    leave_locked(state).await;
+}
+
+async fn leave_locked(state: &AppState) {
     let tx_opt = state.control_tx.read().await.clone();
     if let Some(tx) = tx_opt {
         let _ = tx.send(ClientMessage::LeaveVoice).await;
@@ -176,8 +195,10 @@ pub(crate) async fn leave_room(state: &AppState) {
 }
 
 #[tauri::command]
-pub async fn leave_voice_channel(state: State<'_, AppState>) -> Result<(), String> {
-    leave_room(state.inner()).await;
+pub async fn leave_voice_channel(expected_session: u64, attempt: u64, state: State<'_, AppState>) -> Result<(), String> {
+    let _transition = state.voice_transition.lock().await;
+    accept_room_attempt(&state, expected_session, attempt)?;
+    leave_locked(state.inner()).await;
     Ok(())
 }
 
@@ -363,6 +384,15 @@ pub fn get_audio_diagnostics(state: State<'_, AppState>) -> Result<String, Strin
 #[cfg(test)]
 mod room_change_tests {
     use super::*;
+
+    #[test]
+    fn stale_voice_operations_cannot_override_a_newer_transition() {
+        let state = AppState::new();
+        assert!(accept_room_attempt(&state, 0, 3).is_ok());
+        assert!(accept_room_attempt(&state, 0, 2).is_err());
+        assert!(accept_room_attempt(&state, 1, 200).is_err());
+        assert!(accept_room_attempt(&state, 0, 4).is_ok());
+    }
 
     #[test]
     fn a_failed_or_slow_channel_lookup_joins_at_the_default_bitrate() {

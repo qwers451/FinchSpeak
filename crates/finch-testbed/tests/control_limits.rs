@@ -20,7 +20,7 @@ async fn sharing_room(server: &TestServer) -> anyhow::Result<(TestClient, TestCl
     a.join_voice().await?;
     b.join_voice().await?;
     c.join_voice().await?;
-    a.send(ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
+    a.send(ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
     let a_peer = a.session.session_peer_id;
     b.expect_control(WAIT, |m| match m {
         ServerMessage::ScreenShareStarted { peer_id, .. } if *peer_id == a_peer => Some(()),
@@ -65,7 +65,7 @@ async fn keyframe_request_from_a_non_viewer_is_ignored() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let (mut a, _b, c) = sharing_room(&server).await?;
 
-    c.send(ClientMessage::RequestKeyframe { target_peer_id: a.session.session_peer_id }).await?;
+    c.send(ClientMessage::RequestKeyframe { loss: false, target_peer_id: a.session.session_peer_id }).await?;
     assert_eq!(keyframe_requests_within(&mut a, Duration::from_millis(500)).await, 0);
     Ok(())
 }
@@ -75,7 +75,7 @@ async fn viewer_keyframe_request_is_forwarded_immediately() -> anyhow::Result<()
     let server = TestServer::start().await?;
     let (mut a, b, _c) = sharing_room(&server).await?;
 
-    b.send(ClientMessage::RequestKeyframe { target_peer_id: a.session.session_peer_id }).await?;
+    b.send(ClientMessage::RequestKeyframe { loss: false, target_peer_id: a.session.session_peer_id }).await?;
     assert_eq!(keyframe_requests_within(&mut a, Duration::from_millis(300)).await, 1);
     Ok(())
 }
@@ -86,7 +86,7 @@ async fn keyframe_burst_is_capped_at_two_per_second() -> anyhow::Result<()> {
     let (mut a, b, _c) = sharing_room(&server).await?;
 
     for _ in 0..5 {
-        b.send(ClientMessage::RequestKeyframe { target_peer_id: a.session.session_peer_id }).await?;
+        b.send(ClientMessage::RequestKeyframe { loss: false, target_peer_id: a.session.session_peer_id }).await?;
     }
     assert_eq!(keyframe_requests_within(&mut a, Duration::from_millis(500)).await, 2);
     Ok(())
@@ -98,9 +98,9 @@ async fn keyframe_retry_after_half_a_second_is_forwarded() -> anyhow::Result<()>
     let (mut a, b, _c) = sharing_room(&server).await?;
     let a_peer = a.session.session_peer_id;
 
-    b.send(ClientMessage::RequestKeyframe { target_peer_id: a_peer }).await?;
+    b.send(ClientMessage::RequestKeyframe { loss: false, target_peer_id: a_peer }).await?;
     assert_eq!(keyframe_requests_within(&mut a, Duration::from_millis(500)).await, 1);
-    b.send(ClientMessage::RequestKeyframe { target_peer_id: a_peer }).await?;
+    b.send(ClientMessage::RequestKeyframe { loss: false, target_peer_id: a_peer }).await?;
     assert_eq!(keyframe_requests_within(&mut a, Duration::from_millis(500)).await, 1);
     Ok(())
 }
@@ -204,7 +204,7 @@ async fn screen_share_starts_are_limited_to_twenty_per_ten_seconds() -> anyhow::
     let server = TestServer::start().await?;
     let mut alice = TestClient::register(&server, "alice").await?;
     alice.join_voice().await?;
-    let start = || ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 };
+    let start = || ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 };
 
     for _ in 0..20 {
         alice.send(start()).await?;
@@ -223,7 +223,7 @@ async fn normal_voice_and_screen_flow_is_not_limited() -> anyhow::Result<()> {
 
     a.send(ClientMessage::UpdateVoiceState { muted: true, deafened: false }).await?;
     a.send(ClientMessage::UpdateVoiceState { muted: false, deafened: false }).await?;
-    b.send(ClientMessage::RequestKeyframe { target_peer_id: a_peer }).await?;
+    b.send(ClientMessage::RequestKeyframe { loss: false, target_peer_id: a_peer }).await?;
     a.expect_control(WAIT, |m| matches!(m, ServerMessage::KeyframeRequested).then_some(())).await?;
 
     a.expect_no_control(Duration::from_millis(200), is_rate_limited).await?;

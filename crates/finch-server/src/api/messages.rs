@@ -194,14 +194,8 @@ pub async fn delete_message_handler(
     if others && !crate::permissions::allows(&auth.role, crate::permissions::Permission::DeleteAnyMessage) {
         return Err(ServerError::Forbidden);
     }
-    let files: Vec<String> = sqlx::query_scalar("SELECT storage_path FROM attachments WHERE message_id = ?")
-        .bind(id.to_string())
-        .fetch_all(&state.pool)
-        .await?;
     sqlx::query("DELETE FROM messages WHERE id = ?").bind(id.to_string()).execute(&state.pool).await?;
-    for path in files {
-        let _ = std::fs::remove_file(path);
-    }
+    crate::cleanup::drain_attachment_queue(&state.pool).await;
     if others {
         crate::audit::record(&state.pool, &auth, "message_deleted", Some(&id.to_string()), Some(&format!("channel {channel_id}"))).await;
     }

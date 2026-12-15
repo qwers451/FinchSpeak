@@ -12,13 +12,13 @@ use finch_testbed::server::TestServer;
 
 const WAIT: Duration = Duration::from_secs(2);
 
-async fn streamer_and_viewer(server: &TestServer) -> anyhow::Result<(TestClient, TestClient, u32)> {
+async fn start_share(server: &TestServer) -> anyhow::Result<(TestClient, TestClient, u32)> {
     let mut a = TestClient::register(server, "alice").await?;
     let mut b = TestClient::register(server, "bob").await?;
     let (_, voice_short) = a.join_voice().await?;
     b.join_voice().await?;
 
-    a.send(ClientMessage::StartScreenShare {
+    a.send(ClientMessage::StartScreenShare { epoch: 0,
         codec: VideoCodec::H264,
         width: 1280,
         height: 720,
@@ -31,10 +31,78 @@ async fn streamer_and_viewer(server: &TestServer) -> anyhow::Result<(TestClient,
         _ => None,
     })
     .await?;
+    Ok((a, b, voice_short))
+}
+
+async fn streamer_and_viewer(server: &TestServer) -> anyhow::Result<(TestClient, TestClient, u32)> {
+    let (a, b, voice_short) = start_share(server).await?;
     b.send(ClientMessage::SubscribeScreenShare { target_user_id: a.session.user_id }).await?;
     // Subscribing has no acknowledgement; give the server a moment to register it.
     tokio::time::sleep(Duration::from_millis(200)).await;
     Ok((a, b, voice_short))
+}
+
+#[tokio::test]
+async fn subscribe_selected_peer_after_another_login() -> anyhow::Result<()> {
+    let server = TestServer::start().await?;
+    let (a, mut b, voice_short) = start_share(&server).await?;
+    let api = server.api()?;
+    let auth = api.login("alice", finch_testbed::client::TEST_PASSWORD).await?;
+    let (other, _events) = finch_testbed::client::connect_with_token(&server, &auth.token).await?;
+    assert!(b.session.initial_state.features.iter().any(|f| f == "screen-peer"));
+    let id = a.session.user_id;
+    let a_peer = a.session.session_peer_id;
+    for (attempt_id, target_user_id, target_peer_id, expected) in [
+        (1, id, other.session_peer_id, None),
+        (2, b.session.user_id, a_peer, None),
+        (3, id, a_peer, Some(0)),
+    ] {
+        b.send(ClientMessage::SubscribeScreenPeer { target_user_id, target_peer_id, attempt_id }).await?;
+        let epoch = b.expect_control(WAIT, |m| match m {
+            ServerMessage::ScreenSubscriptionResult { attempt_id: n, target_peer_id: p, epoch }
+                if *n == attempt_id && *p == target_peer_id => Some(*epoch),
+            _ => None,
+        }).await?;
+        assert_eq!(epoch, expected);
+    }
+
+    send_small_keyframe(&a, voice_short, 1).await?;
+    assert!(tokio::time::timeout(Duration::from_millis(200), async {
+        while let Ok(event) = b.next_event(WAIT).await {
+            if matches!(event, SessionEvent::UniStream { .. }) { return; }
+        }
+    }).await.is_err(), "the server must wait until the decoder has installed the share epoch");
+
+    for (epoch, expected) in [(1, false), (0, true)] {
+        b.send(ClientMessage::ConfirmScreenSubscription {
+            target_user_id: id, target_peer_id: a_peer, attempt_id: 3, epoch,
+        }).await?;
+        let accepted = b.expect_control(WAIT, |m| match m {
+            ServerMessage::ScreenSubscriptionConfirmed { attempt_id: 3, target_peer_id, accepted }
+                if *target_peer_id == a_peer => Some(*accepted),
+            _ => None,
+        }).await?;
+        assert_eq!(accepted, expected);
+    }
+    send_small_keyframe(&a, voice_short, 2).await?;
+    loop {
+        if let SessionEvent::UniStream { header, payload } = b.next_event(WAIT).await? {
+            assert_eq!(header.sender_peer_id, a_peer);
+            assert_eq!(header.frame_id, 2);
+            assert_eq!(payload.as_ref(), &[1, 2, 3]);
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn send_small_keyframe(a: &TestClient, voice_short: u32, frame_id: u16) -> anyhow::Result<()> {
+    let header = MediaHeader::new_video_key(voice_short, a.session.session_peer_id, frame_id, 1000 * u32::from(frame_id), frame_id, false);
+    let mut uni = a.session.connection.open_uni().await?;
+    uni.write_all(&header.to_bytes()).await?;
+    uni.write_all(&[1, 2, 3]).await?;
+    uni.finish()?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -81,7 +149,7 @@ async fn keyframe_request_forwarded() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let (mut a, b, _) = streamer_and_viewer(&server).await?;
 
-    b.send(ClientMessage::RequestKeyframe { target_peer_id: a.session.session_peer_id }).await?;
+    b.send(ClientMessage::RequestKeyframe { loss: false, target_peer_id: a.session.session_peer_id }).await?;
     a.expect_control(Duration::from_secs(1), |m| match m {
         ServerMessage::KeyframeRequested => Some(()),
         _ => None,
@@ -157,6 +225,53 @@ async fn stalled_keyframe_stream_does_not_block_the_next() -> anyhow::Result<()>
     let (header, len) = next_keyframe(&mut b, WAIT).await?;
     assert_eq!((header.frame_id, len), (2, 64 * 1024));
     drop(stalled);
+    Ok(())
+}
+
+/// A legacy sender cannot label the old stream by share, even though its header
+/// was read before stopping. The body must never reach the next subscription.
+#[tokio::test]
+async fn restarted_share_drops_a_legacy_idr_already_being_read() -> anyhow::Result<()> {
+    let server = TestServer::start().await?;
+    let (a, mut b, voice_short) = streamer_and_viewer(&server).await?;
+    let peer = a.session.session_peer_id;
+    let header = MediaHeader::new_video_key(voice_short, peer, 0, 1000, 1, false);
+    let mut stale = a.session.connection.open_uni().await?;
+    stale.write_all(&header.to_bytes()).await?;
+    // Fill the stream window so the old body is already being read.
+    tokio::time::timeout(WAIT, stale.write_all(&vec![1; 4 * 1024 * 1024])).await??;
+
+    a.send(ClientMessage::StopScreenShare).await?;
+    b.expect_control(WAIT, stopped_for(peer)).await?;
+    a.send(ClientMessage::StartScreenShare {
+        epoch: 0, codec: VideoCodec::H264, width: 1280, height: 720, fps: 30,
+    }).await?;
+    b.expect_control(WAIT, |message| match message {
+        ServerMessage::ScreenShareStarted { peer_id, .. } if *peer_id == peer => Some(()),
+        _ => None,
+    }).await?;
+    b.send(ClientMessage::SubscribeScreenPeer {
+        target_user_id: a.session.user_id, target_peer_id: peer, attempt_id: 1,
+    }).await?;
+    let epoch = b.expect_control(WAIT, |message| match message {
+        ServerMessage::ScreenSubscriptionResult { attempt_id: 1, epoch, .. } => *epoch,
+        _ => None,
+    }).await?;
+    b.send(ClientMessage::ConfirmScreenSubscription {
+        target_user_id: a.session.user_id, target_peer_id: peer, attempt_id: 1, epoch,
+    }).await?;
+    assert!(b.expect_control(WAIT, |message| match message {
+        ServerMessage::ScreenSubscriptionConfirmed { attempt_id: 1, accepted, .. } => Some(*accepted),
+        _ => None,
+    }).await?);
+
+    stale.finish()?;
+    assert!(next_keyframe(&mut b, Duration::from_millis(350)).await.is_err(),
+        "the old capture reached the new subscription");
+    send_small_keyframe(&a, voice_short, 2).await?;
+    let (header, _) = next_keyframe(&mut b, WAIT).await?;
+    assert_eq!(header.frame_id, 2);
+    assert_eq!(header.flags >> 2, epoch);
     Ok(())
 }
 
@@ -304,7 +419,7 @@ async fn keyframe_streams_of_a_sharer_without_viewers_are_stopped_unread() -> an
     let mut b = TestClient::register(&server, "bob").await?;
     let (_, voice_short) = a.join_voice().await?;
     b.join_voice().await?;
-    a.send(ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
+    a.send(ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 1280, height: 720, fps: 30 }).await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     assert!(keyframe_stream_is_stopped(&a, voice_short).await?, "a keyframe stream nobody watches was read");
