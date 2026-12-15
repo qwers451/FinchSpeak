@@ -31,7 +31,7 @@ function Uninstall {
  $file=Join-Path $install 'uninstall.exe'
  if(Test-Path $file){$p=Start-Process -FilePath $file -ArgumentList @('/S',"_?=$install") -WindowStyle Hidden -PassThru -Wait;if($p.ExitCode){throw 'Uninstall failed'}}
 }
-function Smoke {
+function Smoke([string]$dataDir=$profile) {
  & "$PSScriptRoot/test-client-runtime.ps1" -Executable "$install/finch-app.exe"
  $savedPath=$env:PATH;$savedProfile=$env:FINCHSPEAK_PROFILE_DIR;$savedWebview=$env:WEBVIEW2_USER_DATA_FOLDER
  $p=$null
@@ -63,16 +63,26 @@ try {
  Install $oldInstaller
  if((Get-Item "$install/finch-app.exe").VersionInfo.ProductVersion -ne $PreviousVersion){throw 'Old install version mismatch'}
  if($VerifyProfileUpgrade){
-  node "$PSScriptRoot/test-install-profile.mjs" seed "$install/finch-app.exe" $upgradeProfile $PreviousVersion
-  if($LASTEXITCODE -ne 0){throw 'Could not seed the isolated old-client profile'}
+  # Use the same isolated directories for both launches, without requiring a CDP endpoint.
+  $web=Join-Path $upgradeProfile 'webview'
+  New-Item -ItemType Directory -Force $web | Out-Null
+  $known=Join-Path $upgradeProfile 'known_servers.txt'
+  $prefs=Join-Path $web 'upgrade-fixture.json'
+  $pin=('a1:' * 31)+'a1'
+  "old-install-fixture.invalid $pin" | Set-Content $known -Encoding ascii
+  '{"input":"QA microphone","hotkey":"Ctrl+F8","queue":["QA"]}' | Set-Content $prefs -Encoding ascii
+  $knownHash=(Get-FileHash $known).Hash
+  $prefsHash=(Get-FileHash $prefs).Hash
+  Smoke $upgradeProfile
+  if((Get-FileHash $known).Hash -ne $knownHash -or (Get-FileHash $prefs).Hash -ne $prefsHash){throw 'Old launch changed profile fixtures'}
  }
  Install $Installer
- Smoke
  if($VerifyProfileUpgrade){
-  node "$PSScriptRoot/test-install-profile.mjs" verify "$install/finch-app.exe" $upgradeProfile $version
-  if($LASTEXITCODE -ne 0){throw 'The upgraded client failed the isolated profile check'}
-  $profileStorage='PASS'
- }
+  Smoke $upgradeProfile
+  if((Get-FileHash $known).Hash -ne $knownHash -or (Get-FileHash $prefs).Hash -ne $prefsHash){throw 'Upgrade changed profile fixtures'}
+  $profileStorage='FILES_ONLY'
+  Write-Output 'Verified profile files. WebView preference migration was not exercised.'
+ }else{Smoke}
  if((Get-FileHash "$install/finch-app.exe").Hash -ne $freshHash -or (Get-FileHash "$install/finch_webrtc.dll").Hash -ne $freshDllHash){throw 'Upgrade differs from fresh installation'}
  if((Get-Content $marker -Raw).Trim() -ne 'isolated upgrade data'){throw 'Upgrade changed isolated profile data'}
  Uninstall

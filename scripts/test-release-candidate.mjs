@@ -7,7 +7,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { verifyPublish, versionForRef } from './verify-release-candidate.mjs';
 
-const version = '1.8.3';
+const version = '1.8.4';
 const tag = 'v' + version;
 const source = 'a'.repeat(40);
 const image = 'sha256:' + 'b'.repeat(64);
@@ -62,7 +62,7 @@ async function fixture(t) {
   for (const previous of ['1.4.1', '1.8.2']) {
     await writeJson(join(qa, 'upgrade-from-' + previous + '.json'), {
       previous_version: previous, fresh_install: 'PASS', upgrade: 'PASS', native_runtime: 'PASS',
-      isolated_marker_preserved: 'PASS', profile_storage: 'PASS', uninstall: 'PASS',
+      isolated_marker_preserved: 'PASS', profile_storage: 'FILES_ONLY', uninstall: 'PASS',
     });
   }
   await writeFile(join(win, 'source-commit.txt'), source + '\r\n');
@@ -104,7 +104,7 @@ test('both build results must be successful', async (t) => {
 
 test('mismatched and noncanonical tag names block publication', async (t) => {
   const { verify, env } = await fixture(t);
-  for (const invalid of ['v1.8.2', 'vv1.8.3', 'V1.8.3']) {
+  for (const invalid of ['v1.8.2', 'vv1.8.4', 'V1.8.4']) {
     env.GITHUB_REF_NAME = invalid;
     await assert.rejects(verify, /Tag must match workspace version/);
   }

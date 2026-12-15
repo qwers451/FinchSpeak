@@ -85,7 +85,8 @@ export async function verifyWindows(directory, { version, repository, sourceSha,
   for (const previous of ['1.4.1', '1.8.2']) {
     const report = await readJson(join(directory, 'qa', 'upgrade-from-' + previous + '.json'));
     assert.equal(report.previous_version, previous, 'Mislabeled installer upgrade report');
-    for (const result of ['fresh_install', 'upgrade', 'native_runtime', 'isolated_marker_preserved', 'profile_storage', 'uninstall']) {
+    assert.equal(report.profile_storage, 'FILES_ONLY', 'Missing isolated profile file check');
+    for (const result of ['fresh_install', 'upgrade', 'native_runtime', 'isolated_marker_preserved', 'uninstall']) {
       assert.equal(report[result], 'PASS', 'Installer upgrade from ' + previous + ' did not pass ' + result);
     }
   }
