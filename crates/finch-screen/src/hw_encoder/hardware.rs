@@ -1,5 +1,4 @@
-//! Optional low-latency FFmpeg bridge. Only an explicitly configured local executable
-//! is used. A worker owns the pipes so a stalled driver cannot block the capture loop.
+//! Low-latency FFmpeg bridge. Probe actual hardware before starting a share.
 use super::{
     EncodeOutcome, EncodedFrame, FrameEncoder, H264EncoderError, H264VideoEncoder,
     VideoEncoderConfig,
@@ -10,19 +9,123 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
+type Selection = (PathBuf, &'static str);
+static SELECTED: std::sync::OnceLock<Option<Selection>> = std::sync::OnceLock::new();
+
+fn candidates(vendors: &[u32], preference: Option<&str>) -> Vec<&'static str> {
+    [
+        (0x10de, "nvenc", "h264_nvenc"),
+        (0x1002, "amf", "h264_amf"),
+        (0x8086, "qsv", "h264_qsv"),
+    ]
+    .into_iter()
+    .filter(|(id, short, _)| match preference {
+        Some("auto") | None => vendors.contains(id),
+        Some(value) => value == *short,
+    })
+    .map(|(_, _, name)| name)
+    .collect()
+}
+
+#[cfg(windows)]
+pub fn detected_encoders() -> Vec<&'static str> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+    let mut vendors = Vec::new();
+    // Enumerate all hardware adapters, including GPUs without a connected display.
+    unsafe {
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            for i in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(i) else {
+                    break;
+                };
+                if let Ok(desc) = adapter.GetDesc1()
+                    && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                {
+                    vendors.push(desc.VendorId);
+                }
+            }
+        }
+    }
+    candidates(
+        &vendors,
+        std::env::var("FINCH_H264_ENCODER").ok().as_deref(),
+    )
+}
+
+fn select(
+    names: &[&'static str],
+    mut probe: impl FnMut(&'static str) -> bool,
+) -> Option<&'static str> {
+    names.iter().copied().find(|name| probe(name))
+}
+
+fn probe_codec(path: &Path, codec: &str) -> bool {
+    let config = VideoEncoderConfig {
+        width: 640,
+        height: 360,
+        fps: 30,
+        bitrate_bps: 1_000_000,
+    };
+    let Ok(worker) = Worker::start(path, codec, config) else {
+        return false;
+    };
+    let Ok(mut decoder) = openh264::decoder::Decoder::new() else {
+        return false;
+    };
+    for color in [32, 96] {
+        if worker.input.try_send(vec![color; 640 * 360 * 4]).is_err() {
+            return false;
+        }
+        let Ok(packet) = worker.output.recv_timeout(Duration::from_secs(3)) else {
+            return false;
+        };
+        if !matches!(decoder.decode(&packet), Ok(Some(_))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Call off the UI and media threads, after verification of the managed FFmpeg file.
+pub fn prepare_encoder(path: PathBuf, names: &[&'static str]) -> Option<&'static str> {
+    SELECTED
+        .get_or_init(|| {
+            if !path.is_absolute() || !path.is_file() {
+                return None;
+            }
+            select(names, |name| probe_codec(&path, name)).map(|name| (path, name))
+        })
+        .as_ref()
+        .map(|(_, name)| *name)
+}
+
+/// The automatic setup publishes a working encoder only once per process.
+pub fn hardware_ready() -> bool {
+    SELECTED.get().is_some_and(Option::is_some)
+}
+
+fn configured_encoder() -> Option<Selection> {
+    if let Some(selected) = SELECTED.get() {
+        return selected.clone();
+    }
+    // Standalone clients and existing manual setups still accept an explicit path.
+    let path = PathBuf::from(std::env::var_os("FINCH_FFMPEG")?);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    let pref = std::env::var("FINCH_H264_ENCODER").ok();
+    let codec = candidates(&[0x10de], pref.as_deref()).first().copied()?;
+    Some((path, codec))
+}
+
 pub fn preferred_encoder(
     config: VideoEncoderConfig,
 ) -> Result<Box<dyn FrameEncoder>, H264EncoderError> {
     let software = H264VideoEncoder::with_config(config)?;
-    let path = std::env::var_os("FINCH_FFMPEG").map(PathBuf::from);
-    let Some(path) = path.filter(|p| p.is_absolute() && p.is_file()) else {
+    let Some((path, codec)) = configured_encoder() else {
         return Ok(Box::new(software));
-    };
-    let codec = match std::env::var("FINCH_H264_ENCODER").as_deref() {
-        Ok("qsv") => "h264_qsv",
-        Ok("amf") => "h264_amf",
-        Ok("nvenc") | Err(_) => "h264_nvenc",
-        _ => return Ok(Box::new(software)),
     };
     Ok(Box::new(Accelerated {
         path,
@@ -258,6 +361,28 @@ impl FrameEncoder for Accelerated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_encoder_hybrid_and_fallback() {
+        let ids = [0x8086, 0x10de, 0x1002, 0x10de, 0x1414];
+        let codecs = candidates(&ids, None);
+        assert_eq!(codecs, ["h264_nvenc", "h264_amf", "h264_qsv"]);
+        let mut probes = vec![];
+        assert_eq!(
+            select(&codecs, |codec| {
+                probes.push(codec);
+                codec == "h264_amf"
+            }),
+            Some("h264_amf")
+        );
+        assert_eq!(probes, ["h264_nvenc", "h264_amf"]);
+        assert_eq!(select(&codecs, |_| false), None);
+        assert!(candidates(&[], None).is_empty());
+        assert_eq!(candidates(&[0x8086], None), ["h264_qsv"]);
+        assert_eq!(candidates(&[0x1002], None), ["h264_amf"]);
+        assert_eq!(candidates(&ids, Some("qsv")), ["h264_qsv"]);
+        assert!(candidates(&ids, Some("off")).is_empty());
+    }
     #[test]
     #[ignore = "requires FINCH_FFMPEG and an NVIDIA adapter"]
     fn nvenc_smoke() {
@@ -274,7 +399,11 @@ mod tests {
             worker.input.send(vec![index; 1280 * 720 * 4]).unwrap();
             let packet = worker.output.recv_timeout(Duration::from_secs(2)).unwrap();
             if index % 8 == 0 {
-                assert_eq!(keyframe(&packet), Some(true), "missing periodic IDR at {index}");
+                assert_eq!(
+                    keyframe(&packet),
+                    Some(true),
+                    "missing periodic IDR at {index}"
+                );
                 decoder = openh264::decoder::Decoder::new().unwrap();
             }
             assert!(decoder.decode(&packet).unwrap().is_some());

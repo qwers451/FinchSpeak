@@ -7,7 +7,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { verifyPublish, versionForRef } from './verify-release-candidate.mjs';
 
-const version = '1.8.4';
+const version = '1.8.5';
 const tag = 'v' + version;
 const source = 'a'.repeat(40);
 const image = 'sha256:' + 'b'.repeat(64);
@@ -59,7 +59,7 @@ async function fixture(t) {
   await writeLatest();
   const windowsFiles = [installer, signature, 'FinchSpeak-server-windows.zip', 'FinchSpeak-windows.zip', 'latest.json'];
   const windowsHash = await checksums(pub, windowsFiles);
-  for (const previous of ['1.4.1', '1.8.2']) {
+  for (const previous of ['1.4.1', '1.8.4']) {
     await writeJson(join(qa, 'upgrade-from-' + previous + '.json'), {
       previous_version: previous, fresh_install: 'PASS', upgrade: 'PASS', native_runtime: 'PASS',
       isolated_marker_preserved: 'PASS', profile_storage: 'FILES_ONLY', uninstall: 'PASS',
@@ -104,7 +104,7 @@ test('both build results must be successful', async (t) => {
 
 test('mismatched and noncanonical tag names block publication', async (t) => {
   const { verify, env } = await fixture(t);
-  for (const invalid of ['v1.8.2', 'vv1.8.4', 'V1.8.4']) {
+  for (const invalid of ['v1.8.4', 'vv1.8.5', 'V1.8.5']) {
     env.GITHUB_REF_NAME = invalid;
     await assert.rejects(verify, /Tag must match workspace version/);
   }
@@ -112,7 +112,7 @@ test('mismatched and noncanonical tag names block publication', async (t) => {
 
 test('source versions must agree with the workspace version', async (t) => {
   const { verify, root } = await fixture(t);
-  await writeJson(new URL('app/frontend/package.json', root), { version: '1.8.2' });
+  await writeJson(new URL('app/frontend/package.json', root), { version: '1.8.4' });
   await assert.rejects(verify, /app\/frontend\/package.json must match workspace version/);
 });
 
@@ -158,7 +158,7 @@ test('a producer checksum cannot excuse mismatched updater metadata', async (t) 
   await writeLatest();
   env.WINDOWS_CHECKSUM_HASH = await checksums(pub, windowsFiles);
   await assert.rejects(verify, /latest.json signature differs/);
-  latest.version = '1.8.2';
+  latest.version = '1.8.4';
   await writeLatest();
   env.WINDOWS_CHECKSUM_HASH = await checksums(pub, windowsFiles);
   await assert.rejects(verify, /latest.json version differs/);
@@ -179,8 +179,8 @@ test('missing checksum provenance and failed migration reports block publication
   delete env.WINDOWS_CHECKSUM_HASH;
   await assert.rejects(verify, /Missing or invalid checksum manifest digest/);
   env.WINDOWS_CHECKSUM_HASH = hash;
-  const report = join(win, 'qa', 'upgrade-from-1.8.2.json');
+  const report = join(win, 'qa', 'upgrade-from-1.8.4.json');
   const body = JSON.parse(await readFile(report, 'utf8'));
   await writeJson(report, { ...body, upgrade: 'FAIL' });
-  await assert.rejects(verify, /Installer upgrade from 1.8.2 did not pass upgrade/);
+  await assert.rejects(verify, /Installer upgrade from 1.8.4 did not pass upgrade/);
 });

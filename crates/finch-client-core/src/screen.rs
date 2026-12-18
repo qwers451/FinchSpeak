@@ -1034,6 +1034,7 @@ impl ScreenSharer {
                         Box::new(finch_screen::hw_encoder::preferred_encoder),
                     );
                     packetizer.epoch = hooks.epoch;
+                    let mut hardware_ready = finch_screen::hw_encoder::hardware_ready();
                     let mut target_fps = config.fps.max(1);
                     let mut interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
                     let started = Instant::now();
@@ -1108,6 +1109,14 @@ impl ScreenSharer {
                             let timestamp = started.elapsed().as_millis() as u32;
                             if loss_flag.swap(false, Ordering::Relaxed) {
                                 packetizer.report_loss(timestamp);
+                            }
+                            // If the first download completed mid-share, switch on a frame
+                            // boundary. Preserve the stream epoch, frame IDs and network budget.
+                            if !hardware_ready && finch_screen::hw_encoder::hardware_ready() {
+                                hardware_ready = true;
+                                packetizer.encoder = None;
+                                load = EncodeLoad::default();
+                                fallback_since = Instant::now();
                             }
                             let starting_encoder = packetizer.encoder.is_none() || packetizer.dimensions() != Some(
                                 encoded_size_within(frame.width, frame.height, packetizer.size_limit.0, packetizer.size_limit.1)

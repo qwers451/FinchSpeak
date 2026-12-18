@@ -4,6 +4,8 @@
 pub mod audio_engine;
 pub mod audio_diagnostics;
 mod capture_privacy;
+#[cfg(windows)]
+mod encoder_setup;
 pub mod updater;
 pub mod commands;
 mod tray;
@@ -153,6 +155,10 @@ pub fn run() {
         .setup(|app| {
             tracing::info!("Tauri setup initialized");
             load_known_servers(app)?;
+            #[cfg(windows)]
+            if let Ok(cache) = app.path().app_cache_dir() {
+                encoder_setup::start(cache);
+            }
             if let Ok(cache) = app.path().app_cache_dir()
                 && let Err(error) = music::remove_abandoned_downloads(&cache.join("music"))
             {

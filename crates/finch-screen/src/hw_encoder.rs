@@ -5,7 +5,9 @@
 //! while delta (P) frames are fragmented into datagrams.
 
 mod hardware;
-pub use hardware::preferred_encoder;
+pub use hardware::{hardware_ready, preferred_encoder, prepare_encoder};
+#[cfg(windows)]
+pub use hardware::detected_encoders;
 use bytes::Bytes;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType};
 use crate::yuv::{packed_to_i420, PixelOrder};

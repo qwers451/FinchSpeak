@@ -180,7 +180,7 @@ jobs:
           $version = $env:FINCH_RELEASE_TAG.Substring(1)
           $installer = "target/release/bundle/nsis/FinchSpeak_${version}_x64-setup.exe"
           ./scripts/test-client-install.ps1 -Installer $installer -PreviousVersion 1.4.1 -OutputDirectory "$env:RUNNER_TEMP/install-qa-141" -VerifyProfileUpgrade
-          ./scripts/test-client-install.ps1 -Installer $installer -PreviousVersion 1.8.2 -OutputDirectory "$env:RUNNER_TEMP/install-qa-182" -VerifyProfileUpgrade
+          ./scripts/test-client-install.ps1 -Installer $installer -PreviousVersion 1.8.4 -OutputDirectory "$env:RUNNER_TEMP/install-qa-184" -VerifyProfileUpgrade
 
       - name: Stage the tested release candidate
         id: stage
@@ -194,7 +194,7 @@ jobs:
           New-Item -ItemType Directory -Path $public, $qa | Out-Null
           Copy-Item -LiteralPath $installer, "$installer.sig", 'dist/FinchSpeak-server-windows.zip', 'dist/FinchSpeak-windows.zip', 'dist/latest.json', 'dist/SHA256SUMS.txt' -Destination $public
           Copy-Item -LiteralPath "$env:RUNNER_TEMP/install-qa-141/report.json" -Destination "$qa/upgrade-from-1.4.1.json"
-          Copy-Item -LiteralPath "$env:RUNNER_TEMP/install-qa-182/report.json" -Destination "$qa/upgrade-from-1.8.2.json"
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/install-qa-184/report.json" -Destination "$qa/upgrade-from-1.8.4.json"
           Copy-Item -LiteralPath 'target/native/Release/provenance.json' -Destination "$qa/native-audio-provenance.json"
           $source = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
