@@ -174,11 +174,17 @@ impl ScreenPacketizer {
     /// frame); an automatically chosen bitrate is picked again for the new rate.
     pub fn set_fps(&mut self, fps: u8) {
         self.config.fps = fps;
-        self.encoder = None;
         if self.auto_bitrate {
-            self.bitrate_bps = None;
-            self.start_bitrate_bps = None;
+            // Base the new frame rate on the pre-fallback dimensions. Reducing the
+            // pixel count for CPU pressure must not also starve the encoder of bits.
+            let target = self.dimensions().map(|(w, h)| default_bitrate(w, h, fps));
+            self.bitrate_bps = match (self.bitrate_bps, self.start_bitrate_bps, target) {
+                (Some(rate), Some(start), Some(new)) if rate < start => Some(rate.min(new)),
+                _ => target,
+            };
+            self.start_bitrate_bps = target;
         }
+        self.encoder = None;
     }
 
     /// A viewer reported that it lost part of the stream (`at_ms` on the share's clock).
@@ -406,9 +412,10 @@ pub fn resend_last(key_requested: bool, since_last_sent: Duration) -> bool {
 }
 
 /// Whether a share running above 30 FPS should drop to 30: encoding is too slow for the target
-/// over a window of at least 3 seconds.
+/// over a sustained window, or severely overloaded in an early sample.
 fn should_fall_back(target_fps: u8, average_encode: Duration, window: Duration) -> bool {
-    target_fps > 30 && window >= Duration::from_secs(3) && average_encode > Duration::from_millis(15)
+    target_fps > 30 && ((window >= Duration::from_secs(3) && average_encode > Duration::from_millis(15))
+        || (window >= Duration::from_millis(400) && average_encode >= Duration::from_millis(45)))
 }
 
 const RESOLUTIONS: [(u32, u32); 4] = [(1920, 1080), (1280, 720), (960, 540), (640, 360)];
@@ -699,11 +706,13 @@ struct EncodeLoad {
 }
 
 impl EncodeLoad {
-    // At a sustained loss of two thirds of fresh attempts, don't wait three
-    // seconds to reduce the pixel count. No shortcut on a still desktop.
+    // React early to sustained encoder saturation or frequent skips.
+    // Sparse frames from a quiet desktop are not evidence of overload.
     fn ready(&self, span: Duration) -> bool {
-        span >= Duration::from_secs(3) || (span >= Duration::from_millis(400)
-            && self.fresh >= 9 && self.skipped * 3 >= self.attempts * 2)
+        let heavy = self.fresh >= 3 && self.total >= span.mul_f32(0.65)
+            && self.cost(30) >= Duration::from_millis(45);
+        let skipping = self.fresh >= 9 && self.skipped * 3 >= self.attempts * 2;
+        span >= Duration::from_secs(3) || (span >= Duration::from_millis(400) && (heavy || skipping))
     }
 
     fn resize(&self, dimensions: (u32, u32), span: Duration) -> Option<(u32, u32)> {
@@ -1076,7 +1085,8 @@ impl ScreenSharer {
                         }
                         let key_requested = key_flag.swap(false, Ordering::Relaxed);
                         let send = fresh.is_some() || resend_last(key_requested, last_sent.elapsed());
-                        let resumed = fresh.is_some() && resumed_after_pause(last_fresh.elapsed());
+                        let last_fresh_before_poll = last_fresh.elapsed();
+                        let resumed = fresh.is_some() && resumed_after_pause(last_fresh_before_poll);
                         if fresh.is_some() {
                             last_fresh = Instant::now();
                             stats.fresh += 1;
@@ -1087,8 +1097,10 @@ impl ScreenSharer {
                         }
                         let to_send = if send { last_frame.as_ref() } else { None };
                         if let Some(frame) = to_send {
-                            if key_requested || resumed || discontinuity {
+                            if resumed || discontinuity || (key_requested && last_fresh_before_poll >= Duration::from_millis(120)) {
                                 packetizer.request_keyframe();
+                            } else if key_requested && let Some(encoder) = packetizer.encoder.as_mut() {
+                                encoder.request_refresh();
                             }
                             let Some(max_datagram) = connection.max_datagram_size() else {
                                 break "the connection does not support datagrams".to_string();
@@ -1097,10 +1109,17 @@ impl ScreenSharer {
                             if loss_flag.swap(false, Ordering::Relaxed) {
                                 packetizer.report_loss(timestamp);
                             }
+                            let starting_encoder = packetizer.encoder.is_none() || packetizer.dimensions() != Some(
+                                encoded_size_within(frame.width, frame.height, packetizer.size_limit.0, packetizer.size_limit.1)
+                            );
                             let encode_start = Instant::now();
                             let outcome = packetizer.push_frame(frame, timestamp, max_datagram);
                             let encode_time = encode_start.elapsed();
-                            load.total += encode_time;
+                            // A cold GPU worker can take hundreds of milliseconds. Its
+                            // first IDR is not representative of steady encoding cost.
+                            if !starting_encoder || !matches!(outcome, Ok(OutgoingVideo::KeyFrame { .. })) {
+                                load.total += encode_time;
+                            }
                             load.attempts += 1;
                             stats.attempted += 1;
                             if !matches!(outcome, Ok(OutgoingVideo::Skipped) | Err(_)) {
@@ -1153,8 +1172,9 @@ impl ScreenSharer {
 
                         // First reduce 60 FPS to 30. If 30 FPS is still too expensive, send a smaller picture.
                         let fallback_elapsed = fallback_since.elapsed();
-                        if fallback_elapsed >= Duration::from_secs(3) || (target_fps == 30 && load.ready(fallback_elapsed)) {
+                        if load.ready(fallback_elapsed) {
                             let average = load.cost(target_fps);
+                            let dimensions = packetizer.dimensions();
                             if should_fall_back(target_fps, average, fallback_elapsed) {
                                 target_fps = 30;
                                 interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
@@ -1167,8 +1187,11 @@ impl ScreenSharer {
                                 if let Some(on_fallback) = &hooks.on_fps_fallback {
                                     on_fallback(target_fps);
                                 }
-                            } else if target_fps == 30
-                                && let Some(dimensions) = packetizer.dimensions()
+                            }
+                            // set_fps invalidates the encoder. Keep its measured size so a
+                            // 60 FPS share already missing 30 FPS can adapt in the same window.
+                            if target_fps == 30
+                                && let Some(dimensions) = dimensions
                                 && let Some(limit) = load.resize(dimensions, fallback_elapsed)
                             {
                                 // push_frame reinitializes the encoder and sends a new key frame.
@@ -1484,6 +1507,19 @@ mod tests {
     }
 
     #[test]
+    fn demo_regression_overloaded_capture_responds_in_first_second() {
+        let span = Duration::from_millis(650);
+        let busy = EncodeLoad { fresh: 13, attempts: 13, skipped: 4, total: Duration::from_millis(610) };
+        assert!(busy.ready(span));
+        assert!(should_fall_back(60, busy.cost(60), span));
+        assert_eq!(busy.resize((1920, 1080), span), Some((1280, 720)));
+        let sparse = EncodeLoad { fresh: 2, attempts: 2, skipped: 0, total: Duration::from_millis(120) };
+        assert!(!sparse.ready(span));
+        let fast = EncodeLoad { fresh: 35, attempts: 35, skipped: 0, total: Duration::from_millis(400) };
+        assert!(!fast.ready(span));
+    }
+
+    #[test]
     fn failed_key_write_is_not_reported_as_sent() {
         let mut window = StatsWindow::default();
         window.record_key_result(Err(()));
@@ -1551,6 +1587,17 @@ mod tests {
         assert_eq!(stats.captured_fps, 0.0);
         assert_eq!(stats.bitrate_kbps, 0);
         assert_eq!(window.take(0, Duration::from_secs(1), 60).sent_fps, 0.0);
+    }
+
+    #[test]
+    fn demo_regression_cpu_fallback_does_not_cut_bitrate_twice() {
+        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: None }, 1, 2);
+        let frame = RawFrame::new(1920, 1080, PixelFormat::Bgra, Bytes::from(vec![0u8; 1920 * 1080 * 4]));
+        p.push_frame(&frame, 0, 1200).unwrap();
+        p.set_fps(30);
+        p.lower_resolution((1280, 720), 400);
+        p.push_frame(&frame, 434, 1200).unwrap();
+        assert_eq!(p.bitrate_bps(), Some(default_bitrate(1920, 1080, 30)));
     }
 
     #[test]

@@ -1,0 +1,234 @@
+cpu3
+TX 1920x1080 cap=59.9 encoded=48.6 sent=48.6 skip=19 drop=0 ms=10.2 kbps=7944 target=6912
+RX t=2 fps=54.4 maxGap=117ms req=1 dropped=0 rtt=12/11ms loss=0/0 cwnd=278270
+TX 1920x1080 cap=59.9 encoded=56.4 sent=56.4 skip=6 drop=0 ms=9.8 kbps=7036 target=6912
+RX t=4 fps=55.5 maxGap=47ms req=0 dropped=0 rtt=13/11ms loss=0/0 cwnd=278270
+TX 1920x1080 cap=60.0 encoded=53.0 sent=53.0 skip=11 drop=0 ms=9.6 kbps=6599 target=6912
+RX t=6 fps=53.9 maxGap=87ms req=0 dropped=0 rtt=14/11ms loss=0/0 cwnd=278270
+TX 1920x1080 cap=60.7 encoded=56.2 sent=55.7 skip=5 drop=0 ms=9.5 kbps=6695 target=6912
+RX t=8 fps=55.4 maxGap=55ms req=0 dropped=0 rtt=12/11ms loss=2/0 cwnd=204953
+TX 1920x1080 cap=60.2 encoded=55.7 sent=56.2 skip=8 drop=0 ms=9.5 kbps=6969 target=6912
+RX t=10 fps=56.4 maxGap=53ms req=0 dropped=0 rtt=11/11ms loss=2/0 cwnd=210761
+TX 1920x1080 cap=60.0 encoded=56.0 sent=56.0 skip=7 drop=0 ms=9.7 kbps=6880 target=6912
+RX t=12 fps=56.0 maxGap=58ms req=0 dropped=0 rtt=12/11ms loss=3/0 cwnd=147532
+TX 1920x1080 cap=60.0 encoded=55.5 sent=55.5 skip=8 drop=0 ms=9.4 kbps=6764 target=6912
+RX t=14 fps=55.4 maxGap=63ms req=0 dropped=0 rtt=12/11ms loss=3/0 cwnd=191092
+TX 1920x1080 cap=59.4 encoded=54.4 sent=54.4 skip=10 drop=0 ms=10.2 kbps=6949 target=6912
+RX t=16 fps=52.4 maxGap=66ms req=0 dropped=0 rtt=12/11ms loss=3/0 cwnd=233200
+TX 1920x1080 cap=59.3 encoded=52.8 sent=52.8 skip=8 drop=0 ms=9.9 kbps=6448 target=6912
+RX t=18 fps=54.8 maxGap=63ms req=0 dropped=0 rtt=12/11ms loss=3/0 cwnd=252076
+TX 1920x1080 cap=60.2 encoded=56.2 sent=55.7 skip=6 drop=0 ms=9.9 kbps=6756 target=6912
+RX t=20 fps=56.3 maxGap=57ms req=0 dropped=0 rtt=13/11ms loss=3/0 cwnd=252076
+TX 1920x1080 cap=60.2 encoded=55.7 sent=56.2 skip=7 drop=0 ms=9.4 kbps=6919 target=6912
+RX t=22 fps=55.2 maxGap=54ms req=0 dropped=0 rtt=11/11ms loss=3/0 cwnd=260788
+TX 1920x1080 cap=60.5 encoded=54.5 sent=54.5 skip=10 drop=0 ms=9.7 kbps=7048 target=6912
+RX t=24 fps=54.5 maxGap=56ms req=0 dropped=0 rtt=13/11ms loss=3/0 cwnd=260788
+TX 1920x1080 cap=59.9 encoded=52.9 sent=52.9 skip=13 drop=0 ms=9.7 kbps=6707 target=6912
+RX t=26 fps=52.9 maxGap=122ms req=0 dropped=0 rtt=13/11ms loss=3/0 cwnd=269500
+TX 1920x1080 cap=60.4 encoded=55.4 sent=55.4 skip=7 drop=0 ms=9.6 kbps=6770 target=6912
+RX t=28 fps=53.2 maxGap=99ms req=0 dropped=0 rtt=12/11ms loss=3/0 cwnd=278212
+TX 1920x1080 cap=60.1 encoded=52.6 sent=52.6 skip=13 drop=0 ms=9.9 kbps=7043 target=6912
+RX t=30 fps=55.5 maxGap=51ms req=0 dropped=0 rtt=16/11ms loss=3/0 cwnd=286924
+TX 1920x1080 cap=60.0 encoded=54.0 sent=54.0 skip=11 drop=0 ms=9.7 kbps=6679 target=6912
+decoded=1750 first_key=Some(true)
+CPU host,steal,app,rx,tx 54 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 22 0 3.2 0.0 0.0
+CPU host,steal,app,rx,tx 22 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 3 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 6 0 0.16 0.0 0.0
+CPU host,steal,app,rx,tx 44 0 10.09 2.9 0.16
+CPU host,steal,app,rx,tx 14 3 9.03 7.09 6.34
+CPU host,steal,app,rx,tx 16 2 8.47 7.8 7.55
+CPU host,steal,app,rx,tx 41 2 7.3 7.27 7.03
+CPU host,steal,app,rx,tx 28 1 7.95 7.53 7.31
+CPU host,steal,app,rx,tx 45 1 7.21 7.64 7.4
+CPU host,steal,app,rx,tx 19 1 7.77 7.66 7.42
+CPU host,steal,app,rx,tx 23 0 7.69 7.51 7.28
+CPU host,steal,app,rx,tx 14 1 8.29 7.71 7.5
+CPU host,steal,app,rx,tx 20 0 7.38 7.19 6.99
+CPU host,steal,app,rx,tx 38 0 7.35 7.51 7.21
+CPU host,steal,app,rx,tx 58 0 10.92 7.59 7.39
+CPU host,steal,app,rx,tx 34 1 7.63 7.56 7.31
+CPU host,steal,app,rx,tx 13 1 8.59 7.85 7.61
+CPU host,steal,app,rx,tx 12 1 7.91 7.39 7.18
+CPU host,steal,app,rx,tx 43 0 7.11 7.54 7.3
+CPU host,steal,app,rx,tx 17 1 8.29 7.79 7.56
+CPU host,steal,app,rx,tx 9 0 1.16 0.88 0.71
+CPU host,steal,app,rx,tx 20 0 0.03 0.0 0.0
+CPU host,steal,app,rx,tx 18 0 0.22 0.0 0.0
+
+nv60
+TX 960x540 cap=59.5 encoded=3.1 sent=2.7 skip=0 drop=0 ms=309.9 kbps=2826 target=5184
+RX t=2 fps=2.9 maxGap=663ms req=1 dropped=0 rtt=17/12ms loss=0/0 cwnd=389520
+TX 640x360 cap=59.4 encoded=23.0 sent=23.5 skip=0 drop=0 ms=13.7 kbps=5380 target=5184
+RX t=4 fps=27.3 maxGap=548ms req=0 dropped=0 rtt=12/12ms loss=1/0 cwnd=272664
+TX 640x360 cap=60.0 encoded=30.0 sent=30.0 skip=0 drop=0 ms=2.0 kbps=5325 target=5184
+RX t=6 fps=30.0 maxGap=36ms req=0 dropped=0 rtt=12/12ms loss=1/0 cwnd=272664
+TX 640x360 cap=59.3 encoded=22.4 sent=22.4 skip=0 drop=0 ms=14.2 kbps=4635 target=5184
+RX t=8 fps=19.9 maxGap=768ms req=1 dropped=5 rtt=12/12ms loss=2/0 cwnd=206836
+TX 640x360 cap=60.0 encoded=30.0 sent=30.0 skip=0 drop=0 ms=2.2 kbps=5502 target=5184
+RX t=10 fps=30.0 maxGap=39ms req=0 dropped=0 rtt=12/12ms loss=2/0 cwnd=206836
+TX 640x360 cap=60.0 encoded=30.0 sent=30.0 skip=0 drop=0 ms=2.2 kbps=5628 target=5184
+RX t=12 fps=30.0 maxGap=43ms req=0 dropped=0 rtt=12/12ms loss=4/0 cwnd=144785
+TX 640x360 cap=59.5 encoded=30.0 sent=30.0 skip=0 drop=0 ms=2.3 kbps=5093 target=5184
+RX t=14 fps=30.0 maxGap=41ms req=0 dropped=0 rtt=12/12ms loss=4/0 cwnd=144785
+TX 640x360 cap=59.4 encoded=30.0 sent=30.0 skip=0 drop=0 ms=3.2 kbps=5476 target=5184
+RX t=16 fps=30.0 maxGap=58ms req=0 dropped=0 rtt=13/12ms loss=4/0 cwnd=169469
+TX 640x360 cap=59.5 encoded=30.0 sent=30.0 skip=0 drop=0 ms=4.4 kbps=5147 target=5184
+RX t=18 fps=30.0 maxGap=36ms req=0 dropped=0 rtt=12/12ms loss=4/0 cwnd=169469
+TX 640x360 cap=59.5 encoded=30.0 sent=30.0 skip=0 drop=0 ms=4.4 kbps=5343 target=5184
+RX t=20 fps=30.0 maxGap=54ms req=0 dropped=0 rtt=12/12ms loss=4/0 cwnd=169469
+TX 640x360 cap=59.1 encoded=30.0 sent=30.0 skip=0 drop=0 ms=4.0 kbps=5145 target=5184
+RX t=22 fps=30.5 maxGap=40ms req=0 dropped=0 rtt=13/12ms loss=4/0 cwnd=169469
+TX 640x360 cap=54.6 encoded=30.0 sent=30.0 skip=0 drop=0 ms=4.1 kbps=5332 target=5184
+RX t=24 fps=29.9 maxGap=55ms req=0 dropped=0 rtt=14/12ms loss=4/0 cwnd=172373
+TX 640x360 cap=51.7 encoded=30.0 sent=30.0 skip=0 drop=0 ms=2.8 kbps=5106 target=5184
+RX t=26 fps=29.7 maxGap=43ms req=0 dropped=0 rtt=12/12ms loss=4/0 cwnd=172373
+TX 640x360 cap=58.4 encoded=30.0 sent=30.0 skip=0 drop=0 ms=3.0 kbps=5242 target=5184
+RX t=28 fps=29.9 maxGap=52ms req=0 dropped=0 rtt=13/12ms loss=4/0 cwnd=173825
+TX 640x360 cap=56.6 encoded=30.0 sent=30.0 skip=0 drop=0 ms=3.0 kbps=5145 target=5184
+RX t=30 fps=30.5 maxGap=38ms req=0 dropped=0 rtt=12/12ms loss=4/0 cwnd=173825
+TX 640x360 cap=59.4 encoded=30.0 sent=30.0 skip=0 drop=0 ms=2.7 kbps=5213 target=5184
+decoded=880 first_key=Some(true)
+CPU host,steal,app,rx,tx 31 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 27 0 3.4 0.0 0.0
+CPU host,steal,app,rx,tx 25 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 15 0 0.01 0.0 0.0
+CPU host,steal,app,rx,tx 21 1 0.13 0.0 0.0
+CPU host,steal,app,rx,tx 27 0 8.9 0.1 0.11
+CPU host,steal,app,rx,tx 9 1 2.51 3.43 2.51
+CPU host,steal,app,rx,tx 8 0 4.87 5.27 5.15
+CPU host,steal,app,rx,tx 39 1 5.71 6.02 5.82
+CPU host,steal,app,rx,tx 26 0 4.91 5.15 5.02
+CPU host,steal,app,rx,tx 39 1 5.55 6.09 5.9
+CPU host,steal,app,rx,tx 23 0 5.94 6.32 6.2
+CPU host,steal,app,rx,tx 11 0 5.96 5.69 5.58
+CPU host,steal,app,rx,tx 9 0 6.21 6.04 5.96
+CPU host,steal,app,rx,tx 20 1 6.01 5.76 5.64
+CPU host,steal,app,rx,tx 32 0 5.53 5.93 5.79
+CPU host,steal,app,rx,tx 42 1 8.29 5.71 5.55
+CPU host,steal,app,rx,tx 30 0 5.77 5.91 5.75
+CPU host,steal,app,rx,tx 19 1 6.18 5.77 5.6
+CPU host,steal,app,rx,tx 23 0 6.17 5.92 5.74
+CPU host,steal,app,rx,tx 29 0 5.46 5.68 5.54
+CPU host,steal,app,rx,tx 13 1 6.37 5.86 5.71
+CPU host,steal,app,rx,tx 7 1 1.75 1.61 1.55
+CPU host,steal,app,rx,tx 4 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 41 1 0.27 0.0 0.01
+
+gpu3
+TX 1920x1080 cap=59.2 encoded=43.8 sent=43.8 skip=0 drop=0 ms=13.9 kbps=5052 target=6912
+RX t=2 fps=44.9 maxGap=564ms req=1 dropped=0 rtt=18/12ms loss=0/0 cwnd=421464
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=7.9 kbps=7648 target=6912
+RX t=4 fps=32.9 maxGap=506ms req=1 dropped=29 rtt=15/11ms loss=0/1 cwnd=478322
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=7.9 kbps=6843 target=6912
+RX t=6 fps=58.6 maxGap=112ms req=0 dropped=0 rtt=13/11ms loss=0/1 cwnd=496473
+TX 1920x1080 cap=59.9 encoded=59.9 sent=59.9 skip=0 drop=0 ms=8.9 kbps=6854 target=6912
+RX t=8 fps=61.5 maxGap=114ms req=0 dropped=0 rtt=13/11ms loss=0/1 cwnd=496473
+TX 1920x1080 cap=60.4 encoded=59.9 sent=59.9 skip=0 drop=0 ms=12.4 kbps=6712 target=6912
+RX t=10 fps=59.9 maxGap=122ms req=0 dropped=0 rtt=14/11ms loss=0/1 cwnd=519705
+TX 1920x1080 cap=59.9 encoded=59.9 sent=59.9 skip=0 drop=0 ms=14.1 kbps=6870 target=6912
+RX t=12 fps=57.4 maxGap=155ms req=0 dropped=0 rtt=12/11ms loss=1/1 cwnd=389929
+TX 1920x1080 cap=59.9 encoded=59.9 sent=59.9 skip=0 drop=0 ms=14.5 kbps=6819 target=6912
+RX t=14 fps=43.9 maxGap=452ms req=1 dropped=27 rtt=13/11ms loss=3/1 cwnd=220584
+TX 1920x1080 cap=59.8 encoded=59.8 sent=59.8 skip=0 drop=0 ms=14.5 kbps=7286 target=6912
+RX t=16 fps=31.4 maxGap=540ms req=1 dropped=30 rtt=15/11ms loss=3/1 cwnd=342552
+TX 1280x720 cap=59.6 encoded=44.2 sent=44.2 skip=0 drop=0 ms=16.2 kbps=5276 target=5184
+RX t=18 fps=39.5 maxGap=774ms req=1 dropped=14 rtt=11/11ms loss=3/1 cwnd=359976
+TX 1280x720 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=5.0 kbps=5441 target=5184
+RX t=20 fps=60.0 maxGap=88ms req=0 dropped=0 rtt=11/11ms loss=3/1 cwnd=384660
+TX 1280x720 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=5.1 kbps=5196 target=5184
+RX t=22 fps=59.6 maxGap=82ms req=0 dropped=0 rtt=11/11ms loss=3/1 cwnd=425316
+TX 1280x720 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=5.2 kbps=5241 target=5184
+RX t=24 fps=60.0 maxGap=76ms req=0 dropped=0 rtt=11/11ms loss=3/1 cwnd=441288
+TX 1280x720 cap=60.4 encoded=59.9 sent=59.9 skip=0 drop=0 ms=7.5 kbps=5175 target=5184
+RX t=26 fps=59.9 maxGap=80ms req=0 dropped=0 rtt=11/11ms loss=3/1 cwnd=441288
+TX 1280x720 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=8.6 kbps=5219 target=5184
+RX t=28 fps=60.0 maxGap=73ms req=0 dropped=0 rtt=11/11ms loss=4/1 cwnd=313983
+TX 1280x720 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=8.5 kbps=5044 target=5184
+RX t=30 fps=46.0 maxGap=475ms req=1 dropped=0 rtt=11/11ms loss=4/1 cwnd=341571
+TX 1280x720 cap=59.5 encoded=60.0 sent=60.0 skip=0 drop=0 ms=8.6 kbps=5273 target=5184
+decoded=1643 first_key=Some(true)
+CPU host,steal,app,rx,tx 38 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 10 1 3.0 0.0 0.0
+CPU host,steal,app,rx,tx 4 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 8 0 0.01 0.0 0.0
+CPU host,steal,app,rx,tx 30 0 0.14 0.0 0.0
+CPU host,steal,app,rx,tx 19 2 10.43 1.01 0.24
+CPU host,steal,app,rx,tx 38 3 8.21 8.27 8.39
+CPU host,steal,app,rx,tx 21 1 7.93 7.7 7.69
+CPU host,steal,app,rx,tx 33 2 7.88 7.99 7.88
+CPU host,steal,app,rx,tx 40 1 7.32 7.29 7.25
+CPU host,steal,app,rx,tx 19 1 7.75 7.43 7.33
+CPU host,steal,app,rx,tx 22 2 7.97 7.6 7.38
+CPU host,steal,app,rx,tx 14 1 8.05 7.59 7.58
+CPU host,steal,app,rx,tx 17 1 8.08 8.01 8.04
+CPU host,steal,app,rx,tx 58 1 4.06 4.32 4.16
+CPU host,steal,app,rx,tx 23 1 6.41 5.84 5.94
+CPU host,steal,app,rx,tx 36 1 9.2 5.78 5.6
+CPU host,steal,app,rx,tx 9 1 5.96 5.65 5.5
+CPU host,steal,app,rx,tx 10 2 6.55 5.8 5.72
+CPU host,steal,app,rx,tx 39 1 5.1 5.65 5.45
+CPU host,steal,app,rx,tx 14 1 6.13 5.67 5.55
+CPU host,steal,app,rx,tx 12 1 5.97 5.69 5.62
+CPU host,steal,app,rx,tx 30 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 28 0 0.06 0.0 0.0
+
+gpu4
+TX 1920x1080 cap=59.8 encoded=44.4 sent=44.4 skip=0 drop=0 ms=13.2 kbps=5738 target=6912
+RX t=2 fps=54.4 maxGap=262ms req=1 dropped=0 rtt=12/11ms loss=0/0 cwnd=362522
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=7.9 kbps=7910 target=6912
+RX t=4 fps=60.0 maxGap=101ms req=0 dropped=0 rtt=11/11ms loss=0/0 cwnd=441965
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=7.6 kbps=6911 target=6912
+RX t=6 fps=60.0 maxGap=105ms req=0 dropped=0 rtt=11/11ms loss=0/0 cwnd=441965
+TX 1920x1080 cap=60.4 encoded=59.9 sent=59.9 skip=0 drop=0 ms=8.6 kbps=6925 target=6912
+RX t=8 fps=53.4 maxGap=173ms req=1 dropped=0 rtt=11/11ms loss=0/0 cwnd=453083
+TX 1920x1080 cap=59.8 encoded=59.8 sent=59.8 skip=0 drop=0 ms=12.8 kbps=6897 target=6912
+RX t=10 fps=59.8 maxGap=111ms req=0 dropped=0 rtt=11/11ms loss=0/0 cwnd=460343
+TX 1920x1080 cap=59.4 encoded=59.9 sent=59.9 skip=0 drop=0 ms=14.7 kbps=6727 target=6912
+RX t=12 fps=59.8 maxGap=106ms req=0 dropped=0 rtt=11/11ms loss=0/0 cwnd=470507
+TX 1920x1080 cap=60.3 encoded=59.8 sent=59.8 skip=0 drop=0 ms=14.9 kbps=6923 target=6912
+RX t=14 fps=60.0 maxGap=92ms req=0 dropped=0 rtt=11/11ms loss=1/0 cwnd=350699
+TX 1920x1080 cap=59.7 encoded=59.7 sent=59.7 skip=0 drop=0 ms=15.1 kbps=6850 target=6912
+RX t=16 fps=53.3 maxGap=171ms req=1 dropped=0 rtt=11/11ms loss=1/0 cwnd=413135
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=14.1 kbps=7079 target=6912
+RX t=18 fps=60.0 maxGap=101ms req=0 dropped=0 rtt=11/11ms loss=2/0 cwnd=296309
+TX 1920x1080 cap=60.1 encoded=60.1 sent=59.6 skip=0 drop=0 ms=14.2 kbps=6604 target=6912
+RX t=20 fps=60.0 maxGap=106ms req=0 dropped=0 rtt=11/11ms loss=2/0 cwnd=357293
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=14.2 kbps=7039 target=6912
+RX t=22 fps=60.0 maxGap=109ms req=0 dropped=0 rtt=11/11ms loss=2/0 cwnd=397949
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.5 skip=0 drop=0 ms=14.0 kbps=6945 target=6912
+RX t=24 fps=60.0 maxGap=86ms req=0 dropped=0 rtt=11/11ms loss=2/0 cwnd=435701
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=14.2 kbps=6910 target=6912
+RX t=26 fps=60.0 maxGap=92ms req=0 dropped=0 rtt=11/11ms loss=2/0 cwnd=456029
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=14.3 kbps=6937 target=6912
+RX t=28 fps=60.0 maxGap=109ms req=0 dropped=0 rtt=11/11ms loss=3/0 cwnd=358714
+TX 1920x1080 cap=60.0 encoded=60.0 sent=60.0 skip=0 drop=0 ms=14.3 kbps=7018 target=6912
+RX t=30 fps=60.0 maxGap=97ms req=0 dropped=0 rtt=11/11ms loss=5/0 cwnd=323990
+TX 1920x1080 cap=59.8 encoded=59.8 sent=59.8 skip=0 drop=0 ms=14.6 kbps=6742 target=6912
+decoded=1881 first_key=Some(true)
+CPU host,steal,app,rx,tx 19 1 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 43 0 2.99 0.0 0.0
+CPU host,steal,app,rx,tx 4 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 25 0 0.0 0.0 0.0
+CPU host,steal,app,rx,tx 8 1 0.13 0.0 0.0
+CPU host,steal,app,rx,tx 39 0 7.55 0.21 0.11
+CPU host,steal,app,rx,tx 20 1 8.23 8.65 7.77
+CPU host,steal,app,rx,tx 14 0 7.5 8.08 7.98
+CPU host,steal,app,rx,tx 13 0 7.63 7.53 7.44
+CPU host,steal,app,rx,tx 43 0 6.55 7.62 7.5
+CPU host,steal,app,rx,tx 36 0 6.76 7.58 7.52
+CPU host,steal,app,rx,tx 42 1 6.75 7.5 7.54
+CPU host,steal,app,rx,tx 23 0 7.39 7.59 7.41
+CPU host,steal,app,rx,tx 13 0 7.15 7.68 7.53
+CPU host,steal,app,rx,tx 22 0 7.47 7.56 7.47
+CPU host,steal,app,rx,tx 36 0 6.75 7.43 7.26
+CPU host,steal,app,rx,tx 34 1 8.73 7.66 7.46
+CPU host,steal,app,rx,tx 37 0 9.69 7.56 7.41
+CPU host,steal,app,rx,tx 26 0 6.98 7.65 7.51
+CPU host,steal,app,rx,tx 15 0 7.02 7.57 7.51
+CPU host,steal,app,rx,tx 48 2 7.03 7.63 7.49
+CPU host,steal,app,rx,tx 23 2 8.11 7.5 7.44
+CPU host,steal,app,rx,tx 15 1 0.38 0.15 0.15
+CPU host,steal,app,rx,tx 8 1 0.05 0.0 0.0
+CPU host,steal,app,rx,tx 40 1 0.33 0.0 0.0

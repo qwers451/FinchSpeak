@@ -98,6 +98,11 @@ pub trait FrameEncoder: Send {
     fn encode_bgra(&mut self, bgra: &[u8]) -> Result<EncodeOutcome, H264EncoderError>;
     /// The next coded frame is a key frame.
     fn force_keyframe(&mut self);
+    /// A viewer needs a refresh during uninterrupted motion. Hardware encoders
+    /// with a short GOP may satisfy it with their next periodic IDR.
+    fn request_refresh(&mut self) {
+        self.force_keyframe();
+    }
     fn width(&self) -> u32;
     fn height(&self) -> u32;
 }

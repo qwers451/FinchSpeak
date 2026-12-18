@@ -690,7 +690,17 @@ pub(crate) struct VideoBacklog {
 
 impl VideoBacklog {
     pub(crate) fn ack(&mut self, ticket: u32) {
+        // Tauri delivers each channel in order. A later callback also proves that
+        // earlier frames arrived, even when their acknowledgement IPC was lost.
+        if let Some(index) = self.waiting.iter().position(|(id, _)| *id == ticket) {
+            self.waiting.drain(..=index);
+        }
+    }
+
+    fn failed_send(&mut self, ticket: u32) {
+        // A failed send proves nothing about the frames still in flight.
         self.waiting.retain(|(id, _)| *id != ticket);
+        self.needs_key = true;
     }
 
     fn reserve(&mut self, channel: u32, key: bool, now: Instant) -> Option<u32> {
@@ -736,7 +746,7 @@ async fn send_video(state: &AppState, header: &MediaHeader, frames: Vec<finch_sc
             };
             let raw = video_message(frame.is_keyframe, ticket, frame.timestamp, &frame.data);
             if channel.send(tauri::ipc::InvokeResponseBody::Raw(raw)).is_err() {
-                if let Ok(mut q) = state.video_backlog.lock() { q.ack(ticket); }
+                if let Ok(mut q) = state.video_backlog.lock() { q.failed_send(ticket); }
                 state.screen_viewer.lock().await.reset_decoder();
                 break;
             }
@@ -829,6 +839,31 @@ mod tests {
     #[test]
     fn video_message_flags_and_payload() {
         assert_eq!(video_message(true, 7, 0x1234, &[42]), [129,1,7,0,0,0,52,18,0,0,42]);
+    }
+
+    #[test]
+    fn demo_regression_missing_webview_ack_does_not_permanently_starve_deltas() {
+        let now = Instant::now();
+        let mut q = VideoBacklog::default();
+        let old = q.reserve(1, true, now).unwrap();
+        let later = now + Duration::from_millis(250);
+        assert!(q.reserve(1, false, later).is_none());
+        let recovery = q.reserve(1, true, later).unwrap();
+        q.ack(recovery);
+        assert!(q.reserve(1, false, later).is_some());
+        q.ack(old);
+        assert_eq!(q.waiting.len(), 1);
+    }
+
+    #[test]
+    fn demo_regression_failed_ipc_is_not_a_delivery_ack() {
+        let now = Instant::now();
+        let mut q = VideoBacklog::default();
+        let first = q.reserve(1, true, now).unwrap();
+        let next = q.reserve(1, false, now).unwrap();
+        q.failed_send(next);
+        assert_eq!(q.waiting.front().unwrap().0, first);
+        assert!(q.reserve(1, false, now).is_none());
     }
 
     #[test]

@@ -103,8 +103,10 @@ impl Worker {
             &rate,
             "-bufsize",
             &rate,
+            // An active stream should recover within a quarter second without
+            // tearing down the device and blocking the next picture on startup.
             "-g",
-            "120",
+            &config.fps.clamp(4, 60).div_ceil(4).to_string(),
         ]);
         match codec {
             "h264_nvenc" => cmd.args([
@@ -217,6 +219,11 @@ impl FrameEncoder for Accelerated {
         self.worker = None;
         self.software.force_keyframe();
     }
+    fn request_refresh(&mut self) {
+        if self.failed {
+            self.software.force_keyframe();
+        }
+    }
     fn encode_bgra(&mut self, pixels: &[u8]) -> Result<EncodeOutcome, H264EncoderError> {
         let expected = (self.width() * self.height() * 4) as usize;
         if pixels.len() != expected {
@@ -266,8 +273,9 @@ mod tests {
         for index in 0..30 {
             worker.input.send(vec![index; 1280 * 720 * 4]).unwrap();
             let packet = worker.output.recv_timeout(Duration::from_secs(2)).unwrap();
-            if index == 0 {
-                assert_eq!(keyframe(&packet), Some(true));
+            if index % 8 == 0 {
+                assert_eq!(keyframe(&packet), Some(true), "missing periodic IDR at {index}");
+                decoder = openh264::decoder::Decoder::new().unwrap();
             }
             assert!(decoder.decode(&packet).unwrap().is_some());
         }
