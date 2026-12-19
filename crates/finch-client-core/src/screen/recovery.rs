@@ -10,6 +10,7 @@ enum Action {
 struct Health {
     failures: u8,
     awaiting_monitor: bool,
+    window_retried: bool,
     last_picture: Instant,
     black_since: Option<Instant>,
     probe_after: Instant,
@@ -20,6 +21,7 @@ impl Health {
         Self {
             failures: 0,
             awaiting_monitor: false,
+            window_retried: false,
             last_picture: now,
             black_since: None,
             probe_after: now,
@@ -35,6 +37,25 @@ impl Health {
             Action::Reopen
         }
     }
+    // There is no alternate desktop backend under a window-only permission.
+    // Retry WGC once, then wait for a real picture instead of cycling sessions.
+    fn inspect_window(
+        &mut self,
+        frame: Option<&RawFrame>,
+        fullscreen: bool,
+        now: Instant,
+    ) -> Action {
+        if self.inspect(frame, fullscreen, now) == Action::Alternate {
+            if !self.window_retried {
+                self.window_retried = true;
+                return Action::Reopen;
+            }
+        } else if frame.is_some() && self.black_since.is_none() {
+            self.window_retried = false;
+        }
+        Action::Keep
+    }
+
     fn inspect(&mut self, frame: Option<&RawFrame>, fullscreen: bool, now: Instant) -> Action {
         if let Some(frame) = frame {
             self.failures = 0;
@@ -193,7 +214,11 @@ mod windows_source {
             };
             if fullscreen != self.previous_fullscreen {
                 self.previous_fullscreen = fullscreen;
-                self.switch(fullscreen);
+                // A window stays bound to the same HWND on Alt+Tab. Keep WGC
+                // alive across the mode change unless it actually stops working.
+                if self.monitor {
+                    self.switch(fullscreen);
+                }
                 self.health = Health::new(now);
             }
             if self.source.is_none() {
@@ -222,11 +247,19 @@ mod windows_source {
                 FramePoll::Idle => None,
                 FramePoll::Closed(e) | FramePoll::Failed(e) => return self.retry(e.clone()),
             };
-            if self.health.inspect(picture, fullscreen, Instant::now()) == Action::Alternate {
-                self.switch(!self.desktop);
-                return FramePoll::Idle;
+            let action = if self.monitor {
+                self.health.inspect(picture, fullscreen, Instant::now())
+            } else {
+                self.health
+                    .inspect_window(picture, fullscreen, Instant::now())
+            };
+            match action {
+                Action::Keep => result,
+                Action::Reopen | Action::Alternate => {
+                    self.switch(action == Action::Alternate && !self.desktop);
+                    FramePoll::Idle
+                }
             }
-            result
         }
     }
 }
@@ -247,6 +280,53 @@ mod tests {
             Bytes::from([value, value, value, 255].repeat(1024)),
         )
     }
+    #[cfg(windows)]
+    #[test]
+    fn window_keeps_its_capture_session_across_fullscreen_and_alt_tab() {
+        use super::super::{FramePoll, FrameSource};
+        struct Game;
+        impl FrameSource for Game {
+            fn next_frame(&mut self) -> Result<RawFrame, String> {
+                Ok(picture(90))
+            }
+        }
+        let modes = std::cell::Cell::new(0);
+        let mut source = RecoveringSource::new(
+            0,
+            60,
+            false,
+            Box::new(Game),
+            Box::new(move || {
+                let i = modes.get();
+                modes.set(i + 1);
+                Some(i == 1)
+            }),
+        );
+        for _ in 0..3 {
+            assert!(matches!(source.poll_frame(), FramePoll::Frame(_)));
+            assert!(!source.take_discontinuity());
+        }
+    }
+
+    #[test]
+    fn window_retries_once_per_blackout_until_picture_recovers() {
+        let t = Instant::now();
+        let mut health = Health::new(t);
+        for (sec, level, expected) in [
+            (0, 0, Action::Keep),
+            (2, 0, Action::Reopen),
+            (12, 0, Action::Keep),
+            (14, 90, Action::Keep),
+            (15, 0, Action::Keep),
+            (17, 0, Action::Reopen),
+        ] {
+            assert_eq!(
+                health.inspect_window(Some(&picture(level)), true, t + Duration::from_secs(sec)),
+                expected
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "requires a Windows desktop with both capture APIs"]

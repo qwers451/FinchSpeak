@@ -351,6 +351,34 @@ fn repeated_loss_reduces_resolution_and_calm_restores_it_without_rewinding_ids()
 }
 
 #[test]
+fn viewer_counts_only_pending_deltas_superseded_by_a_new_keyframe() {
+    let mut v = ScreenViewer::new();
+    let now = Instant::now();
+    v.on_keyframe(&key_header(1), payload(), now);
+    // Delta 2 was lost, 3 waits for it, 5 belongs to the next GOP.
+    v.on_delta_fragment(&delta_header(3), payload(), now);
+    v.on_delta_fragment(&delta_header(5), payload(), now);
+    assert_eq!(v.on_keyframe(&key_header(4), payload(), now).len(), 2);
+    assert_eq!(v.take_stats().dropped_frames, 1);
+}
+
+#[test]
+fn screen_viewer_signals_network_loss_when_keyframes_lag_a_full_queue() {
+    let mut v = ScreenViewer::new();
+    let now = Instant::now();
+    v.keyframe_stream_started(&key_header(1), now);
+    for id in 2..=66 {
+        v.on_delta_fragment(&delta_header(id), payload(), now);
+    }
+    assert!(v.take_keyframe_request(now));
+    assert!(v.has_network_gap());
+    v.on_keyframe(&key_header(67), payload(), now);
+    assert!(!v.has_network_gap());
+    v.reset_decoder();
+    assert!(!v.has_network_gap());
+}
+
+#[test]
 fn viewer_gives_up_on_a_keyframe_stream_that_never_finishes() {
     let mut v = ScreenViewer::new();
     let t0 = Instant::now();
@@ -358,6 +386,7 @@ fn viewer_gives_up_on_a_keyframe_stream_that_never_finishes() {
     v.keyframe_stream_started(&key_header(20), t0);
 
     v.tick(t0 + Duration::from_secs(4));
+    assert!(v.has_network_gap());
     assert!(v.take_keyframe_request(t0 + Duration::from_secs(4)), "ask for a new key frame");
     v.on_keyframe(&key_header(30), payload(), t0 + Duration::from_secs(5));
     assert!(!v.on_delta_fragment(&delta_header(31), payload(), t0 + Duration::from_secs(5)).is_empty());

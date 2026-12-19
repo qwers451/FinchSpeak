@@ -118,14 +118,17 @@ async fn main() -> anyhow::Result<()> {
         a_peer,
         ShareConfig {
             fps,
-            bitrate_bps: None,
+            bitrate_bps: std::env::var("PROBE_BITRATE_BPS")
+                .ok()
+                .map(|s| s.parse())
+                .transpose()?,
         },
         Box::new(Animation(0)),
         ShareHooks {
             epoch: 1,
             on_stats: Some(Box::new(|s| {
                 println!(
-                    "TX {}x{} cap={:.1} encoded={:.1} sent={:.1} skip={} drop={} ms={:.1} kbps={} target={}",
+                    "TX {}x{} cap={:.1} encoded={:.1} sent={:.1} skip={} drop={} ms={:.1} kbps={} target={} fps_limit={}",
                     s.width,
                     s.height,
                     s.captured_fps,
@@ -135,7 +138,8 @@ async fn main() -> anyhow::Result<()> {
                     s.dropped_frames,
                     s.encode_ms,
                     s.bitrate_kbps,
-                    s.target_bitrate_kbps
+                    s.target_bitrate_kbps,
+                    s.target_fps
                 )
             })),
             ..Default::default()
@@ -195,6 +199,9 @@ async fn main() -> anyhow::Result<()> {
     let mut last = start;
     let mut prev = 0;
     let mut gap = 0;
+    let mut starts = 0;
+    let mut keys = 0;
+    let mut received = rx.stats().udp_rx.bytes;
     let deadline = start + Duration::from_secs(32);
     while Instant::now() < deadline {
         let now = Instant::now();
@@ -203,7 +210,7 @@ async fn main() -> anyhow::Result<()> {
             let b = rx.stats();
             let stats = viewer.take_stats();
             println!(
-                "RX t={} fps={:.1} maxGap={}ms req={} dropped={} rtt={}/{}ms loss={}/{} cwnd={}",
+                "RX t={} fps={:.1} maxGap={}ms req={} dropped={} rtt={}/{}ms loss={}/{} cwnd={} keys={keys}/{starts} rx_kbps={}",
                 start.elapsed().as_secs(),
                 (decoded - prev) as f32 / window.elapsed().as_secs_f32(),
                 gap,
@@ -213,8 +220,12 @@ async fn main() -> anyhow::Result<()> {
                 rx.rtt().as_millis(),
                 a.path.lost_packets,
                 b.path.lost_packets,
-                a.path.cwnd
+                a.path.cwnd,
+                (b.udp_rx.bytes - received) * 8 / window.elapsed().as_millis().max(1) as u64
             );
+            received = b.udp_rx.bytes;
+            starts = 0;
+            keys = 0;
             window = now;
             prev = decoded;
             gap = 0;
@@ -236,10 +247,12 @@ async fn main() -> anyhow::Result<()> {
                 viewer.on_delta_fragment(&header, bytes.slice(MEDIA_HEADER_SIZE..), now)
             }
             Ok(SessionEvent::UniStreamStarted { header }) => {
+                starts += 1;
                 viewer.keyframe_stream_started(&header, now);
                 Vec::new()
             }
             Ok(SessionEvent::UniStream { header, payload }) => {
+                keys += 1;
                 viewer.on_keyframe(&header, payload, now)
             }
             _ => Vec::new(),

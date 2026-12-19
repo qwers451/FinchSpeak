@@ -551,10 +551,12 @@ impl ScreenViewer {
         self.gap = false;
         self.synced = true;
         self.last = Some(*header);
+        let queued = self.pending.len();
         self.pending.retain(|_, entry| {
             entry.since = now;
             newer(&entry.header, header)
         });
+        self.stats.dropped_frames += (queued - self.pending.len()) as u32;
         let mut frames = vec![AssembledFrame {
             frame_id: header.frame_id,
             is_keyframe: true,
@@ -632,6 +634,9 @@ impl ScreenViewer {
     }
 
     fn lose_sync(&mut self) {
+        // A stalled key stream or a full reorder queue can happen before the
+        // first IDR. Signal congestion even when there is no previous frame.
+        self.gap = true;
         self.stats.dropped_frames += self.pending.len() as u32 + u32::from(self.stream.is_some());
         self.synced = false;
         self.stream = None;
@@ -904,6 +909,20 @@ pub fn resumed_after_pause(paused: Duration) -> bool {
     paused >= Duration::from_secs(1)
 }
 
+// Time spent inside an encoder (especially FFmpeg startup) is not capture idle time.
+struct CaptureClock(Instant);
+
+impl CaptureClock {
+    fn finish(&mut self, fresh: bool, now: Instant) {
+        if fresh { self.0 = now; }
+    }
+
+    fn needs_restart(&self, now: Instant, fresh: bool, requested: bool) -> bool {
+        let idle = now.duration_since(self.0);
+        (fresh && resumed_after_pause(idle)) || (requested && idle >= Duration::from_millis(120))
+    }
+}
+
 /// The newest captured frame, handed from the capture thread to the encoder thread.
 #[derive(Default)]
 struct FrameSlot {
@@ -1043,7 +1062,7 @@ impl ScreenSharer {
                     let mut last_frame: Option<RawFrame> = None;
                     let mut last_sent = Instant::now();
                     // When the picture last changed: a new one after a pause starts with a key frame.
-                    let mut last_fresh = Instant::now();
+                    let mut capture_clock = CaptureClock(Instant::now());
                     let mut stats = StatsWindow::default();
                     let mut stats_since = Instant::now();
                     let mut log_since = Instant::now();
@@ -1086,10 +1105,8 @@ impl ScreenSharer {
                         }
                         let key_requested = key_flag.swap(false, Ordering::Relaxed);
                         let send = fresh.is_some() || resend_last(key_requested, last_sent.elapsed());
-                        let last_fresh_before_poll = last_fresh.elapsed();
-                        let resumed = fresh.is_some() && resumed_after_pause(last_fresh_before_poll);
-                        if fresh.is_some() {
-                            last_fresh = Instant::now();
+                        let changed = fresh.is_some();
+                        if changed {
                             stats.fresh += 1;
                             load.fresh += 1;
                         }
@@ -1098,7 +1115,8 @@ impl ScreenSharer {
                         }
                         let to_send = if send { last_frame.as_ref() } else { None };
                         if let Some(frame) = to_send {
-                            if resumed || discontinuity || (key_requested && last_fresh_before_poll >= Duration::from_millis(120)) {
+                            let restart = discontinuity || capture_clock.needs_restart(Instant::now(), changed, key_requested);
+                            if restart {
                                 packetizer.request_keyframe();
                             } else if key_requested && let Some(encoder) = packetizer.encoder.as_mut() {
                                 encoder.request_refresh();
@@ -1124,9 +1142,10 @@ impl ScreenSharer {
                             let encode_start = Instant::now();
                             let outcome = packetizer.push_frame(frame, timestamp, max_datagram);
                             let encode_time = encode_start.elapsed();
+                            capture_clock.finish(changed, Instant::now());
                             // A cold GPU worker can take hundreds of milliseconds. Its
                             // first IDR is not representative of steady encoding cost.
-                            if !starting_encoder || !matches!(outcome, Ok(OutgoingVideo::KeyFrame { .. })) {
+                            if !(starting_encoder || restart) || !matches!(outcome, Ok(OutgoingVideo::KeyFrame { .. })) {
                                 load.total += encode_time;
                             }
                             load.attempts += 1;
@@ -1513,6 +1532,19 @@ mod tests {
         let stalled = EncodeLoad { fresh: 12, attempts: 12, skipped: 10, total: Duration::from_millis(100) };
         assert_eq!(stalled.resize((1920,1080), Duration::from_millis(450)), Some((1280,720)));
         assert!(!idle.ready(Duration::from_millis(450)));
+    }
+
+    #[test]
+    fn a_slow_first_idr_does_not_make_an_active_capture_idle() {
+        let start = Instant::now();
+        let done = start + Duration::from_millis(650);
+        let mut clock = CaptureClock(start);
+        clock.finish(true, done);
+        assert!(!clock.needs_restart(done + Duration::from_millis(16), true, true));
+        assert!(clock.needs_restart(done + Duration::from_millis(150), false, true));
+        // Re-sending a still image must not count as new capture activity.
+        clock.finish(false, done + Duration::from_millis(900));
+        assert!(clock.needs_restart(done + Duration::from_millis(1100), true, false));
     }
 
     #[test]
