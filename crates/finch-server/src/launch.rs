@@ -60,7 +60,11 @@ pub async fn launch(mut config: ServerConfig) -> Result<RunningServer> {
     let _ = crate::settings::set(&pool, "cert_fingerprint", &certificate_fingerprint).await;
     let https_config = https::make_tls_config(cert.clone(), key.clone_key())?;
     let server_config = quic::make_server_config_with(cert, key).context("failed to create server config")?;
-    let endpoint = quinn::Endpoint::server(server_config, quic_bind)
+    let socket = finch_protocol::transport::bind_media(quic_bind)
+        .with_context(|| format!("Failed to bind media socket on {quic_bind}"))?;
+    let endpoint = quinn::Endpoint::new(
+        Default::default(), Some(server_config), socket, std::sync::Arc::new(quinn::TokioRuntime),
+    )
         .with_context(|| format!("Failed to bind QUIC endpoint on {quic_bind}"))?;
     let quic_addr = endpoint.local_addr()?;
     tracing::info!("QUIC server starting on udp://{quic_addr}");

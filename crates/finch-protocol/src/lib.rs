@@ -6,6 +6,7 @@
 //! the FinchSpeak client and server over QUIC.
 
 pub mod codec;
+pub mod transport;
 
 /// First client release with negotiated activity and room music control messages.
 pub const CLIENT_LEVEL_1_5: u16 = 150;

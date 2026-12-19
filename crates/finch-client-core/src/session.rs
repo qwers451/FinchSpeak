@@ -141,7 +141,9 @@ pub async fn connect(
         issue.clone(),
     )?;
 
-    let mut endpoint = Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))
+    let socket = finch_protocol::transport::bind_media(SocketAddr::from(([0, 0, 0, 0], 0)))
+        .map_err(|e| ClientError::Quic(e.to_string()))?;
+    let mut endpoint = Endpoint::new(Default::default(), None, socket, Arc::new(quinn::TokioRuntime))
         .map_err(|e| ClientError::Quic(e.to_string()))?;
     endpoint.set_default_client_config(client_config);
 

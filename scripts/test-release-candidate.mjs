@@ -7,7 +7,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { verifyPublish, versionForRef } from './verify-release-candidate.mjs';
 
-const version = '1.8.5';
+const version = '1.8.6';
 const tag = 'v' + version;
 const source = 'a'.repeat(40);
 const image = 'sha256:' + 'b'.repeat(64);
@@ -104,7 +104,7 @@ test('both build results must be successful', async (t) => {
 
 test('mismatched and noncanonical tag names block publication', async (t) => {
   const { verify, env } = await fixture(t);
-  for (const invalid of ['v1.8.4', 'vv1.8.5', 'V1.8.5']) {
+  for (const invalid of ['v1.8.4', 'vv1.8.6', 'V1.8.6']) {
     env.GITHUB_REF_NAME = invalid;
     await assert.rejects(verify, /Tag must match workspace version/);
   }
