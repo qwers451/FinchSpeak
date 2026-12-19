@@ -1,0 +1,66 @@
+name: Prepare FinchSpeak Windows build
+description: Verify release metadata and prepare native audio, frontend assets, Rust and NASM.
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+
+    - uses: Swatinem/rust-cache@v2
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13.3'
+    - uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+    - uses: actions/cache@v4
+      with:
+        path: target/native-cache
+        key: native-release-v2-${{ runner.os }}-${{ env.VCToolsVersion }}-${{ hashFiles('native/webrtc/dependencies.lock.json', 'scripts/prepare-webrtc.ps1', 'native/webrtc/meson.build') }}
+    - name: Prepare and verify original C++ audio
+      shell: pwsh
+      run: |
+        ./scripts/prepare-webrtc.ps1 -Configuration Release
+        "FINCH_WEBRTC_ROOT=$env:FINCH_WEBRTC_ROOT" >> $env:GITHUB_ENV
+        ./native/webrtc/probe/prepare-tests.ps1
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: app/frontend/package-lock.json
+
+    - name: The tag must match the version in the code
+      shell: pwsh
+      run: |
+        $version = node scripts/verify-release-candidate.mjs version
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        "FINCH_RELEASE_TAG=v$version" >> $env:GITHUB_ENV
+
+    - name: Test release validation with fixture artifacts
+      shell: pwsh
+      run: node --test scripts/test-release-candidate.mjs
+
+    - name: Frontend dependencies
+      working-directory: app/frontend
+      shell: pwsh
+      run: npm ci
+
+    - name: Frontend type check and build
+      working-directory: app/frontend
+      shell: pwsh
+      run: npm run build
+
+    # The NASM that comes with Strawberry Perl on the runner silently fails for OpenH264, which
+    # then falls back to plain C (several times slower). Install a known NASM first on PATH.
+    - uses: ilammy/setup-nasm@v1
+    - name: Check NASM for the screen encoder
+      shell: pwsh
+      run: |
+        (Get-Command nasm).Source
+        nasm -v
+        "global probe`nsection .text`nprobe: ret" | Set-Content -Encoding ascii "$env:RUNNER_TEMP/probe.asm"
+        nasm -f win64 "$env:RUNNER_TEMP/probe.asm" -o "$env:RUNNER_TEMP/probe.obj"
+        if ($LASTEXITCODE -ne 0) { throw "NASM cannot assemble a win64 object" }
