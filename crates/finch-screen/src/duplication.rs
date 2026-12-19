@@ -346,16 +346,28 @@ mod tests {
     #[test]
     #[ignore = "opens a temporary fullscreen Direct3D 11 test surface"]
     fn exclusive_direct3d_picture_is_not_black() {
-        check_direct3d(true);
+        check_direct3d(true, None);
     }
 
     #[test]
     #[ignore = "opens a temporary borderless Direct3D 11 test surface"]
     fn borderless_direct3d_picture_is_not_black() {
-        check_direct3d(false);
+        check_direct3d(false, None);
     }
 
-    fn check_direct3d(exclusive: bool) {
+    #[test]
+    #[ignore = "opens a temporary exclusive 4:3 Direct3D 11 test surface"]
+    fn stretched_direct3d_4_3_picture_is_not_black() {
+        check_direct3d(true, Some((1280, 960)));
+    }
+
+    #[test]
+    #[ignore = "opens a temporary borderless 4:3 Direct3D 11 test surface"]
+    fn stretched_direct3d_4_3_borderless_picture_is_not_black() {
+        check_direct3d(false, Some((1280, 960)));
+    }
+
+    fn check_direct3d(exclusive: bool, render_size: Option<(u32, u32)>) {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
         use windows::Win32::UI::WindowsAndMessaging::*;
@@ -396,10 +408,11 @@ mod tests {
             let mut surface = Surface(hwnd, None);
             let mut device = None;
             let mut context = None;
+            let (width, height) = render_size.unwrap_or((monitor.width, monitor.height));
             let desc = DXGI_SWAP_CHAIN_DESC {
                 BufferDesc: DXGI_MODE_DESC {
-                    Width: monitor.width,
-                    Height: monitor.height,
+                    Width: width,
+                    Height: height,
                     Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                     ..Default::default()
                 },

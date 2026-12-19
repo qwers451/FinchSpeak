@@ -93,13 +93,70 @@ pub fn slice_p_frame_with_chunk(
     Some(packets)
 }
 
+/// A legacy viewer rejects index 255 (the largest valid index is 254).
+/// Keep data packets independently usable, including when the repair is lost.
+pub const REPAIR_INDEX: u8 = u8::MAX;
+pub const REPAIR_PREFIX: usize = 4;
+pub const MIN_REPAIR_FRAGMENTS: usize = 2;
+
+pub fn is_repair(header: &MediaHeader, payload: &[u8]) -> bool {
+    header.fragment_index == REPAIR_INDEX
+        && header.total_fragments as usize >= MIN_REPAIR_FRAGMENTS
+        && payload.len() > REPAIR_PREFIX
+        && payload.len() <= MAX_DATAGRAM_PAYLOAD
+        && payload.starts_with(b"F1")
+        && (1..=payload.len() - REPAIR_PREFIX).contains(&(u16::from_be_bytes([payload[2], payload[3]]) as usize))
+}
+
+/// XOR one padded block per frame. Include the final data block's exact length.
+pub fn append_repair(packets: &mut Vec<MediaPacket>) {
+    if packets.len() < MIN_REPAIR_FRAGMENTS { return; }
+    let width = packets[0].payload.len();
+    if width + REPAIR_PREFIX > MAX_DATAGRAM_PAYLOAD { return; }
+    let last = &packets[packets.len() - 1];
+    let mut header = last.header;
+    header.fragment_index = REPAIR_INDEX;
+    header.sequence = header.sequence.wrapping_add(1);
+    let mut data = vec![0; REPAIR_PREFIX + width];
+    data[..2].copy_from_slice(b"F1");
+    data[2..4].copy_from_slice(&(last.payload.len() as u16).to_be_bytes());
+    for packet in packets.iter() {
+        for (dst, byte) in data[REPAIR_PREFIX..].iter_mut().zip(&packet.payload) {
+            *dst ^= byte;
+        }
+    }
+    packets.push(MediaPacket::new(header, Bytes::from(data)));
+}
+
 /// State for a frame currently being assembled on the receiver.
 struct PendingFrame {
     total_fragments: u8,
     received_count: u8,
     fragments: Vec<Option<Bytes>>,
+    repair: Option<Bytes>,
     first_received_at: Instant,
     timestamp: u32,
+}
+
+impl PendingFrame {
+    fn repair_one(&mut self) {
+        if self.received_count != self.total_fragments - 1 { return; }
+        let Some(repair) = self.repair.take() else { return };
+        let tail = u16::from_be_bytes([repair[2], repair[3]]) as usize;
+        let mut recovered = repair[REPAIR_PREFIX..].to_vec();
+        let last = self.fragments.len() - 1;
+        let mut missing = None;
+        for (index, slot) in self.fragments.iter().enumerate() {
+            let Some(bytes) = slot else { missing = Some(index); continue };
+            if bytes.len() != if index == last { tail } else { recovered.len() } { return; }
+            for (dst, byte) in recovered.iter_mut().zip(bytes) { *dst ^= byte; }
+        }
+        if let Some(index) = missing {
+            if index == last { recovered.truncate(tail); }
+            self.fragments[index] = Some(Bytes::from(recovered));
+            self.received_count += 1;
+        }
+    }
 }
 
 /// Receiver-side frame assembler with keyframe-blocking synchronization.
@@ -178,7 +235,8 @@ impl FrameAssembler {
         let total = header.total_fragments;
         let index = header.fragment_index as usize;
 
-        if total == 0 || index >= total as usize {
+        let repair = is_repair(header, &payload);
+        if total == 0 || (index >= total as usize && !repair) {
             return None;
         }
 
@@ -199,16 +257,22 @@ impl FrameAssembler {
                 total_fragments: total,
                 received_count: 0,
                 fragments: vec![None; total as usize],
+                repair: None,
                 first_received_at: now,
                 timestamp: header.timestamp,
             });
 
-        // Store fragment if not already received
-        if index < pending.fragments.len() && pending.fragments[index].is_none() {
+        if total != pending.total_fragments || pending.timestamp != header.timestamp {
+            return None;
+        }
+        if repair {
+            pending.repair.get_or_insert(payload);
+        } else if pending.fragments[index].is_none() {
             pending.fragments[index] = Some(payload);
             pending.received_count += 1;
         }
 
+        pending.repair_one();
         // Check if all fragments arrived
         if pending.received_count == pending.total_fragments
             && let Some(mut complete) = self.pending_frames.remove(&header.frame_id)
@@ -256,6 +320,24 @@ impl FrameAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_covers_short_deltas_and_rejects_bad_lengths() {
+        let data: Vec<_> = (0..1781).map(|i| (i % 253) as u8).collect();
+        let mut packets = slice_p_frame_with_chunk(1, 10, 65534, 1, 42, &data, false, 900).unwrap();
+        append_repair(&mut packets);
+        assert_eq!(packets.len(), 3);
+        let packet = &packets[2];
+        assert_eq!(packet.header.sequence, 0);
+        let mut broken = packet.payload.to_vec();
+        broken[2..4].copy_from_slice(&901u16.to_be_bytes());
+        assert!(!is_repair(&packet.header, &broken));
+        let mut assembler = FrameAssembler::new();
+        let t = Instant::now();
+        assert!(assembler.push_fragment(&packet.header, packet.payload.clone(), t).is_none());
+        let frame = assembler.push_fragment(&packets[1].header, packets[1].payload.clone(), t).unwrap();
+        assert_eq!(frame.data.as_ref(), data);
+    }
 
     #[test]
     fn test_slice_and_reassemble() {

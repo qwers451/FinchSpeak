@@ -35,7 +35,9 @@ function Viewer(props: { peerId: number; userId: string }) {
   let canvas: HTMLCanvasElement | undefined;
   let frame: HTMLDivElement | undefined;
   let decoder: VideoDecoder | null = null;
-  let pending: VideoFrame | undefined;
+  // A network burst can contain several distinct display intervals.
+  const pending: VideoFrame[] = [];
+  let catchUp = false;
   let refresh: number | undefined;
   let closed = false;
   let waitingForKey = true;
@@ -65,8 +67,8 @@ function Viewer(props: { peerId: number; userId: string }) {
   const discardPending = () => {
     if (refresh !== undefined) cancelAnimationFrame(refresh);
     refresh = undefined;
-    pending?.close();
-    pending = undefined;
+    for (const picture of pending.splice(0)) picture.close();
+    catchUp = false;
   };
 
   /** Throw the decoder away and start clean: the next picture must be a key frame, which we ask for now. */
@@ -84,8 +86,8 @@ function Viewer(props: { peerId: number; userId: string }) {
     if (!ctx) return;
     const draw = () => {
       refresh = undefined;
-      const picture = pending;
-      pending = undefined;
+      const picture = pending.shift();
+      catchUp = false;
       if (!picture) return;
       try {
         if (canvas && !closed && !pageHidden()) {
@@ -98,13 +100,23 @@ function Viewer(props: { peerId: number; userId: string }) {
         }
       } finally {
         picture.close();
+        if (pending.length && !closed) refresh = requestAnimationFrame(draw);
       }
     };
     decoder = new VideoDecoder({
       output: (picture: VideoFrame) => {
-        if (closed) { picture.close(); return; }
-        pending?.close();
-        pending = picture;
+        if (closed || pageHidden()) { picture.close(); return; }
+        const first = pending[0];
+        if (first) {
+          // Absorb two frames of jitter. On a long recovery burst, skip
+          // straight to live video instead of replaying stale pictures.
+          catchUp ||= pending.length >= 3 || picture.timestamp - first.timestamp > 40_000
+            || picture.displayWidth !== first.displayWidth || picture.displayHeight !== first.displayHeight;
+          if (catchUp || nativePip()) {
+            for (const previous of pending.splice(0)) previous.close();
+          }
+        }
+        pending.push(picture);
         // A hidden window may suspend animation frames while its PiP is still visible.
         if (nativePip()) {
           if (refresh !== undefined) cancelAnimationFrame(refresh);

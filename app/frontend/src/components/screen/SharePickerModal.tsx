@@ -84,6 +84,9 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   const withAudio = () => audioChoice() ?? loopbackSupported();
   const excludesSelf = () => loopbackSupported() === true && screenAudioSource() !== 'device';
   const [audioScope, setAudioScope] = createSignal<'system' | 'window'>('system');
+  // Grant display capture only for this selection. Never persist the permission.
+  const canShareGame = /Windows/i.test(navigator.userAgent);
+  const [game, setGame] = createSignal(false);
   const [starting, setStarting] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [loading, setLoading] = createSignal(false);
@@ -109,6 +112,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   const close = () => { cancel(); props.onClose(); };
   const selectTab = (next: Picked['kind']) => {
     if (next === tab()) return;
+    setGame(false);
     setPicked(null);
     setTab(next);
   };
@@ -120,6 +124,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   };
   const load = async () => {
     const latest = ++request;
+    setGame(false);
     setLoading(true);
     await loadScreenSources();
     if (latest !== request) return;
@@ -156,7 +161,9 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
     pending = controller;
     setStarting(true);
     setError(null);
-    const failure = await startSharing(choice.kind, choice.id, audio, choice.label, choice.kind === 'window' && excludesSelf() ? audioScope() : 'system', fps(), bitrate(), controller);
+    const mode = choice.kind === 'window' && game() ? 'game' : choice.kind;
+    const label = mode === 'game' ? `${t('Entire display')} · ${choice.label}` : choice.label;
+    const failure = await startSharing(mode, choice.id, audio, label, choice.kind === 'window' && excludesSelf() ? audioScope() : 'system', fps(), bitrate(), controller);
     if (pending !== controller) return;
     pending = undefined;
     setStarting(false);
@@ -171,7 +178,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   const isPicked = (kind: 'monitor' | 'window', id: number) => picked()?.kind === kind && picked()?.id === id;
 
   const pickMonitor = (monitor: MonitorSource) => { setAudioScope('system'); setPicked({ kind: 'monitor', id: monitor.id, label: monitorName(monitor.name) }); };
-  const pickWindow = (window: WindowSource) => { setAudioScope('system'); setPicked({ kind: 'window', id: window.id, label: window.title }); };
+  const pickWindow = (window: WindowSource) => { setGame(false); setAudioScope('system'); setPicked({ kind: 'window', id: window.id, label: window.title }); };
 
   return (
     <Modal open={props.open} onClose={close} title={t('Share your screen')} width="860px">
@@ -234,9 +241,20 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
           <Show when={loading() && monitors().length + windows().length === 0}><span class="skel pulse picker-loading" /></Show>
         </div>
 
-        <span class="t3 fs12">{tab() === 'monitor'
-          ? t('For fullscreen games, share the display. Everything on it will be visible.')
-          : t('Viewers see only this window. For exclusive fullscreen games, select a display instead.')}</span>
+        <Show when={canShareGame && selection()?.kind === 'window'}>
+          <div class="setrow">
+            <div class="col grow">
+              <strong class="fs13">{t('Fullscreen game')}</strong>
+              <span class="t2 fs12">{t('Shares the entire display, including notifications, while the game is active. Pauses on Alt+Tab.')}</span>
+            </div>
+            <Toggle label={t('Fullscreen game')} checked={game()} onChange={setGame} />
+          </div>
+        </Show>
+        <Show when={!game()}>
+          <span class="t3 fs12">{tab() === 'monitor'
+            ? t('For fullscreen games, share the display. Everything on it will be visible.')
+            : canShareGame ? t('Only this window is visible. For a black or frozen game, enable Fullscreen game.') : t('Only this window is visible.')}</span>
+        </Show>
         <Show when={tab() === 'window' && windows().some((window) => window.is_minimized)}>
           <span class="t3 fs12">{t('A minimized window shows up for viewers once you open it.')}</span>
         </Show>
@@ -257,7 +275,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
           </div>
         </div>
         <Show when={fps() === 60}>
-          <span class="t3 fs12">{t('Smoother, but needs a faster computer and connection. The picture is limited to 1080p.')}</span>
+          <span class="t3 fs12">{t('Up to 720p on Automatic or 2 Mbps. Select 8 Mbps for up to 1080p.')}</span>
         </Show>
         <div class="setrow">
           <div class="col grow">
@@ -281,7 +299,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
             <span class="fs13">{t("This version of Windows cannot leave FinchSpeak out of the sound: people in the room will hear themselves with a delay. Update to Windows 10 2004 or newer.")}</span>
           </div>
         </Show>
-        <span class="t3 fs12">{t('Pictures larger than 4K are scaled down before they are sent.')}</span>
+        <Show when={fps() !== 60}><span class="t3 fs12">{t('Pictures larger than 4K are scaled down before they are sent.')}</span></Show>
 
         <div class="row g8 dialog-actions-primary">
           <Button variant="secondary" onClick={close}>{t('Cancel')}</Button>

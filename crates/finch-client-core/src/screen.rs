@@ -60,6 +60,11 @@ impl ShareConfig {
     /// The largest picture this share sends.
     pub fn size_limit(&self) -> (u32, u32) {
         if self.fps > 30 {
+            // Reserve headroom for keyframes and recovery packets. The explicit
+            // high bitrate preset keeps full HD for links that can carry it.
+            if self.bitrate_bps.unwrap_or(0) < 8_000_000 {
+                return (1280, 720);
+            }
             (MAX_WIDTH_60, MAX_HEIGHT_60)
         } else {
             (MAX_WIDTH, MAX_HEIGHT)
@@ -288,7 +293,12 @@ impl ScreenPacketizer {
         }
 
         let picture = fit_to_bgra(frame, w, h);
-        let encoded = match encoder.encode_bgra(&picture)? {
+        let pixels = match picture {
+            // fit_to_bgra borrows only the original full-sized BGRA buffer.
+            Cow::Borrowed(_) => frame.data.clone(),
+            Cow::Owned(data) => Bytes::from(data),
+        };
+        let encoded = match encoder.encode_shared_bgra(pixels)? {
             EncodeOutcome::Frame(encoded) => encoded,
             EncodeOutcome::Skipped => return Ok(OutgoingVideo::Skipped),
         };
@@ -316,6 +326,18 @@ impl ScreenPacketizer {
         // authentication and DATAGRAM framing on a viewer's minimum 1200-byte path.
         const RELAY_LIMIT: usize = 1200 - 60;
         let chunk = max_datagram.min(RELAY_LIMIT).saturating_sub(MEDIA_HEADER_SIZE);
+        use finch_screen::fragmenter::{append_repair, REPAIR_PREFIX, MIN_REPAIR_FRAGMENTS};
+        // Only split pictures benefit from repair. Balance the data blocks
+        // so the repair costs 1/N of the picture, even for small deltas.
+        let protected = self.config.fps == 60 && chunk > REPAIR_PREFIX
+            && encoded.data.len() > chunk * (MIN_REPAIR_FRAGMENTS - 1)
+            && encoded.data.len() <= (chunk - REPAIR_PREFIX) * 255;
+        let chunk = if protected {
+            let count = encoded.data.len().div_ceil(chunk - REPAIR_PREFIX);
+            encoded.data.len().div_ceil(count)
+        } else {
+            chunk
+        };
         let packets = slice_p_frame_with_chunk(
             self.channel_id,
             self.sender_peer_id,
@@ -327,7 +349,8 @@ impl ScreenPacketizer {
             chunk,
         );
         match packets {
-            Some(packets) if !packets.is_empty() => {
+            Some(mut packets) if !packets.is_empty() => {
+                if protected { append_repair(&mut packets); }
                 self.sequence = self.sequence.wrapping_add(packets.len() as u16);
                 Ok(OutgoingVideo::Delta(packets.into_iter().map(|mut p| {
                     p.header.set_screen_epoch(self.epoch);
@@ -414,7 +437,7 @@ pub fn resend_last(key_requested: bool, since_last_sent: Duration) -> bool {
 /// Whether a share running above 30 FPS should drop to 30: encoding is too slow for the target
 /// over a sustained window, or severely overloaded in an early sample.
 fn should_fall_back(target_fps: u8, average_encode: Duration, window: Duration) -> bool {
-    target_fps > 30 && ((window >= Duration::from_secs(3) && average_encode > Duration::from_millis(15))
+    target_fps > 30 && ((window >= Duration::from_secs(3) && average_encode > Duration::from_secs_f64(1.0 / f64::from(target_fps)))
         || (window >= Duration::from_millis(400) && average_encode >= Duration::from_millis(45)))
 }
 
@@ -569,7 +592,8 @@ impl ScreenViewer {
 
     pub fn on_delta_fragment(&mut self, header: &MediaHeader, payload: Bytes, now: Instant) -> Vec<AssembledFrame> {
         let mut frames = Vec::new();
-        if !self.accepts_epoch(header) || header.fragment_index >= header.total_fragments || payload.is_empty()
+        if !self.accepts_epoch(header) || payload.is_empty()
+            || (header.fragment_index >= header.total_fragments && !finch_screen::fragmenter::is_repair(header, &payload))
             || self.last.is_some_and(|last| !newer(header, &last))
         {
             return frames;
@@ -923,6 +947,13 @@ impl CaptureClock {
     }
 }
 
+// Keep the phase after small scheduling overruns. After a long stall there
+// is no backlog to drain: capture retains just the newest picture.
+fn next_encode_deadline(next: Instant, now: Instant, interval: Duration) -> Instant {
+    let due = next + interval;
+    if now.saturating_duration_since(due) >= interval { now } else { due }
+}
+
 /// The newest captured frame, handed from the capture thread to the encoder thread.
 #[derive(Default)]
 struct FrameSlot {
@@ -1074,8 +1105,8 @@ impl ScreenSharer {
                         if stop_flag.load(Ordering::Relaxed) {
                             return;
                         }
-                        // Take the newest frame without blocking. Only before the first frame does the
-                        // loop wait for one.
+                        // Capture and encoding run on independent clocks. If the next picture
+                        // is a few milliseconds late, wake on its arrival within this period.
                         let (fresh, discontinuity) = {
                             let Ok(mut guard) = slot.0.lock() else {
                                 break "internal error".to_string();
@@ -1090,6 +1121,14 @@ impl ScreenSharer {
                                         Err(_) => return,
                                     };
                                 }
+                            } else if guard.frame.is_none() && !key_flag.load(Ordering::Relaxed) {
+                                let remaining = (next + interval).saturating_duration_since(Instant::now());
+                                guard = match slot.1.wait_timeout_while(guard, remaining, |slot| {
+                                    slot.frame.is_none() && slot.failed.is_none()
+                                }) {
+                                    Ok((guard, _)) => guard,
+                                    Err(_) => return,
+                                };
                             }
                             match guard.frame.take() {
                                 Some(frame) => (Some(frame), std::mem::take(&mut guard.discontinuity)),
@@ -1260,11 +1299,8 @@ impl ScreenSharer {
                             }
                         }
 
-                        next += interval;
                         let now = Instant::now();
-                        if next < now {
-                            next = now;
-                        }
+                        next = next_encode_deadline(next, now, interval);
                         std::thread::sleep(next.saturating_duration_since(now));
                     };
                     // Tell the capture thread to stop too, then report.
@@ -1447,20 +1483,29 @@ mod tests {
 
     #[test]
     fn encoded_size_keeps_the_shape_within_the_limits() {
-        assert_eq!(share_size(2560, 1440, 60), (1920, 1080));
+        assert_eq!(share_size(2560, 1440, 60), (1280, 720));
         let (w, h) = share_size(3440, 1440, 60);
-        assert_eq!(w, 1920);
-        assert!(h % 2 == 0 && h <= 1080);
+        assert_eq!(w, 1280);
+        assert!(h % 2 == 0 && h <= 720);
         assert!((f64::from(w) / f64::from(h) - 3440.0 / 1440.0).abs() < 0.01);
-        assert_eq!(share_size(1920, 1080, 60), (1920, 1080));
+        assert_eq!(share_size(1920, 1080, 60), (1280, 720));
+        assert_eq!(share_size(1280, 960, 60), (960, 720));
         assert_eq!(share_size(2560, 1440, 30), (2560, 1440));
         assert_eq!(share_size(1921, 1081, 30), (1920, 1080));
         assert!(encoded_size_within(10_000, 2, 1920, 1080).1 >= 2);
     }
 
     #[test]
+    fn automatic_60_prioritizes_cadence_but_high_bitrate_retains_full_hd() {
+        let auto = ShareConfig { fps: 60, bitrate_bps: None };
+        assert_eq!(auto.size_limit(), (1280, 720));
+        assert_eq!(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }.size_limit(), (1920, 1080));
+        assert_eq!(ShareConfig { fps: 60, bitrate_bps: Some(2_000_000) }.size_limit(), (1280, 720));
+    }
+
+    #[test]
     fn size_limit_depends_on_the_frame_rate() {
-        assert_eq!(ShareConfig { fps: 60, bitrate_bps: None }.size_limit(), (MAX_WIDTH_60, MAX_HEIGHT_60));
+        assert_eq!(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }.size_limit(), (MAX_WIDTH_60, MAX_HEIGHT_60));
         assert_eq!(ShareConfig { fps: 30, bitrate_bps: None }.size_limit(), (MAX_WIDTH, MAX_HEIGHT));
     }
 
@@ -1570,8 +1615,24 @@ mod tests {
     }
 
     #[test]
+    fn a_late_encode_keeps_the_next_deadline_but_does_not_replay_a_long_stall() {
+        let t = Instant::now();
+        let step = Duration::from_micros(16667);
+        let late = t + step + Duration::from_millis(2);
+        let next = next_encode_deadline(t, late, step);
+        assert_eq!(next_encode_deadline(next, late + Duration::from_millis(10), step), t + step * 2);
+        let stall = t + Duration::from_millis(500);
+        assert_eq!(next_encode_deadline(t, stall, step), stall);
+    }
+
+    #[test]
+    fn one_sixtieth_of_a_second_is_still_within_the_60fps_budget() {
+        assert!(!should_fall_back(60, Duration::from_micros(16_500), Duration::from_secs(3)));
+    }
+
+    #[test]
     fn falls_back_only_for_a_slow_60_fps_share_over_three_seconds() {
-        let slow = Duration::from_millis(16);
+        let slow = Duration::from_millis(17);
         let window = Duration::from_secs(3);
         assert!(should_fall_back(60, slow, window));
         assert!(!should_fall_back(30, slow, window), "already at 30");
@@ -1636,9 +1697,9 @@ mod tests {
         let frame = RawFrame::new(1920, 1080, PixelFormat::Bgra, Bytes::from(vec![0u8; 1920 * 1080 * 4]));
         p.push_frame(&frame, 0, 1200).unwrap();
         p.set_fps(30);
-        p.lower_resolution((1280, 720), 400);
+        p.lower_resolution((960, 540), 400);
         p.push_frame(&frame, 434, 1200).unwrap();
-        assert_eq!(p.bitrate_bps(), Some(default_bitrate(1920, 1080, 30)));
+        assert_eq!(p.bitrate_bps(), Some(default_bitrate(1280, 720, 30)));
     }
 
     #[test]
@@ -1646,14 +1707,14 @@ mod tests {
         let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: None }, 1, 2);
         let frame = RawFrame::new(2560, 1440, PixelFormat::Bgra, Bytes::from(vec![0u8; 2560 * 1440 * 4]));
         p.push_frame(&frame, 0, 1200).unwrap();
-        assert_eq!(p.dimensions(), Some((1920, 1080)));
-        assert_eq!(p.bitrate_bps(), Some(6_912_000));
+        assert_eq!(p.dimensions(), Some((1280, 720)));
+        assert_eq!(p.bitrate_bps(), Some(3_072_000));
 
         p.set_fps(30);
         let out = p.push_frame(&frame, 33, 1200).unwrap();
         assert!(matches!(out, OutgoingVideo::KeyFrame { .. }));
-        assert_eq!(p.dimensions(), Some((1920, 1080)));
-        assert_eq!(p.bitrate_bps(), Some(5_184_000));
+        assert_eq!(p.dimensions(), Some((1280, 720)));
+        assert_eq!(p.bitrate_bps(), Some(2_304_000));
     }
 
     /// Test encoder: the second picture is skipped, the others are coded (the first as a key frame).

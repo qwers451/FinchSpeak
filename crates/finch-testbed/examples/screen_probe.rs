@@ -20,11 +20,12 @@ const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
 
 /// Moving tiles and deterministic noise at about 60 FPS.
-struct Animation(u32);
+struct Animation(u32, Instant, Duration);
 
 impl FrameSource for Animation {
     fn next_frame(&mut self) -> Result<RawFrame, String> {
-        std::thread::sleep(Duration::from_millis(13));
+        // Schedule by deadline so generating the image does not reduce the input FPS.
+        self.1 = (self.1 + self.2).max(Instant::now());
         self.0 += 1;
         let mut seed = self.0;
         let mut data = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
@@ -37,6 +38,7 @@ impl FrameSource for Animation {
                 data.extend_from_slice(&[v, v, v, 255]);
             }
         }
+        std::thread::sleep(self.1.saturating_duration_since(Instant::now()));
         Ok(RawFrame::new(
             WIDTH,
             HEIGHT,
@@ -123,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
                 .map(|s| s.parse())
                 .transpose()?,
         },
-        Box::new(Animation(0)),
+        Box::new(Animation(0, Instant::now(), Duration::from_secs_f64(1.0 / f64::from(fps)))),
         ShareHooks {
             epoch: 1,
             on_stats: Some(Box::new(|s| {

@@ -1,8 +1,11 @@
 //! Screen sharing control and WebCodecs channel registration.
 
+#[cfg(windows)]
+mod game;
+
 use std::sync::atomic::Ordering;
 
-use finch_client_core::screen::{share_size, AudioPacketSource, ScreenAudioForwarder, FirstFrame, FrameSource, MonitorSource, ScreenSharer, ShareConfig, ShareHooks, ShareStats, WindowSource};
+use finch_client_core::screen::{encoded_size_within, AudioPacketSource, ScreenAudioForwarder, FirstFrame, FrameSource, MonitorSource, ScreenSharer, ShareConfig, ShareHooks, ShareStats, WindowSource};
 #[cfg(windows)]
 use finch_client_core::screen::WgcSource;
 use finch_protocol::messages::ClientMessage;
@@ -139,6 +142,7 @@ fn fullscreen(monitor: bool, id: u32, pid: Option<u32>) -> Option<bool> {
 fn open_source(kind: &str, id: u32, fps: u8) -> Result<(Box<dyn FrameSource>, u32, u32), String> {
     #[cfg(windows)]
     {
+        if kind == "game" { return game::open(id, fps); }
         let monitor = kind == "monitor";
         let pid = if monitor { None } else { owner(id) };
         let active = fullscreen(monitor, id, pid).ok_or("The selected source disappeared")?;
@@ -360,7 +364,8 @@ pub async fn start_screen_share(
             let (source, width, height) = tokio::task::spawn_blocking(move || open_source(&source_kind, id, fps))
                 .await.map_err(|e| e.to_string())?
                 .map_err(|e| format!("Could not capture the screen: {e}"))?;
-            let (width, height) = share_size(width, height, fps);
+            let (max_w, max_h) = ShareConfig { fps, bitrate_bps: share_bitrate(bitrate_kbps) }.size_limit();
+            let (width, height) = encoded_size_within(width, height, max_w, max_h);
             Ok((source, width, height, short_id, tx, connection, sender_peer_id, session_generation))
         }).await?;
     let generation = reservation.generation();
@@ -414,10 +419,11 @@ pub async fn start_screen_share(
         }).await?;
 
     if with_audio.unwrap_or(false) {
-        let window_pid = if kind == "window" && audio_scope.as_deref() == Some("window") {
+        let audio_kind = if kind == "game" { "window" } else { kind.as_str() };
+        let window_pid = if audio_kind == "window" && audio_scope.as_deref() == Some("window") {
             tokio::task::spawn_blocking(move || window_process_id(id)).await.unwrap_or(None)
         } else { None };
-        let audio_source = requested_audio_source(audio_scope.as_deref(), &kind, window_pid);
+        let audio_source = requested_audio_source(audio_scope.as_deref(), audio_kind, window_pid);
         let source_app_handle = audio_app_handle.clone();
         let source_state = (*state).clone();
         let started = ScreenAudioForwarder::start_with_epoch(audio_connection, epoch, move || {

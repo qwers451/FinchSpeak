@@ -70,6 +70,29 @@ afterEach(() => {
 
 // ---- picker (E1/E2)
 
+it('requires explicit display consent per game window and resets it on a tab change', async () => {
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Windows NT 10.0');
+  const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(1);
+  mount(() => <SharePickerModal open onClose={() => {}} />);
+  await flush();
+  const pick = () => {
+    button('Windows').click();
+    document.querySelector<HTMLElement>('[role="option"]')!.click();
+  };
+  pick();
+  const game = () => document.querySelector<HTMLButtonElement>('[aria-label="Fullscreen game"]')!;
+  expect(game().getAttribute('aria-checked')).toBe('false');
+  game().click();
+  expect(document.body.textContent).toContain('including notifications');
+  button('Screens').click();
+  pick();
+  expect(game().getAttribute('aria-checked')).toBe('false');
+  game().click();
+  button('Start sharing').click();
+  await flush();
+  expect(start.mock.calls[0].slice(0, 2)).toEqual(['game', 9]);
+});
+
 it('FS-040 requires a choice on the visible tab, even when returning to Screens', async () => {
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(1);
   mount(() => <SharePickerModal open onClose={() => {}} />);
@@ -251,17 +274,17 @@ it('shares at 30 FPS by default, and a chosen 60 is sent and remembered', async 
   expect(localStorage.getItem('finchspeak.shareFps')).toBe('60');
 });
 
-it('a saved 60 is preselected, and the 1080p note is shown only for 60', async () => {
+it('a saved 60 is preselected, and the bitrate note is shown only for 60', async () => {
   localStorage.setItem('finchspeak.shareFps', '60');
   mount(() => <SharePickerModal open onClose={() => {}} />);
   await flush();
   expect(fpsButton('60').getAttribute('aria-pressed')).toBe('true');
   expect(fpsButton('30').getAttribute('aria-pressed')).toBe('false');
-  expect(document.body.textContent).toContain('The picture is limited to 1080p.');
+  expect(document.body.textContent).toContain('Up to 720p on Automatic');
   fpsButton('30').click();
   await flush();
   expect(fpsButton('30').getAttribute('aria-pressed')).toBe('true');
-  expect(document.body.textContent).not.toContain('The picture is limited to 1080p.');
+  expect(document.body.textContent).not.toContain('Up to 720p on Automatic');
 });
 
 it('the sharer plate shows the set frame rate, then the measured rate and bitrate', async () => {
@@ -372,6 +395,37 @@ it('FS-037 subscribes with a ready receiver and decodes an immediate first IDR',
   await subscribed;
   expect(decode).toHaveBeenCalledOnce();
   expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
+});
+
+it('presents a burst of three 60 FPS pictures on three refreshes', async () => {
+  vi.useFakeTimers();
+  const painted: number[] = [];
+  const drawImage = (frame: VideoFrame) => painted.push(frame.timestamp);
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+  vi.stubGlobal('EncodedVideoChunk', class {});
+  vi.stubGlobal('VideoDecoder', class {
+    static isConfigSupported = async () => ({ supported: true });
+    state = 'configured';
+    decodeQueueSize = 0;
+    delivered = 0;
+    constructor(private init: VideoDecoderInit) {}
+    configure() {}
+    close() {}
+    decode() {
+      const timestamp = ++this.delivered * 16667;
+      this.init.output({ displayWidth: 1280, displayHeight: 720, timestamp, close() {} } as VideoFrame);
+    }
+  });
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  mount(() => <ViewerPanel />);
+  await watchShare('carol', 5);
+  await vi.advanceTimersByTimeAsync(0);
+  const [, args] = core.invoke.mock.calls[0] as unknown as [string, { onFrame: { onmessage(data: ArrayBuffer): void } }];
+  for (let i = 0; i < 3; i++) args.onFrame.onmessage(new Uint8Array([Number(i === 0), 42]).buffer);
+  await vi.advanceTimersByTimeAsync(18);
+  expect(painted).toEqual([16667]);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(painted).toEqual([16667, 33334, 50001]);
 });
 
 it('decodes an entire recovery burst but paints only its newest picture on the next refresh', async () => {

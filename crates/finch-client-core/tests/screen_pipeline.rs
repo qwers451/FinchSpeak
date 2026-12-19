@@ -88,6 +88,36 @@ fn a_requested_keyframe_comes_next() {
 }
 
 #[test]
+fn single_lost_fragment_recovers_even_when_parity_arrives_first() {
+    let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(6_000_000) }, CHANNEL, SENDER);
+    let base = noise_frame(640, 360, 1);
+    let OutgoingVideo::KeyFrame { header, data } = p.push_frame(&base, 0, 1140).unwrap() else { panic!() };
+    let packets = (2..100).find_map(|seed| match p.push_frame(&half_changed(&base, seed), seed * 17, 1140).unwrap() {
+        OutgoingVideo::Skipped => None,
+        OutgoingVideo::Delta(packets) => Some(packets),
+        other => panic!("{other:?}"),
+    }).unwrap();
+    let count = header_of(&packets[0]).total_fragments as usize;
+    assert!(count >= 5);
+    assert_eq!(packets.len(), count + 1);
+    assert!(packets.iter().all(|d| d.len() <= 1140));
+    let bytes: Vec<_> = packets[..count].iter().flat_map(|d| d[MEDIA_HEADER_SIZE..].iter().copied()).collect();
+    let now = Instant::now();
+    for missing in [0, count / 2, count - 1, count] {
+        let mut viewer = ScreenViewer::new();
+        viewer.on_keyframe(&header, data.clone(), now);
+        let mut frames = Vec::new();
+        for (i, packet) in packets.iter().enumerate().rev() {
+            if i != missing {
+                frames.extend(viewer.on_delta_fragment(&header_of(packet), packet.slice(MEDIA_HEADER_SIZE..), now));
+            }
+        }
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data.as_ref(), bytes);
+    }
+}
+
+#[test]
 fn datagrams_respect_the_connection_limit() {
     for limit in [8192, MAX_DATAGRAM_SIZE, 700, 400] {
         let mut p = packetizer();

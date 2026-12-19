@@ -60,7 +60,7 @@ function receiveAudio(event: AudioEvent) {
 }
 
 /** Start sharing; returns the reason when it did not work (the picker shows it), else `null`. */
-export async function startSharing(kind: 'monitor' | 'window', id: number, withAudio = false, label = '', audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps?: ShareBitrate, controller = new AbortController()): Promise<string | null> {
+export async function startSharing(kind: 'monitor' | 'window' | 'game', id: number, withAudio = false, label = '', audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps?: ShareBitrate, controller = new AbortController()): Promise<string | null> {
   pendingScreenStart?.abort();
   const attempt = ++nextAttempt;
   const epoch = screenShareEpoch();

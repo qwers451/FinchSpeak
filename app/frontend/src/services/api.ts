@@ -563,7 +563,7 @@ export const api = {
     return { monitors: [], windows: [] };
   },
 
-  startScreenShare: async (kind: 'monitor' | 'window', id: number, withAudio = false, audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps: import('../types').ShareBitrate | undefined, attemptId: number, expectedSession: number | null): Promise<number | void> => {
+  startScreenShare: async (kind: 'monitor' | 'window' | 'game', id: number, withAudio = false, audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps: import('../types').ShareBitrate | undefined, attemptId: number, expectedSession: number | null): Promise<number | void> => {
     if (isTauri()) {
       return invoke('start_screen_share', { kind, id, withAudio, audioScope, fps, bitrateKbps, attemptId, expectedSession });
     }

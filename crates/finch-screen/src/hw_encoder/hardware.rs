@@ -75,7 +75,7 @@ fn probe_codec(path: &Path, codec: &str) -> bool {
         return false;
     };
     for color in [32, 96] {
-        if worker.input.try_send(vec![color; 640 * 360 * 4]).is_err() {
+        if worker.input.try_send(vec![color; 640 * 360 * 4].into()).is_err() {
             return false;
         }
         let Ok(packet) = worker.output.recv_timeout(Duration::from_secs(3)) else {
@@ -152,7 +152,7 @@ pub(super) fn keyframe(data: &[u8]) -> Option<bool> {
 
 struct Worker {
     child: Child,
-    input: SyncSender<Vec<u8>>,
+    input: SyncSender<bytes::Bytes>,
     output: Receiver<Vec<u8>>,
 }
 
@@ -246,7 +246,7 @@ impl Worker {
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let (input, frames) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (input, frames) = mpsc::sync_channel::<bytes::Bytes>(1);
         let (packets, output) = mpsc::sync_channel(1);
         let worker = Self {
             child,
@@ -289,14 +289,14 @@ struct Accelerated {
 }
 
 impl Accelerated {
-    fn packet(&mut self, pixels: &[u8]) -> Option<EncodedFrame> {
+    fn packet(&mut self, pixels: bytes::Bytes) -> Option<EncodedFrame> {
         let first = self.worker.is_none();
         if first {
             self.worker =
                 Some(Worker::start(&self.path, self.codec, *self.software.config()).ok()?);
         }
         let worker = self.worker.as_ref()?;
-        worker.input.try_send(pixels.to_vec()).ok()?;
+        worker.input.try_send(pixels).ok()?;
         let timeout = Duration::from_millis(if first { 1500 } else { 350 });
         let data = worker.output.recv_timeout(timeout).ok()?;
         let is_keyframe = keyframe(&data)?;
@@ -328,6 +328,9 @@ impl FrameEncoder for Accelerated {
         }
     }
     fn encode_bgra(&mut self, pixels: &[u8]) -> Result<EncodeOutcome, H264EncoderError> {
+        self.encode_shared_bgra(bytes::Bytes::copy_from_slice(pixels))
+    }
+    fn encode_shared_bgra(&mut self, pixels: bytes::Bytes) -> Result<EncodeOutcome, H264EncoderError> {
         let expected = (self.width() * self.height() * 4) as usize;
         if pixels.len() != expected {
             return Err(H264EncoderError::InvalidBufferSize {
@@ -338,7 +341,7 @@ impl FrameEncoder for Accelerated {
             });
         }
         if !self.failed {
-            if let Some(frame) = self.packet(pixels) {
+            if let Some(frame) = self.packet(pixels.clone()) {
                 self.id = self.id.wrapping_add(1);
                 return Ok(EncodeOutcome::Frame(frame));
             }
@@ -349,7 +352,7 @@ impl FrameEncoder for Accelerated {
             self.worker = None;
             self.failed = true;
         }
-        let mut outcome = self.software.encode_bgra(pixels)?;
+        let mut outcome = self.software.encode_bgra(&pixels)?;
         if let EncodeOutcome::Frame(frame) = &mut outcome {
             frame.frame_id = self.id;
             self.id = self.id.wrapping_add(1);
@@ -396,7 +399,7 @@ mod tests {
         let worker = Worker::start(&path, "h264_nvenc", config).unwrap();
         let mut decoder = openh264::decoder::Decoder::new().unwrap();
         for index in 0..30 {
-            worker.input.send(vec![index; 1280 * 720 * 4]).unwrap();
+            worker.input.send(vec![index; 1280 * 720 * 4].into()).unwrap();
             let packet = worker.output.recv_timeout(Duration::from_secs(2)).unwrap();
             if index % 8 == 0 {
                 assert_eq!(

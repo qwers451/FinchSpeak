@@ -98,6 +98,10 @@ pub enum EncodeOutcome {
 pub trait FrameEncoder: Send {
     /// Encodes one BGRA picture of [`width`](Self::width) x [`height`](Self::height).
     fn encode_bgra(&mut self, bgra: &[u8]) -> Result<EncodeOutcome, H264EncoderError>;
+    /// Shared ownership avoids copying an entire BGRA image for a pipe worker.
+    fn encode_shared_bgra(&mut self, pixels: Bytes) -> Result<EncodeOutcome, H264EncoderError> {
+        self.encode_bgra(&pixels)
+    }
     /// The next coded frame is a key frame.
     fn force_keyframe(&mut self);
     /// A viewer needs a refresh during uninterrupted motion. Hardware encoders
