@@ -10,8 +10,9 @@ import {
   isChannelMuted, muteChannel, prefs, unmuteChannel, updateAppearance, updateNotifications, updateOverlay, updatePrivacy,
 } from '../../stores/settingsStore';
 import { nestView, setNestView } from '../../stores/nestView';
-import { availableUpdate, setAvailableUpdate } from '../../stores/updateStore';
-import { activeVoiceChannel } from '../../stores/voiceStore';
+import { availableUpdate, refreshUpdate } from '../../stores/updateStore';
+import { UpdateAction } from '../UpdateAction';
+
 import { overlayOpen, setOverlayPref, toggleOverlay } from '../../stores/overlayStore';
 import type { UserStatus } from '../../types';
 import { Avatar, Button, Field, Icon, type IconName, Modal, pushToast, Slider, Toggle } from '../../ui';
@@ -397,8 +398,7 @@ function KeysPage() {
     setChecking(true);
     setUpToDate(false);
     try {
-      const found = await api.checkUpdate();
-      setAvailableUpdate(found);
+      const found = await refreshUpdate();
       setUpToDate(!found);
     } catch (err) {
       pushToast({ kind: 'error', title: t('Could not check for updates'), text: String(err).replace(/^Error:\s*/, '') });
@@ -406,9 +406,7 @@ function KeysPage() {
       setChecking(false);
     }
   };
-  const install = async () => {
-    try { await api.installUpdate(); } catch (err) { pushToast({ kind: 'error', title: t('The update was not installed'), text: String(err).replace(/^Error:\s*/, '') }); }
-  };
+
 
   const diagnostics = createMemo(() => [
     `FinchSpeak ${version()}`,
@@ -449,10 +447,10 @@ function KeysPage() {
         <div class="row g12 between">
           <span class="t2">{t('Updates')}</span>
           <Show when={update()} fallback={<Button size="sm" variant="secondary" icon="refresh" loading={checking()} onClick={() => void checkForUpdate()}>{upToDate() ? t('You have the newest version') : t('Check for updates')}</Button>}>
-            {(found) => <Button size="sm" variant="primary" icon="dl" disabled={!!activeVoiceChannel()} onClick={() => void install()}>{t('Install {version}', { version: found().version })}</Button>}
+            <UpdateAction />
           </Show>
         </div>
-        <Show when={update() && activeVoiceChannel()}><span class="t3 fs12">{t('Leave the voice room to install.')}</span></Show>
+        <Show when={update()}>{found => <span class="t3 fs12">FinchSpeak {found().version}</span>}</Show>
         <Show when={update()?.notes}><span class="t3 fs12">{update()!.notes}</span></Show>
         <div class="row g12 between"><span class="t2">{t('Server')}</span><strong class="trunc">{info().server_url ?? t('unknown')}</strong></div>
         <div class="col g4">

@@ -220,6 +220,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::update::app_version,
             commands::update::check_update,
+            commands::update::prepare_update,
             commands::update::install_update,
             commands::window::set_tray_state,
             commands::window::set_attention,

@@ -7,6 +7,9 @@ import type { Notice, AuditEntry, DeviceSession, Role, SearchHit, ServerHealth, 
 
 const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
+export interface ClientUpdate { version: string; notes: string; installed: boolean }
+export interface UpdateProgress { downloaded: number; total: number | null }
+
 let browserToken: string | null = null;
 let browserServerUrl = 'https://127.0.0.1:8443';
 let browserUser: User | null = null;
@@ -636,13 +639,20 @@ export const api = {
     return 'dev';
   },
 
-  checkUpdate: async (): Promise<{ version: string; notes: string } | null> => {
+  checkUpdate: async (): Promise<ClientUpdate | null> => {
     if (isTauri()) return invoke('check_update');
     return null;
   },
 
-  installUpdate: async (): Promise<void> => {
-    if (isTauri()) return invoke('install_update');
+  prepareUpdate: async (version: string, onProgress: (value: UpdateProgress) => void): Promise<void> => {
+    if (!isTauri()) return;
+    const progress = new IpcChannel<UpdateProgress>();
+    progress.onmessage = onProgress;
+    return invoke('prepare_update', { version, progress });
+  },
+
+  installUpdate: async (version: string, installed: boolean): Promise<void> => {
+    if (isTauri()) return invoke('install_update', { version, installed });
   },
 
   testMicrophone: async (seconds = 3): Promise<void> => {
