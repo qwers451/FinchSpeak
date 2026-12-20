@@ -174,6 +174,9 @@ impl Worker {
         let size = format!("{}x{}", config.width, config.height);
         let fps = config.fps.max(1).to_string();
         let rate = config.bitrate_bps.to_string();
+        // A second of VBV credit lets a single IDR monopolize the relay and
+        // decoder. Allow three frame budgets, even at the lowest preset.
+        let buffer = config.bitrate_bps.div_ceil(u32::from(config.fps.max(3)) / 3).to_string();
         cmd.args([
             "-nostdin",
             "-loglevel",
@@ -205,7 +208,7 @@ impl Worker {
             "-maxrate",
             &rate,
             "-bufsize",
-            &rate,
+            &buffer,
             // An active stream should recover within a quarter second without
             // tearing down the device and blocking the next picture on startup.
             "-g",
@@ -213,6 +216,8 @@ impl Worker {
         ]);
         match codec {
             "h264_nvenc" => cmd.args([
+                "-rc",
+                "cbr",
                 "-preset",
                 "p2",
                 "-tune",
@@ -364,6 +369,39 @@ impl FrameEncoder for Accelerated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires FINCH_FFMPEG and an NVIDIA adapter"]
+    fn nvenc_motion_has_bounded_keyframe_bursts() {
+        let config = VideoEncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_bps: 8_000_000,
+        };
+        let path = PathBuf::from(std::env::var_os("FINCH_FFMPEG").unwrap());
+        let worker = Worker::start(&path, "h264_nvenc", config).unwrap();
+        let mut sizes = vec![];
+        for frame in 0..46u32 {
+            let mut pixels = Vec::with_capacity(1920 * 1080 * 4);
+            let mut seed = frame;
+            for y in 0..1080u32 {
+                for x in 0..1920u32 {
+                    let cell = ((x + frame * 6) / 8).wrapping_mul(2654435761)
+                        ^ ((y + frame * 4) / 16).wrapping_mul(40503);
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let v = (cell % 140) as u8 + (seed >> 27) as u8;
+                    pixels.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            worker.input.send(pixels.into()).unwrap();
+            let packet = worker.output.recv_timeout(Duration::from_secs(2)).unwrap();
+            if keyframe(&packet) == Some(true) {
+                sizes.push(packet.len());
+            }
+        }
+        assert!(sizes.len() >= 4 && sizes.iter().all(|&size| size < 100_000), "{sizes:?}");
+    }
 
     #[test]
     fn auto_encoder_hybrid_and_fallback() {
