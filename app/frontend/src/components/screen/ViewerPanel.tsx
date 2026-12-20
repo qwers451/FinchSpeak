@@ -37,7 +37,7 @@ function Viewer(props: { peerId: number; userId: string }) {
   let decoder: VideoDecoder | null = null;
   // A network burst can contain several distinct display intervals.
   const pending: VideoFrame[] = [];
-  let catchUp = false;
+  let arrivalsSinceDraw = 0;
   let refresh: number | undefined;
   let closed = false;
   let waitingForKey = true;
@@ -68,7 +68,7 @@ function Viewer(props: { peerId: number; userId: string }) {
     if (refresh !== undefined) cancelAnimationFrame(refresh);
     refresh = undefined;
     for (const picture of pending.splice(0)) picture.close();
-    catchUp = false;
+    arrivalsSinceDraw = 0;
   };
 
   /** Throw the decoder away and start clean: the next picture must be a key frame, which we ask for now. */
@@ -87,7 +87,7 @@ function Viewer(props: { peerId: number; userId: string }) {
     const draw = () => {
       refresh = undefined;
       const picture = pending.shift();
-      catchUp = false;
+      arrivalsSinceDraw = 0;
       if (!picture) return;
       try {
         if (canvas && !closed && !pageHidden()) {
@@ -106,15 +106,15 @@ function Viewer(props: { peerId: number; userId: string }) {
     decoder = new VideoDecoder({
       output: (picture: VideoFrame) => {
         if (closed || pageHidden()) { picture.close(); return; }
-        const first = pending[0];
-        if (first) {
-          // Absorb two frames of jitter. On a long recovery burst, skip
-          // straight to live video instead of replaying stale pictures.
-          catchUp ||= pending.length >= 3 || picture.timestamp - first.timestamp > 40_000
-            || picture.displayWidth !== first.displayWidth || picture.displayHeight !== first.displayHeight;
-          if (catchUp || nativePip()) {
-            for (const previous of pending.splice(0)) previous.close();
-          }
+        // Preserve the short tail of a network burst. Drop only stale pictures
+        // unless playback fell more than eight frames behind in one refresh.
+        arrivalsSinceDraw++;
+        while (pending.length) {
+          const first = pending[0];
+          if (!nativePip() && arrivalsSinceDraw <= 8 && pending.length < 3
+            && picture.timestamp - first.timestamp <= 40_000
+            && picture.displayWidth === first.displayWidth && picture.displayHeight === first.displayHeight) break;
+          pending.shift()?.close();
         }
         pending.push(picture);
         // A hidden window may suspend animation frames while its PiP is still visible.
@@ -148,7 +148,9 @@ function Viewer(props: { peerId: number; userId: string }) {
       const now = performance.now();
       const snapshot = machine.tick(now);
       setView(snapshot);
-      if (!pageHidden() && snapshot.wantKeyFrame) { waitingForKey = true; askForKeyFrame(); }
+      // A timer cannot invalidate a decoder reference. The transport already
+      // withholds dependent deltas when a frame really went missing.
+      if (!pageHidden() && snapshot.wantKeyFrame) askForKeyFrame();
     }, 500);
     onCleanup(() => clearInterval(tick));
 
@@ -314,7 +316,7 @@ function Viewer(props: { peerId: number; userId: string }) {
   const showOverlay = () => ['connecting', 'buffering', 'decoder-reset', 'reconnecting', 'unsupported'].includes(status());
   const overlay = () => ({
     connecting: { head: 'Waiting for the first picture…', body: t("Asking {name}'s computer for a full frame. Usually under a second.", { name: name() }), spin: true },
-    buffering: { head: 'Catching up…', body: 'Some packets were lost; waiting for a clean frame.', spin: true },
+    buffering: { head: 'Catching up…', body: 'Waiting for the video to resume.', spin: true },
     'decoder-reset': { head: 'Restoring the picture…', body: 'A frame could not be decoded; asking for a fresh one.', spin: true },
     reconnecting: { head: 'Reconnecting…', body: 'The picture resumes automatically when you are back.', spin: true },
     unsupported: { head: 'This computer cannot play the video', body: 'Its graphics driver has no H.264 decoder. Voice still works. Update the graphics driver, or ask for a window share at lower quality.', spin: false },

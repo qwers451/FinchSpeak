@@ -397,7 +397,7 @@ it('FS-037 subscribes with a ready receiver and decodes an immediate first IDR',
   expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
 });
 
-it('presents a burst of three 60 FPS pictures on three refreshes', async () => {
+it.each([3, 8])('presents the latest three pictures of a %i-frame burst and resumes after idle', async count => {
   vi.useFakeTimers();
   const painted: number[] = [];
   const drawImage = (frame: VideoFrame) => painted.push(frame.timestamp);
@@ -421,11 +421,18 @@ it('presents a burst of three 60 FPS pictures on three refreshes', async () => {
   await watchShare('carol', 5);
   await vi.advanceTimersByTimeAsync(0);
   const [, args] = core.invoke.mock.calls[0] as unknown as [string, { onFrame: { onmessage(data: ArrayBuffer): void } }];
-  for (let i = 0; i < 3; i++) args.onFrame.onmessage(new Uint8Array([Number(i === 0), 42]).buffer);
+  for (let i = 0; i < count; i++) args.onFrame.onmessage(new Uint8Array([Number(i === 0), 42]).buffer);
   await vi.advanceTimersByTimeAsync(18);
-  expect(painted).toEqual([16667]);
+  expect(painted).toEqual([(count - 2) * 16667]);
   await vi.advanceTimersByTimeAsync(50);
-  expect(painted).toEqual([16667, 33334, 50001]);
+  expect(painted).toEqual([count - 2, count - 1, count].map(n => n * 16667));
+  await vi.advanceTimersByTimeAsync(2100);
+  expect(document.body.textContent).toContain('Catching up');
+  expect(document.body.textContent).not.toContain('packets were lost');
+  args.onFrame.onmessage(new Uint8Array([0, 42]).buffer);
+  await vi.advanceTimersByTimeAsync(550);
+  expect(painted.at(-1)).toBe((count + 1) * 16667);
+  expect(document.body.textContent).not.toContain('Catching up');
 });
 
 it('decodes an entire recovery burst but paints only its newest picture on the next refresh', async () => {

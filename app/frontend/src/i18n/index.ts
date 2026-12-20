@@ -249,7 +249,7 @@ export const ru: Readonly<Record<string, string>> = {
   'Show password': 'Показать пароль', 'Hide password': 'Скрыть пароль',
   'Someone': 'Кто-то', '{name} is typing…': '{name} печатает…', '{first} and {second} are typing…': '{first} и {second} печатают…', 'Several people are typing…': 'Несколько человек печатают…',
   'Waiting for the first picture…': 'Ожидаем первое изображение…', "Asking {name}'s computer for a full frame. Usually under a second.": 'Запрашиваем полный кадр у компьютера пользователя {name}. Обычно это занимает меньше секунды.',
-  'Catching up…': 'Восстанавливаем поток…', 'Some packets were lost; waiting for a clean frame.': 'Часть пакетов потерялась. Ожидаем целый кадр.',
+  'Catching up…': 'Восстанавливаем поток…', 'Waiting for the video to resume.': 'Ждём продолжения трансляции.',
   'Restoring the picture…': 'Восстанавливаем изображение…', 'A frame could not be decoded; asking for a fresh one.': 'Не удалось декодировать кадр. Запрашиваем новый.',
   'The picture resumes automatically when you are back.': 'Изображение вернётся автоматически после восстановления соединения.',
   'This computer cannot play the video': 'Этот компьютер не может воспроизвести видео',
