@@ -927,12 +927,6 @@ impl FrameSource for WgcSource {
 /// is not a failure: a Windows Graphics Capture session just stays idle until the window is restored.
 const MAX_CAPTURE_FAILURES: u32 = 900;
 
-/// Whether a picture that arrives after `paused` without any new frame starts a fresh stream: viewers
-/// then need a key frame to decode it.
-pub fn resumed_after_pause(paused: Duration) -> bool {
-    paused >= Duration::from_secs(1)
-}
-
 // Time spent inside an encoder (especially FFmpeg startup) is not capture idle time.
 struct CaptureClock(Instant);
 
@@ -942,8 +936,9 @@ impl CaptureClock {
     }
 
     fn needs_restart(&self, now: Instant, fresh: bool, requested: bool) -> bool {
-        let idle = now.duration_since(self.0);
-        (fresh && resumed_after_pause(idle)) || (requested && idle >= Duration::from_millis(120))
+        // Still pictures retain their reference chain. A joining viewer on an idle
+        // source cannot wait many seconds for the periodic IDR at one frame/s.
+        requested && !fresh && now.duration_since(self.0) >= Duration::from_millis(120)
     }
 }
 
@@ -1092,7 +1087,7 @@ impl ScreenSharer {
                     let mut next = Instant::now();
                     let mut last_frame: Option<RawFrame> = None;
                     let mut last_sent = Instant::now();
-                    // When the picture last changed: a new one after a pause starts with a key frame.
+                    // Distinguish a viewer joining a still share from a moving stream.
                     let mut capture_clock = CaptureClock(Instant::now());
                     let mut stats = StatsWindow::default();
                     let mut stats_since = Instant::now();
@@ -1559,13 +1554,6 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_after_a_pause_of_a_second_asks_for_a_key_frame() {
-        assert!(!resumed_after_pause(Duration::from_millis(33)));
-        assert!(!resumed_after_pause(Duration::from_millis(999)));
-        assert!(resumed_after_pause(Duration::from_secs(1)));
-    }
-
-    #[test]
     fn skip_pressure_and_very_slow_encoding_lower_resolution_but_idle_does_not() {
         let span = Duration::from_secs(3);
         for (attempts, skipped, cost) in [(213, 200, 2000), (3, 0, 3300)] {
@@ -1580,6 +1568,15 @@ mod tests {
     }
 
     #[test]
+    fn static_capture_resumes_on_the_existing_encoder() {
+        let done = Instant::now();
+        let clock = CaptureClock(done);
+        for delay in [1950, 2950] {
+            assert!(!clock.needs_restart(done + Duration::from_millis(delay), true, false));
+        }
+    }
+
+    #[test]
     fn a_slow_first_idr_does_not_make_an_active_capture_idle() {
         let start = Instant::now();
         let done = start + Duration::from_millis(650);
@@ -1589,7 +1586,7 @@ mod tests {
         assert!(clock.needs_restart(done + Duration::from_millis(150), false, true));
         // Re-sending a still image must not count as new capture activity.
         clock.finish(false, done + Duration::from_millis(900));
-        assert!(clock.needs_restart(done + Duration::from_millis(1100), true, false));
+        assert!(clock.needs_restart(done + Duration::from_millis(1100), false, true));
     }
 
     #[test]
