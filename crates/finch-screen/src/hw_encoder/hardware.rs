@@ -209,10 +209,10 @@ impl Worker {
             &rate,
             "-bufsize",
             &buffer,
-            // An active stream should recover within a quarter second without
-            // tearing down the device and blocking the next picture on startup.
+            // Bound recovery after an unrecoverable delta to ten frames at
+            // 60 Hz, retaining the existing cadence at 30 Hz and below.
             "-g",
-            &config.fps.clamp(4, 60).div_ceil(4).to_string(),
+            &config.fps.clamp(4, 60).div_ceil(4).min(10).to_string(),
         ]);
         match codec {
             "h264_nvenc" => cmd.args([
@@ -397,10 +397,11 @@ mod tests {
             worker.input.send(pixels.into()).unwrap();
             let packet = worker.output.recv_timeout(Duration::from_secs(2)).unwrap();
             if keyframe(&packet) == Some(true) {
+                assert!(frame <= sizes.len() as u32 * 10, "late recovery IDR at frame {frame}");
                 sizes.push(packet.len());
             }
         }
-        assert!(sizes.len() >= 4 && sizes.iter().all(|&size| size < 100_000), "{sizes:?}");
+        assert!(sizes.len() >= 5 && sizes.iter().all(|&size| size < 100_000), "{sizes:?}");
     }
 
     #[test]

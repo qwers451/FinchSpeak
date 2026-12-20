@@ -226,6 +226,26 @@ fn viewer_notices_a_missing_frame_and_waits_for_a_new_keyframe() {
 }
 
 #[test]
+fn two_lost_fragments_never_release_dependent_frames_before_recovery() {
+    let mut viewer = ScreenViewer::new();
+    let now = Instant::now();
+    viewer.on_keyframe(&key_header(10), payload(), now);
+    let last = MediaHeader::new_video_delta(CHANNEL, SENDER, 13, 0, 11, 2, 3, false);
+    let parity = MediaHeader::new_video_delta(CHANNEL, SENDER, 14, 0, 11, 255, 3, false);
+    let repair = Bytes::from_static(b"F1\x00\x03\x01\x02\x03");
+    assert!(viewer.on_delta_fragment(&last, payload(), now).is_empty());
+    assert!(viewer.on_delta_fragment(&parity, repair, now).is_empty());
+    for id in 12..20 {
+        assert!(viewer.on_delta_fragment(&delta_header(id), payload(), now).is_empty());
+    }
+    let recovered = viewer.on_keyframe(&key_header(20), payload(), now + Duration::from_millis(167));
+    assert_eq!(recovered.len(), 1);
+    assert!(recovered[0].is_keyframe);
+    assert!(viewer.on_delta_fragment(&delta_header(11), payload(), now).is_empty());
+    assert_eq!(viewer.on_delta_fragment(&delta_header(21), payload(), now).len(), 1);
+}
+
+#[test]
 fn viewer_notices_a_frame_that_never_completed() {
     let mut v = ScreenViewer::new();
     let t0 = Instant::now();
