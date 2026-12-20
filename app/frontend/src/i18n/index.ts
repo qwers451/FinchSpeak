@@ -229,7 +229,7 @@ export const ru: Readonly<Record<string, string>> = {
   'Only this window is visible.': 'Зрители увидят только это окно.',
   'Fullscreen game': 'Полноэкранная игра',
   'Entire display': 'Весь монитор',
-  'Shares the entire display, including notifications, while the game is active. Pauses on Alt+Tab.': 'Пока игра активна, зрители видят весь монитор, включая уведомления. При Alt+Tab показ приостанавливается.',
+  'Shares the entire display, including notifications, while the game is active. Alt+Tab pauses the picture. Shared audio stays on.': 'Пока игра активна, зрители видят весь монитор, включая уведомления. При Alt+Tab изображение замирает. Если передача звука включена, зрители по-прежнему его слышат.',
   'Server activity': 'Статистика сервера', 'Activity period': 'Период статистики',
   '7 days': '7 дней', '30 days': '30 дней', 'All time': 'За всё время',
   'Time online': 'Время онлайн', 'Time in voice': 'Время в голосе',

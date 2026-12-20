@@ -245,7 +245,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
           <div class="setrow">
             <div class="col grow">
               <strong class="fs13">{t('Fullscreen game')}</strong>
-              <span class="t2 fs12">{t('Shares the entire display, including notifications, while the game is active. Pauses on Alt+Tab.')}</span>
+              <span class="t2 fs12">{t('Shares the entire display, including notifications, while the game is active. Alt+Tab pauses the picture. Shared audio stays on.')}</span>
             </div>
             <Toggle label={t('Fullscreen game')} checked={game()} onChange={setGame} />
           </div>

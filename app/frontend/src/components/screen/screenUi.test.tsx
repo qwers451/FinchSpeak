@@ -84,6 +84,7 @@ it('requires explicit display consent per game window and resets it on a tab cha
   expect(game().getAttribute('aria-checked')).toBe('false');
   game().click();
   expect(document.body.textContent).toContain('including notifications');
+  expect(document.body.textContent).toContain('Shared audio stays on');
   button('Screens').click();
   pick();
   expect(game().getAttribute('aria-checked')).toBe('false');
