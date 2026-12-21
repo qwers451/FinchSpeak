@@ -177,6 +177,8 @@ pub struct AppState {
     pub is_deafened: Arc<AtomicBool>,
     pub mixer: Arc<Mutex<AudioMixer>>,
     pub music: Arc<crate::music::MusicPlayer>,
+    /// Plays the clips of "Guess the melody"; separate, so the room's own track keeps its place.
+    pub melody: Arc<crate::music::MusicPlayer>,
     pub ping_rtt_ms: Arc<AtomicU64>,
     pub audio_diagnostics: Arc<crate::audio_diagnostics::AudioDiagnostics>,
     /// Serialize explicit room changes with automatic reconnect membership restoration.
@@ -250,6 +252,12 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// Both players follow the voice room I am in.
+    pub fn set_music_room(&self, room: Option<uuid::Uuid>) {
+        self.music.set_room(room);
+        self.melody.set_room(room);
+    }
+
     pub(crate) fn reserve_screen_share(&self) -> Result<ScreenShareReservation, String> {
         let generation = self.begin_screen_share()?;
         Ok(ScreenShareReservation { state: self.clone(), generation, committed: false })
@@ -348,6 +356,7 @@ impl AppState {
             audio_engine: Arc::new(Mutex::new(crate::audio_engine::AudioEngine::new())),
             audio_devices: Arc::new(std::sync::RwLock::new(AudioDeviceSelection::default())),
             music: Arc::new(crate::music::MusicPlayer::default()),
+            melody: Arc::new(crate::music::MusicPlayer::default()),
             ping_rtt_ms: Arc::new(AtomicU64::new(0)),
             voice_settings: Arc::new(VoiceSettings::default()),
             pending_update: Arc::new(tokio::sync::Mutex::new(None)),

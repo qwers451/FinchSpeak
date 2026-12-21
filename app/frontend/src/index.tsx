@@ -13,6 +13,7 @@ import './styles/music.css';
 import './styles/roomTools.css';
 import './styles/soundboard.css';
 import './styles/voiceNote.css';
+import './styles/activities.css';
 
 const root = document.getElementById('root');
 

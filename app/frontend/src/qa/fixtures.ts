@@ -1,4 +1,4 @@
-import type { Channel, Message, MusicQueueEntry, MusicTrack, SoundInfo, User, VoiceParticipant } from '../types';
+import type { Channel, ChessState, MelodyState, Message, RoomActivityState, MusicQueueEntry, MusicTrack, SoundInfo, User, VoiceParticipant } from '../types';
 
 // Fixture data for the visual audit (dev only). Long names are on purpose: they are what overflows.
 
@@ -78,3 +78,31 @@ export const queueEntries = (count: number): MusicQueueEntry[] => Array.from({ l
 export const sounds: SoundInfo[] = Array.from({ length: 24 }, (_, i) => ({
   id: `s-${i}`, name: i % 5 === 0 ? 'Очень длинное название звука для проверки' : `Звук ${i + 1}`, emoji: i % 2 ? '🔔' : null, uploader_id: users[i % 3].id, duration_ms: 2000,
 }));
+
+const chess: ChessState = {
+  white: 'u-00', black: 'u-07', fen: 'r1bqkbnr/pPpp1ppp/2n5/4p3/2B1P3/5N2/P1PP1PPP/RNBQK2R w KQkq - 0 5', turn: 'white', check: false,
+  legal: ['b7a8q', 'b7a8r', 'b7a8b', 'b7a8n', 'b7b8q', 'f3e5', 'f3g5', 'f3d4', 'f3h4', 'f3g1', 'c4f7', 'c4b5', 'c4d5', 'e1g1', 'd2d4'],
+  moves: ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'b5', 'Bxb5', 'Nf6'], last: 'b8c6', draw_offer: null, result: null,
+};
+const melody: MelodyState = {
+  phase: 'playing', round: 2, rounds: 5, options: [LONG_TITLE, 'Группа — Трек 2', 'Исполнитель — Трек 3', 'Трек 4'], correct: null, ends_at_server_ms: Date.now() + 14_000, phase_ms: 20_000,
+  scores: [{ user_id: 'u-07', points: 187, answered: true, option: null }, { user_id: 'u-00', points: 100, answered: false, option: null }, { user_id: 'u-02', points: 0, answered: false, option: null }],
+};
+
+/** `picker`, `chess`, `chess-end`, `wheel`, `wheel-24`, `wheel-spin`, `wheel-end`, `melody`, `melody-reveal` or `melody-lobby`. */
+export function activity(name: string): RoomActivityState | null {
+  const wrap = (state: RoomActivityState['activity']): RoomActivityState => ({ activity_id: 'a-1', started_by: 'u-01', activity: state });
+  const options = ['Пицца', 'Суши', 'Очень длинный вариант для проверки', 'Шаурма', 'Борщ'];
+  switch (name) {
+    case 'chess': return wrap({ kind: 'chess', ...chess });
+    case 'chess-end': return wrap({ kind: 'chess', ...chess, white: 'u-07', black: 'u-00', legal: [], result: { winner: 'white', reason: 'checkmate' } });
+    case 'wheel': return wrap({ kind: 'wheel', options, spin: null });
+    case 'wheel-24': return wrap({ kind: 'wheel', options: Array.from({ length: 24 }, (_, i) => `Вариант номер ${i + 1}`), spin: null });
+    case 'wheel-spin': return wrap({ kind: 'wheel', options, spin: { spin_id: 's', index: 0, by: 'u-00', at_server_ms: Date.now(), duration_ms: 5000 } });
+    case 'wheel-end': return wrap({ kind: 'wheel', options, spin: { spin_id: 's', index: 2, by: 'u-00', at_server_ms: Date.now() - 10_000, duration_ms: 5000 } });
+    case 'melody': return wrap({ kind: 'melody', ...melody });
+    case 'melody-reveal': return wrap({ kind: 'melody', ...melody, phase: 'reveal', correct: 1, scores: melody.scores.map((score, i) => ({ ...score, option: [1, 0, null][i] })) });
+    case 'melody-lobby': return wrap({ kind: 'melody', ...melody, phase: 'lobby', round: 0, options: [], scores: [] });
+    default: return null;
+  }
+}

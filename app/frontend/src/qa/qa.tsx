@@ -6,6 +6,9 @@ import { setConnectionStatus, setKnownUsers, setLocalPeerId, setServerFeatures }
 import { setActiveVoiceChannel, setVoiceParticipants } from '../stores/voiceStore';
 import { applyMusicState, setMusicPanelOpen } from '../stores/musicStore';
 import { setSoundboardOpen } from '../stores/soundboardStore';
+import { applyRoomActivity, setActivityPanelOpen } from '../stores/roomActivityStore';
+import { receiveRing, ringChanged } from '../stores/ringStore';
+import { RingCards } from '../components/voice/RingCards';
 import { setNestView } from '../stores/nestView';
 import { setProfileOpen } from '../stores/profileState';
 import { setAdminOpen } from '../stores/adminStore';
@@ -23,16 +26,16 @@ import { IconSprite, Titlebar, ToastHost } from '../ui';
 import { Show } from 'solid-js';
 import * as fx from './fixtures';
 
-/** Dev-only entry (`?qa=<screen>&theme=&lang=&size=`): the real components with fixture state, no server. Not in the production bundle. */
+/** Dev-only entry (`?qa=<screen>&theme=&lang=&size=&motion=on`): the real components with fixture state, no server. Not in the production bundle. */
 
 const qaApi = api as unknown as Record<string, unknown>;
-const isVoice = (screen: string) => /^(voice|music|sound|ctx|nest)/.test(screen);
+const isVoice = (screen: string) => /^(voice|music|sound|ctx|nest|activity|ring)/.test(screen);
 
 function setup(screen: string) {
   setCurrentUser(fx.users[0]);
   setKnownUsers(fx.users);
   setChannels(fx.channels);
-  setServerFeatures(['music', 'soundboard', 'flock']);
+  setServerFeatures(['music', 'soundboard', 'flock', 'ring', 'room-activities']);
   setConnectionStatus('connected');
   setLocalPeerId(1);
 
@@ -66,6 +69,14 @@ function setup(screen: string) {
     setMusicPanelOpen(true);
   } else if (isVoice(screen)) {
     applyMusicState({ channel_id: 'v-1', server_ms: 1000, state: { queue: [], playing: { entry: fx.queueEntries(1)[0], position_ms: 30_000, at_server_ms: 1000, paused: false } } });
+  }
+  if (screen.startsWith('activity')) {
+    applyRoomActivity({ channel_id: 'v-1', server_ms: Date.now(), state: fx.activity(screen.slice('activity-'.length)) });
+    setActivityPanelOpen(true);
+  }
+  if (screen === 'ring') {
+    receiveRing({ ring_id: 'r-1', from_user_id: fx.users[7].id, from_name: fx.users[7].display_name, channel_id: 'v-2', ringtone: 'finch' });
+    ringChanged({ ring_id: 'r-2', user_id: fx.users[4].id, status: 'ringing' });
   }
   if (screen === 'soundboard') setSoundboardOpen(true);
   if (screen === 'nest') setNestView(true);
@@ -116,6 +127,7 @@ function QaShell(props: { screen: string }) {
       <AdminModal />
       <SettingsModal />
       <RoomToolWindows />
+      <RingCards />
       <ToastHost />
       <ContextMenuHost />
     </div>
@@ -129,7 +141,7 @@ export function mountQa(root: HTMLElement) {
     theme: (params.get('theme') ?? 'claude') as 'claude',
     language: params.get('lang') === 'en' ? 'en' : 'ru',
     textSize: (params.get('size') ?? 'medium') as 'medium',
-    reduceMotion: true,
+    reduceMotion: params.get('motion') !== 'on',
   });
   setup(screen);
   render(() => <QaShell screen={screen} />, root);

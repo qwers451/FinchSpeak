@@ -26,6 +26,9 @@ import { paletteFromImage, type ThemeColors } from '../../stores/themeColors';
 import { encodeJoinSound } from '../../stores/joinSoundEncode';
 import { invalidateJoinSound, previewJoinSound } from '../../stores/joinSound';
 import { playTone } from '../../stores/tones';
+import { previewRingtone, ringAvailable } from '../../stores/ringStore';
+import { RINGTONE_IDS, RINGTONE_NAMES } from '../../stores/ringtones';
+import { boardSounds, loadBoard, soundboardAvailable } from '../../stores/soundboardStore';
 import { Select } from '../../ui/Select';
 
 export const APP_VERSION = '0.1.0';
@@ -244,6 +247,29 @@ function JoinSoundRow() {
   );
 }
 
+/** The melody people hear when I ring them: birdsong made in code, or any sound of the server's soundboard. */
+function RingtoneRow() {
+  onMount(() => { if (soundboardAvailable()) void loadBoard(); });
+  const chosen = () => prefs().notifications.ringtone;
+  const options = () => {
+    const list = [
+      ...RINGTONE_IDS.map((id) => ({ value: id as string, label: t(RINGTONE_NAMES[id]) })),
+      ...boardSounds().map((sound) => ({ value: `sound:${sound.id}`, label: `${sound.emoji?.trim() || '♪'} ${sound.name}` })),
+    ];
+    // Its sound may be deleted or belong to another server; the choice still shows as what it is.
+    return list.some((option) => option.value === chosen()) ? list : [...list, { value: chosen(), label: t('A soundboard sound') }];
+  };
+  return (
+    <div class="setrow">
+      <div class="col grow"><strong class="fs13">{t('Ringtone of my calls')}</strong><span class="t3 fs12">{t('The person you ring hears it. Sounds from the soundboard work too.')}</span></div>
+      <div class="row g8">
+        <div class="field-narrow"><Select label={t('Ringtone of my calls')} value={chosen()} options={options()} onChange={(v) => updateNotifications({ ringtone: v })} /></div>
+        <Button size="sm" variant="secondary" icon="play" onClick={() => previewRingtone(chosen())}>{t('Listen')}</Button>
+      </div>
+    </div>
+  );
+}
+
 function NotificationsPage() {
   const n = () => prefs().notifications;
   const textChannels = () => channels().filter((channel) => channel.channel_type === 'text');
@@ -268,6 +294,10 @@ function NotificationsPage() {
         <div class="field-slider"><Slider label={t('Sound volume')} min={0} max={1} step={0.05} value={n().soundVolume} onChange={(v) => updateNotifications({ soundVolume: v })} /></div>
       </div>
       <JoinSoundRow />
+      <Show when={ringAvailable()}>
+        <RingtoneRow />
+        <Row title={t('Call sounds')} hint={t('The melody when someone rings you and the tone while you ring someone.')} control={<Toggle label={t('Call sounds')} checked={n().ringSounds} onChange={(v) => updateNotifications({ ringSounds: v })} />} />
+      </Show>
       <Row title={t('Sounds for voice actions')} hint={t('Joining and leaving, microphone and sound on or off, push-to-talk.')} control={<Toggle label={t('Sounds for voice actions')} checked={n().voiceSounds} onChange={(v) => updateNotifications({ voiceSounds: v })} />} />
       <Row title={t('Flash the taskbar')} hint={t('While the window is in the background.')} control={<Toggle label={t('Flash the taskbar')} checked={n().flash} onChange={(v) => updateNotifications({ flash: v })} />} />
       <span class="field-label gap-top-16">{t('Muted channels')}</span>

@@ -69,7 +69,8 @@ export function canRemove(sound: SoundInfo): boolean {
 // Decoded sounds, kept until they are removed or the app restarts.
 const buffers = new Map<string, Promise<AudioBuffer | null>>();
 
-function bufferOf(soundId: string): Promise<AudioBuffer | null> {
+/** The decoded sound, or null when it is gone or cannot be played. */
+export function boardSoundBuffer(soundId: string): Promise<AudioBuffer | null> {
   const known = buffers.get(soundId);
   if (known) return known;
   const loading = (async () => {
@@ -94,7 +95,7 @@ export function volumeGain(fraction: number): number {
 }
 
 async function playCached(soundId: string, volume: number): Promise<void> {
-  const buffer = await bufferOf(soundId);
+  const buffer = await boardSoundBuffer(soundId);
   const context = audioContext();
   if (!buffer || !context) return;
   try {

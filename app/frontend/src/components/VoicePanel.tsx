@@ -1,11 +1,14 @@
 import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
 import { endedShare, watching } from '../stores/screenStore';
-import { localPeerId, serverFeatures } from '../stores/sessionStore';
+import { localPeerId, onlineUsers, serverFeatures } from '../stores/sessionStore';
 import { activeVoiceChannel, pingRtt, speakingPeers, voiceParticipants } from '../stores/voiceStore';
 import { Avatar, Button, Icon } from '../ui';
 import { animateLayout, createPresence, MOTION, prefersReducedMotion } from '../ui/motion';
 import { channels } from '../stores/chatStore';
 import { callFlock } from '../stores/flockStore';
+import { ringAvailable, ringUser } from '../stores/ringStore';
+import { ACTIVITY_NAMES, isMyChessTurn, roomActivity, setActivityPanelOpen } from '../stores/roomActivityStore';
+import { currentUser } from '../stores/authStore';
 import { openContextMenu, type MenuItem } from '../ui/ContextMenu';
 import { formatClock } from './music/MusicPanel';
 import { musicAvailable, musicPosition, musicState, setMusicPanelOpen } from '../stores/musicStore';
@@ -49,6 +52,12 @@ export function VoicePanel() {
     kind: 'item', label: room.name, icon: 'vol', onSelect: () => void callFlock(room),
   })));
 
+  /** Online people who are not here yet: whom I can ring. */
+  const absent = () => onlineUsers().filter((user) => user.id !== currentUser()?.id && !voiceParticipants().some((person) => person.user_id === user.id));
+  const openRingMenu = (anchor: HTMLElement) => openContextMenu(anchor, absent().map((user): MenuItem => ({
+    kind: 'item', label: user.display_name || user.username, icon: 'bell', onSelect: () => void ringUser(user.id),
+  })));
+
   return (
     <main class="main voice-room">
       <div class="room-column">
@@ -57,6 +66,9 @@ export function VoicePanel() {
         <h3 class="room-title" title={activeVoiceChannel()?.name}>{activeVoiceChannel()?.name ?? t('Voice room')}</h3>
         <span class="tag violet">{t('{count} in room', { count: voiceParticipants().length })}</span>
         <span class="grow" />
+        <Show when={ringAvailable()}>
+          <Button size="sm" variant="ghost" iconOnly icon="bell" label={t('Call someone')} title={t('Call someone')} disabled={absent().length === 0} onClick={(event) => openRingMenu(event.currentTarget)} />
+        </Show>
         <Show when={serverFeatures().includes('flock')}>
           <Button size="sm" variant="ghost" icon="vol" disabled={otherRooms().length === 0} onClick={(event) => openFlockMenu(event.currentTarget)}>
             {t('Call everyone along')}
@@ -68,6 +80,14 @@ export function VoicePanel() {
               <Icon name="music" size="sm" />
               <span class="trunc">{now().entry.track.title}</span>
               <span class="t3 fs12 music-clock">{formatClock(musicPosition())}</span>
+            </button>
+          )}
+        </Show>
+        <Show when={roomActivity()}>
+          {(running) => (
+            <button type="button" class="music-now-chip" title={t(ACTIVITY_NAMES[running().activity.kind])} aria-label={t(ACTIVITY_NAMES[running().activity.kind])} onClick={() => setActivityPanelOpen(true)}>
+              <Icon name="gamepad" size="sm" />
+              <Show when={isMyChessTurn()}><span class="trunc">{t('Your move')}</span></Show>
             </button>
           )}
         </Show>

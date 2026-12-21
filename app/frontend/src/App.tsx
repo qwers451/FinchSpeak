@@ -22,6 +22,7 @@ import { Overlays, SessionEndedScreen } from './components/overlays/Overlays';
 import { sessionEnded } from './stores/sessionEnd';
 import { ContextMenuHost } from './ui/ContextMenu';
 import { FlockCallCards } from './components/voice/FlockCallCard';
+import { RingCards } from './components/voice/RingCards';
 import { IconSprite, Titlebar, ToastHost } from './ui';
 import { AdminModal } from './components/admin/AdminModal';
 import { SettingsModal } from './components/settings/SettingsModal';
@@ -117,6 +118,7 @@ export function App() {
       <RoomToolWindows />
       <ToastHost />
       <FlockCallCards />
+      <RingCards />
       <ContextMenuHost />
     </div>
   );

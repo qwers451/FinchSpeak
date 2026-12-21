@@ -283,6 +283,22 @@ impl MusicService {
         Ok(())
     }
 
+    /// "Guess the melody" begins: the room's own music waits. Anybody can resume it afterwards.
+    pub async fn pause_for_activity(self: &Arc<Self>, sessions: &SessionManager, short: u32) {
+        let _catalogue = self.catalogue.lock().await;
+        let paused = sessions.voice_rooms.get_mut(&short).is_some_and(|mut room| {
+            let playing = room.music.state.playing.as_ref().is_some_and(|playing| !playing.paused);
+            playing
+                && room
+                    .music
+                    .apply(MusicCommand::Pause, Uuid::nil(), false, None, self.config.max_queue, now_ms())
+                    .is_ok()
+        });
+        if paused {
+            self.publish(sessions, short);
+        }
+    }
+
     pub fn send_state(&self, sessions: &SessionManager, peer: u32) {
         if !self.config.enabled {
             return;

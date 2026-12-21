@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::activities::{ActivityCommand, RingStatus, RoomActivityState};
 use crate::models::{
     AttachmentInfo, Channel, ChannelMapping, HistoryMessage, MusicRoomState, ReplyRef, ServerState, ShareEndReason, UserStatus, VideoCodec,
 };
@@ -61,6 +62,29 @@ pub enum ClientMessage {
     /// Call one person (online, not in my room) to my voice room.
     CallUser {
         user_id: Uuid,
+    },
+
+    /// Ring one person: they hear `ringtone` (a built-in melody or `sound:<soundboard id>`) until they answer.
+    RingUser {
+        user_id: Uuid,
+        #[serde(default)]
+        ringtone: String,
+    },
+
+    /// Hang up a call I started.
+    CancelRing {
+        ring_id: Uuid,
+    },
+
+    /// Answer or decline a call to me. Joining the caller's room also answers it.
+    AnswerRing {
+        ring_id: Uuid,
+        accept: bool,
+    },
+
+    /// Start, play or close the activity of my voice room.
+    RoomActivityCommand {
+        command: ActivityCommand,
     },
 
     /// Play a soundboard sound for everybody in my voice room (each client plays it from its own cache).
@@ -275,6 +299,30 @@ pub enum ServerMessage {
         channel_id: Uuid,
     },
 
+    /// Someone is ringing you; the matching [`ServerMessage::RingChanged`] ends it.
+    IncomingRing {
+        ring_id: Uuid,
+        from_user_id: Uuid,
+        from_name: String,
+        channel_id: Uuid,
+        ringtone: String,
+    },
+
+    /// A call changed state. Sent to the caller and, for the final states, to the person called.
+    RingChanged {
+        ring_id: Uuid,
+        /// The person called.
+        user_id: Uuid,
+        status: RingStatus,
+    },
+
+    /// The activity of the voice room I am in (`None`: there is none).
+    RoomActivityChanged {
+        channel_id: Uuid,
+        state: Option<RoomActivityState>,
+        server_ms: u64,
+    },
+
     /// A soundboard sound was played in a voice room (sent to everybody in it, the player included).
     SoundPlayed {
         sound_id: Uuid,
@@ -358,6 +406,7 @@ impl ServerMessage {
         match self {
             Self::ActivityChanged { .. } | Self::MusicState { .. } => crate::CLIENT_LEVEL_1_5,
             Self::FlockCall { .. } | Self::SoundPlayed { .. } => crate::CLIENT_LEVEL_1_7,
+            Self::IncomingRing { .. } | Self::RingChanged { .. } | Self::RoomActivityChanged { .. } => crate::CLIENT_LEVEL_1_8,
             _ => 0,
         }
     }

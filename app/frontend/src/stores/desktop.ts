@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createRoot, createSignal, onCleanup, untrack, type Accessor } from 'solid-js';
 import { listen } from '@tauri-apps/api/event';
 import { api } from '../services/api';
-import type { FlockCall, Message, NoticeActivation } from '../types';
+import type { FlockCall, IncomingRing, Message, NoticeActivation } from '../types';
 import { currentUser } from './authStore';
 import { activeChannel, channels, selectChannel } from './chatStore';
 import { myStatus } from './sessionStore';
@@ -9,6 +9,7 @@ import { unread } from './activityStore';
 import { isChannelMuted, prefs } from './settingsStore';
 import { isSharing } from './screenState';
 import { acceptCall, dismissCall, flyToRoom, pendingCallTo } from './flockStore';
+import { answerRing, incomingRing } from './ringStore';
 import { activeVoiceChannel, allVoiceParticipants, isDeafened, isLocalSpeaking, isMuted } from './voiceStore';
 import { t } from '../i18n';
 import { playTone } from './tones';
@@ -153,6 +154,24 @@ export function reactToFlockCall(call: FlockCall, focused = document.hasFocus())
   });
 }
 
+/** Someone rings me while the window is in the background: the notification answers or declines the call. */
+export function reactToRing(ring: IncomingRing, focused = document.hasFocus()) {
+  if (focused || isDoNotDisturb()) return;
+  void showNotice({
+    title: t('{name} is calling you', { name: ring.from_name }),
+    body: channels().find((channel) => channel.id === ring.channel_id)?.name ?? '',
+    avatarUserId: ring.from_user_id,
+    target: { kind: 'voice_room', id: ring.channel_id },
+    actions: [{ id: 'fly', label: t('Answer') }, { id: 'stay', label: t('Decline') }],
+  });
+  if (prefs().notifications.flash) void flashTaskbar();
+}
+
+export function reactToMissedRing(name: string, focused = document.hasFocus()) {
+  if (focused || isDoNotDisturb()) return;
+  void showNotice({ title: t('Missed call from {name}', { name }), body: '', target: { kind: 'none' } });
+}
+
 /** A click on a notification: open its channel or room; a button answers the call to that room. */
 export function handleNoticeActivated({ target, action }: NoticeActivation) {
   if (target.kind === 'channel' && target.id) {
@@ -161,6 +180,11 @@ export function handleNoticeActivated({ target, action }: NoticeActivation) {
     return;
   }
   if (target.kind !== 'voice_room' || !target.id) return;
+  if (incomingRing()?.channel_id === target.id) {
+    // A plain click only brings the window up; the call waits on its card.
+    if (action) void answerRing(action === 'fly');
+    return;
+  }
   const pending = pendingCallTo(target.id);
   if (action === 'fly') {
     if (pending) void acceptCall(pending.id);

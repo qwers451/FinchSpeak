@@ -12,12 +12,14 @@ use uuid::Uuid;
 
 use finch_protocol::codec::{decode_message, encode_message};
 use finch_protocol::media::{MediaHeader, MAX_KEYFRAME_BYTES, MEDIA_HEADER_SIZE};
+use finch_protocol::activities::RingStatus;
 use finch_protocol::messages::{ClientMessage, ServerMessage};
 use finch_protocol::models::{
     AttachmentInfo, ChannelMapping, ShareEndReason, UserStatus,
 };
 
 use crate::api::auth::check_active_jwt;
+use crate::error::ServerError;
 use crate::health::TRAFFIC;
 use crate::session::{ClientSession, SessionManager};
 use crate::sfu::SfuRouter;
@@ -571,6 +573,20 @@ async fn reject_message(
 /// Both kinds of flock call share one budget: one call per person per 10 seconds.
 const FLOCK_CALL_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Tell the sender why a command was refused.
+fn report(sessions: &SessionManager, peer_id: u32, result: std::result::Result<(), ServerError>) {
+    if let Err(error) = result {
+        let code = match error {
+            ServerError::Forbidden => 403,
+            ServerError::Unauthorized => 401,
+            ServerError::NotFound(_) => 404,
+            ServerError::TooManyRequests(_) => 429,
+            _ => 400,
+        };
+        refuse_call(sessions, peer_id, code, error.to_string());
+    }
+}
+
 fn refuse_call(sessions: &SessionManager, peer_id: u32, code: u16, message: impl Into<String>) {
     sessions.send_control_to_peer(peer_id, &ServerMessage::Error { code, message: message.into() });
 }
@@ -721,18 +737,9 @@ async fn handle_client_message(
         ClientMessage::MusicCommand { command } => {
             let result = match sessions.music.get() {
                 Some(music) => music.command(sessions, peer_id, command).await,
-                None => Err(crate::error::ServerError::NotFound("Music is unavailable".into())),
+                None => Err(ServerError::NotFound("Music is unavailable".into())),
             };
-            if let Err(error) = result {
-                let code = match error {
-                    crate::error::ServerError::Forbidden => 403,
-                    crate::error::ServerError::Unauthorized => 401,
-                    crate::error::ServerError::NotFound(_) => 404,
-                    crate::error::ServerError::TooManyRequests(_) => 429,
-                    _ => 400,
-                };
-                sessions.send_control_to_peer(peer_id, &ServerMessage::Error { code, message: error.to_string() });
-            }
+            report(sessions, peer_id, result);
         }
         ClientMessage::Ping { timestamp } => {
             // Clone the sender so no DashMap guard is held across the `.await`.
@@ -888,6 +895,7 @@ async fn handle_client_message(
                 };
                 sessions.broadcast_all(event).await;
                 if let Some(music) = sessions.music.get() { music.send_state(sessions, peer_id); }
+                crate::activities::send_state(sessions, peer_id).await;
             }
         }
 
@@ -1004,6 +1012,30 @@ async fn handle_client_message(
 
         ClientMessage::CallUser { user_id: callee } => {
             call_user(sessions, peer_id, user_id, username, callee).await;
+        }
+
+        ClientMessage::RingUser { user_id: callee, ringtone } => {
+            let do_not_disturb = sqlx::query_scalar::<_, String>("SELECT status_pref FROM users WHERE id = ?")
+                .bind(callee.to_string())
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|status| status == "dnd");
+            report(sessions, peer_id, sessions.ring_user(peer_id, user_id, username, callee, &ringtone, do_not_disturb));
+        }
+
+        ClientMessage::CancelRing { ring_id } => {
+            sessions.finish_rings(RingStatus::Cancelled, |ring| ring.id == ring_id && ring.caller == user_id);
+        }
+
+        ClientMessage::AnswerRing { ring_id, accept } => {
+            let status = if accept { RingStatus::Accepted } else { RingStatus::Declined };
+            sessions.finish_rings(status, |ring| ring.id == ring_id && ring.callee == user_id);
+        }
+
+        ClientMessage::RoomActivityCommand { command } => {
+            report(sessions, peer_id, crate::activities::command(sessions, peer_id, command).await);
         }
 
         ClientMessage::PlaySound { sound_id } => {

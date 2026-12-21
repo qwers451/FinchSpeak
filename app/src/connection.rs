@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -11,8 +12,10 @@ use finch_client_core::session::{
     connect, reconnect_with_progress, Backoff, ConnectParams, Session, SessionEvent,
 };
 use finch_client_core::screen::ScreenViewer;
+use finch_protocol::activities::{RoomActivity, RoomActivityState};
 use finch_protocol::media::{MediaHeader, MediaType, MEDIA_HEADER_SIZE};
 use finch_protocol::messages::{ClientMessage, ServerMessage};
+use finch_protocol::models::{MusicRoomState, Playing};
 use quinn::Connection;
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc;
@@ -59,7 +62,7 @@ pub async fn shutdown_session(state: &AppState) {
 async fn supersede_session(state: &AppState) -> u64 {
     state.game_activity.lock().await.disconnect();
     let _transition = state.voice_transition.lock().await;
-    state.music.set_room(None);
+    state.set_music_room(None);
     let generation = state.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
     *state.last_connect.write().await = None;
     if let Some(connection) = state.quic_connection.write().await.take() {
@@ -178,6 +181,7 @@ async fn stop_share_on_connection_loss(state: &AppState, generation: u64) -> boo
     let _transition = state.voice_transition.lock().await;
     if state.session_generation.load(Ordering::SeqCst) != generation { return false; }
     state.music.suspend();
+    state.melody.suspend();
     state.stop_screen_share();
     true
 }
@@ -225,18 +229,16 @@ async fn forward_events(
             SessionEvent::Control(ServerMessage::MusicState { channel_id, state: room_state, server_ms }) => {
                 let _transition = state.voice_transition.lock().await;
                 if state.session_generation.load(Ordering::SeqCst) != generation { return None; }
-                if let Some(api) = state.api.read().await.clone() {
-                    if let Ok(cache) = app_handle.path().app_cache_dir() {
-                        let app = app_handle.clone();
-                        let source = state.clone();
-                        state.music.receive(channel_id, room_state.clone(), server_ms, state.ping_rtt_ms.load(Ordering::Relaxed), api, cache.join("music"), std::sync::Arc::new(move |message| {
-                            if source.session_generation.load(Ordering::SeqCst) == generation {
-                                let _ = app.emit("music-error", serde_json::json!({ "message": message }));
-                            }
-                        }));
-                    }
-                }
+                play_synchronised(&state.music, state, app_handle, generation, channel_id, room_state.clone(), server_ms).await;
                 emit_control(ServerMessage::MusicState { channel_id, state: room_state, server_ms }, app_handle);
+            }
+            SessionEvent::Control(ServerMessage::RoomActivityChanged { channel_id, state: activity, server_ms }) => {
+                let _transition = state.voice_transition.lock().await;
+                if state.session_generation.load(Ordering::SeqCst) != generation { return None; }
+                let (activity, clip) = split_clip(activity);
+                let clip = MusicRoomState { queue: Vec::new(), playing: clip };
+                play_synchronised(&state.melody, state, app_handle, generation, channel_id, clip, server_ms).await;
+                let _ = app_handle.emit("room-activity", serde_json::json!({ "channel_id": channel_id, "state": activity, "server_ms": server_ms }));
             }
             SessionEvent::Control(msg) => handle_control(state, msg, |msg| emit_control(msg, app_handle)).await,
             SessionEvent::Datagram(bytes) => route_datagram(bytes, state, app_handle).await,
@@ -255,6 +257,29 @@ async fn forward_events(
         }
     }
     None
+}
+
+/// Hand a room timeline to `player`, which fetches the file and keeps in step with the server clock.
+async fn play_synchronised(player: &Arc<crate::music::MusicPlayer>, state: &AppState, app_handle: &tauri::AppHandle,
+    generation: u64, channel_id: uuid::Uuid, timeline: MusicRoomState, server_ms: u64) {
+    let Some(api) = state.api.read().await.clone() else { return };
+    let Ok(cache) = app_handle.path().app_cache_dir() else { return };
+    let app = app_handle.clone();
+    let source = state.clone();
+    player.receive(channel_id, timeline, server_ms, state.ping_rtt_ms.load(Ordering::Relaxed), api, cache.join("music"), Arc::new(move |message| {
+        if source.session_generation.load(Ordering::SeqCst) == generation {
+            let _ = app.emit("music-error", serde_json::json!({ "message": message }));
+        }
+    }));
+}
+
+/// The clip of "Guess the melody" goes to the player only: the interface never learns which track it is.
+fn split_clip(mut activity: Option<RoomActivityState>) -> (Option<RoomActivityState>, Option<Playing>) {
+    let clip = match activity.as_mut().map(|state| &mut state.activity) {
+        Some(RoomActivity::Melody(melody)) => melody.clip.take(),
+        _ => None,
+    };
+    (activity, clip)
 }
 
 /// Reconnect with backoff and rejoin the voice channel the user was in. Returns `None`
@@ -313,7 +338,7 @@ async fn restore_voice_membership(state: &AppState, session: &Session, generatio
         session.channels.iter().find(|channel| channel.short_id == short_id).map(|channel| channel.id));
     let Some(channel_id) = channel else { return false; };
     if session.control_tx.send(ClientMessage::JoinVoice { channel_id }).await.is_err() { return false; }
-    state.music.set_room(Some(channel_id));
+    state.set_music_room(Some(channel_id));
     let _ = session.control_tx.send(ClientMessage::UpdateVoiceState {
         muted: state.is_muted.load(Ordering::SeqCst),
         deafened: state.is_deafened.load(Ordering::SeqCst),
@@ -325,6 +350,14 @@ fn emit_control(msg: ServerMessage, app_handle: &tauri::AppHandle) {
     match msg {
         ServerMessage::FlockCall { from_user_id, from_name, channel_id } => {
             let _ = app_handle.emit("flock-call", serde_json::json!({ "from_user_id": from_user_id, "from_name": from_name, "channel_id": channel_id }));
+        }
+        ServerMessage::IncomingRing { ring_id, from_user_id, from_name, channel_id, ringtone } => {
+            let _ = app_handle.emit("incoming-ring", serde_json::json!({
+                "ring_id": ring_id, "from_user_id": from_user_id, "from_name": from_name, "channel_id": channel_id, "ringtone": ringtone,
+            }));
+        }
+        ServerMessage::RingChanged { ring_id, user_id, status } => {
+            let _ = app_handle.emit("ring-changed", serde_json::json!({ "ring_id": ring_id, "user_id": user_id, "status": status }));
         }
         ServerMessage::SoundPlayed { sound_id, user_id } => {
             let _ = app_handle.emit("sound-played", serde_json::json!({ "sound_id": sound_id, "user_id": user_id }));
@@ -731,6 +764,29 @@ mod tests {
         assert_eq!(video_message(true, &[]), vec![1]);
         assert_eq!(video_message(false, &[]), vec![0]);
     }
+
+    #[test]
+    fn the_interface_never_learns_which_melody_plays() {
+        let state: RoomActivityState = serde_json::from_value(serde_json::json!({
+            "activity_id": uuid::Uuid::nil(), "started_by": uuid::Uuid::nil(),
+            "activity": {
+                "kind": "melody", "phase": "playing", "round": 1, "rounds": 5, "options": ["a", "b"], "correct": null,
+                "ends_at_server_ms": 9000, "phase_ms": 20000, "scores": [],
+                "clip": {
+                    "entry": { "entry_id": uuid::Uuid::nil(), "added_by": uuid::Uuid::nil(), "track": {
+                        "id": uuid::Uuid::nil(), "uploader_id": uuid::Uuid::nil(), "title": "", "artist": null, "duration_ms": 60000,
+                        "size_bytes": 1, "format": "mp3", "temporary": false, "created_at": 0,
+                    } },
+                    "position_ms": 12000, "at_server_ms": 1000, "paused": false,
+                },
+            },
+        })).expect("a melody state");
+        let (shown, clip) = split_clip(Some(state));
+        assert_eq!(clip.expect("the player gets the clip").position_ms, 12_000);
+        assert!(matches!(shown.expect("the state stays").activity, RoomActivity::Melody(melody) if melody.clip.is_none() && melody.options.len() == 2));
+        assert_eq!(split_clip(None), (None, None));
+    }
+
     use finch_testbed::{client::TestClient, server::TestServer};
 
     #[test]

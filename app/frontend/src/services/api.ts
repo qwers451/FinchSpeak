@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { disable, enable, isEnabled } from '@tauri-apps/plugin-autostart';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { Notice, AuditEntry, DeviceSession, Role, SearchHit, ServerHealth, ServerOverview,UserStatus, AdminUser, Channel, IncomingMessage, Invite, MessageHistory, ScreenSources, User, AudioDevices, VoiceSettings, VoiceParticipant, SessionEvents, SessionSnapshot, MusicCommand, MusicEvents, MusicTrack, SoundInfo, AttachmentInfo, VoiceNote } from '../types';
+import type { Notice, AuditEntry, DeviceSession, Role, SearchHit, ServerHealth, ServerOverview,UserStatus, AdminUser, Channel, IncomingMessage, Invite, MessageHistory, ScreenSources, User, AudioDevices, VoiceSettings, VoiceParticipant, SessionEvents, SessionSnapshot, ActivityCommand, MusicCommand, MusicEvents, MusicTrack, SoundInfo, AttachmentInfo, VoiceNote } from '../types';
 
 const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -635,6 +635,19 @@ export const api = {
   },
   callUser: async (userId: string): Promise<void> => {
     if (isTauri()) return invoke('call_user', { userId });
+  },
+  /** Ring someone until they answer; `ringtone` is a built-in melody or `sound:<soundboard id>`. */
+  ringUser: async (userId: string, ringtone: string): Promise<void> => {
+    if (isTauri()) return invoke('ring_user', { userId, ringtone });
+  },
+  cancelRing: async (ringId: string): Promise<void> => {
+    if (isTauri()) return invoke('cancel_ring', { ringId });
+  },
+  answerRing: async (ringId: string, accept: boolean): Promise<void> => {
+    if (isTauri()) return invoke('answer_ring', { ringId, accept });
+  },
+  roomActivity: async (command: ActivityCommand): Promise<void> => {
+    if (isTauri()) return invoke('room_activity_command', { command });
   },
 
   // Soundboard

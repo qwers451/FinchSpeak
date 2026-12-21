@@ -2,6 +2,7 @@
 //!
 //! Exposes server components for binaries and integration tests.
 
+pub mod activities;
 pub mod api;
 pub mod audit;
 pub mod backup;
@@ -17,6 +18,7 @@ pub mod limits;
 pub mod music;
 pub mod permissions;
 pub mod quic;
+pub mod ring;
 pub mod session;
 pub mod settings;
 pub mod secret_file;

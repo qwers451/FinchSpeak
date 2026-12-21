@@ -1159,7 +1159,9 @@ fn run_worker(cmd_rx: Receiver<AudioCommand>, is_running: Arc<AtomicBool>) {
                                 mix_next_frame(&state.mixer, &mut playback_frame_48k, &mut playback_right_48k, Instant::now())
                             };
                             if !local_only {
-                                state.music.mix_frame(&mut playback_frame_48k, &mut playback_right_48k, state.is_deafened.load(Ordering::Relaxed));
+                                let deafened = state.is_deafened.load(Ordering::Relaxed);
+                                state.music.mix_frame(&mut playback_frame_48k, &mut playback_right_48k, deafened);
+                                state.melody.mix_frame(&mut playback_frame_48k, &mut playback_right_48k, deafened);
                             }
                             if let Some(test) = &mut mic_test {
                                 if let Some(recorded) = test.next_playback_frame() {

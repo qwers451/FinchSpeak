@@ -8,7 +8,7 @@ import { activeVoiceChannel, allVoiceParticipants, handlePushToTalk, toggleMute,
 import { setAppError } from './notificationStore';
 import { t } from '../i18n';
 import { classifyEnd, sessionEnded, setSessionEnded } from './sessionEnd';
-import { reactToFlockCall, reactToMessage, reactToShareStarted, reactToVoiceMovement } from './desktop';
+import { reactToFlockCall, reactToMessage, reactToMissedRing, reactToRing, reactToShareStarted, reactToVoiceMovement } from './desktop';
 import { clearJoinSounds, invalidateJoinSound } from './joinSound';
 import { clearTyping, isMentioned, noteIncoming, noteTyping, resetActivity, setUnreadFromServer } from './activityStore';
 import { handleMessageDeleted, handleMessageEdited, handleReactionChanged, renameAuthor } from './chatStore';
@@ -21,6 +21,8 @@ import { pushToast } from '../ui/toastStore';
 import { updateVoiceLevels } from './levelStore';
 import { handleFlockRefusal, receiveFlockCall } from './flockStore';
 import { handleSoundPlayed } from './soundboardStore';
+import { receiveRing, resetRings, ringChanged } from './ringStore';
+import { applyRoomActivity, resetRoomActivity } from './roomActivityStore';
 export { appError, setAppError } from './notificationStore';
 
 export const [connectionStatus, setConnectionStatus] = createSignal<'connected' | 'disconnected' | 'reconnecting' | 'failed'>('disconnected');
@@ -76,6 +78,8 @@ export function resetSessionState() {
   setIsLocalSpeaking(false);
   setPingRtt(null);
   resetScreenState();
+  resetRings();
+  resetRoomActivity();
   resetActivity();
   setAppError(null);
 }
@@ -140,6 +144,17 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
     receiveFlockCall(named);
     reactToFlockCall(named);
   },
+  'incoming-ring': (ring) => {
+    const from_name = knownUsers().find((user) => user.id === ring.from_user_id)?.display_name || ring.from_name;
+    const named = { ...ring, from_name };
+    receiveRing(named);
+    reactToRing(named);
+  },
+  'ring-changed': (change) => {
+    const missed = ringChanged(change);
+    if (missed) reactToMissedRing(missed);
+  },
+  'room-activity': (event) => applyRoomActivity(event),
   'sound-played': (event) => handleSoundPlayed(event),
   'message-edited': handleMessageEdited,
   'message-deleted': handleMessageDeleted,
@@ -225,6 +240,7 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
   },
   'join-sound-changed': ({ user_id }) => invalidateJoinSound(user_id),
   'connection-lost': (reason) => {
+    resetRings();
     restoreGameActivities();
     setServerFeatures([]);
     resetMicPreview();

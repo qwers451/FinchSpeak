@@ -27,6 +27,10 @@ export interface NotificationPrefs {
   soundVolume: number;
   /** The tone set for every feedback sound, and for the default join sound when someone has none of their own. */
   soundSet: SoundSet;
+  /** The melody other people hear when I ring them: a built-in one or `sound:<soundboard id>`. */
+  ringtone: string;
+  /** Hear a melody when someone rings me, and the tone while I ring someone. */
+  ringSounds: boolean;
   /** Flash the taskbar button while the window is in the background. */
   flash: boolean;
 }
@@ -70,7 +74,7 @@ export interface Prefs {
 export const DEFAULT_PREFS: Prefs = {
   privacy: { shareActivity: true },
   overlay: { enabled: true, opacity: 0.85, autoInGame: false, clickThrough: false },
-  notifications: { mentions: true, allMessages: false, voiceJoin: true, replies: true, flockCalls: true, screenShares: true, sounds: true, voiceSounds: true, soundVolume: 0.6, soundSet: 'birds', flash: true },
+  notifications: { mentions: true, allMessages: false, voiceJoin: true, replies: true, flockCalls: true, screenShares: true, sounds: true, voiceSounds: true, soundVolume: 0.6, soundSet: 'birds', ringtone: 'finch', ringSounds: true, flash: true },
   appearance: { theme: 'claude', brandTheme161: true, claudeDefault17: true, customColors: DEFAULT_THEME_COLORS, language: 'ru', density: 'comfortable', textSize: 'medium', reduceMotion: false, speakingStyle: 'pulse', showMembers: true },
   mutedChannels: {},
 };
@@ -125,6 +129,8 @@ export function parsePrefs(raw: string | null): Prefs {
       sounds: bool(n.sounds, d.notifications.sounds),
       voiceSounds: bool(n.voiceSounds, d.notifications.voiceSounds),
       soundVolume: volume,
+      ringtone: typeof n.ringtone === 'string' && /^[\w:-]{1,64}$/.test(n.ringtone) ? n.ringtone : d.notifications.ringtone,
+      ringSounds: bool(n.ringSounds, d.notifications.ringSounds),
       soundSet: pick(n.soundSet, ['birds', 'soft'] as const, d.notifications.soundSet),
       flash: bool(n.flash, d.notifications.flash),
     },

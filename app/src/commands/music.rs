@@ -147,6 +147,7 @@ pub async fn music_command(command: MusicCommand, state: State<'_, AppState>) ->
 #[tauri::command]
 pub fn music_set_volume(volume: f32, state: State<'_, AppState>) {
     state.music.set_volume(volume);
+    state.melody.set_volume(volume);
 }
 
 #[tauri::command]

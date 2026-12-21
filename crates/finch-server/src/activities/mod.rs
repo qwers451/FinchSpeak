@@ -1,0 +1,277 @@
+//! Activities of a voice room: chess, the wheel of fortune and "Guess the melody". One at a time per room.
+//! The state lives with the room and disappears with it; clients only draw what they are sent.
+
+mod chess;
+mod melody;
+mod wheel;
+
+use std::time::Duration;
+
+use finch_protocol::activities::{ActivityCommand, ActivityKind, RoomActivity, RoomActivityState, WheelState};
+use finch_protocol::messages::ServerMessage;
+use rand_core::RngCore;
+use uuid::Uuid;
+
+use crate::error::ServerError;
+use crate::music::queue::now_ms;
+use crate::permissions::{self, Permission};
+use crate::session::SessionManager;
+
+const COMMANDS_PER_WINDOW: usize = 40;
+const COMMAND_WINDOW: Duration = Duration::from_secs(10);
+
+/// A random index below `len` (0 when there is nothing to choose from).
+fn random_below(len: usize) -> usize {
+    if len == 0 { 0 } else { (rand_core::OsRng.next_u64() % len as u64) as usize }
+}
+
+enum Game {
+    Chess(Box<chess::ChessGame>),
+    Wheel(WheelState),
+    Melody(melody::MelodyGame),
+}
+
+struct Active {
+    id: Uuid,
+    started_by: Uuid,
+    game: Game,
+}
+
+/// The activity slot of a voice room.
+#[derive(Default)]
+pub struct RoomActivities {
+    active: Option<Active>,
+    /// Ends the current phase of "Guess the melody".
+    timer: Option<tokio::task::AbortHandle>,
+    /// Bumped with every change, so a timer that fires late does nothing.
+    revision: u64,
+}
+
+impl RoomActivities {
+    fn cancel_timer(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+    }
+
+    /// Everybody left the room.
+    pub fn clear(&mut self) {
+        self.cancel_timer();
+        self.active = None;
+    }
+
+    fn state(&self) -> Option<RoomActivityState> {
+        self.active.as_ref().map(|active| RoomActivityState {
+            activity_id: active.id,
+            started_by: active.started_by,
+            activity: match &active.game {
+                Game::Chess(game) => RoomActivity::Chess(game.state()),
+                Game::Wheel(wheel) => RoomActivity::Wheel(wheel.clone()),
+                Game::Melody(game) => RoomActivity::Melody(game.state()),
+            },
+        })
+    }
+}
+
+impl Drop for RoomActivities {
+    fn drop(&mut self) {
+        self.cancel_timer();
+    }
+}
+
+impl Active {
+    fn chess(&mut self) -> Result<&mut chess::ChessGame, ServerError> {
+        match &mut self.game {
+            Game::Chess(game) => Ok(game),
+            _ => Err(no_activity()),
+        }
+    }
+
+    fn wheel(&mut self) -> Result<&mut WheelState, ServerError> {
+        match &mut self.game {
+            Game::Wheel(wheel) => Ok(wheel),
+            _ => Err(no_activity()),
+        }
+    }
+
+    fn melody(&mut self) -> Result<&mut melody::MelodyGame, ServerError> {
+        match &mut self.game {
+            Game::Melody(game) => Ok(game),
+            _ => Err(no_activity()),
+        }
+    }
+
+    /// A game that runs is closed by who started it, a player or a moderator, or by anybody once the
+    /// starter has left; one that has ended (or not begun) by anybody.
+    fn may_close(&self, user: Uuid, staff: bool, room: &[Uuid], now: u64) -> bool {
+        let (running, player) = match &self.game {
+            Game::Chess(game) => (game.in_progress(), game.is_player(user)),
+            Game::Wheel(wheel) => (wheel::spinning(wheel, now), false),
+            Game::Melody(game) => (game.in_progress(), false),
+        };
+        !running || staff || player || user == self.started_by || !room.contains(&self.started_by)
+    }
+}
+
+fn no_activity() -> ServerError {
+    ServerError::BadRequest("This activity is not running".into())
+}
+
+/// The people in a room, each once.
+fn people_in(sessions: &SessionManager, short: u32) -> Vec<Uuid> {
+    let mut people: Vec<_> = sessions
+        .sessions
+        .iter()
+        .filter(|session| session.current_voice_channel == Some(short))
+        .map(|session| session.user_id)
+        .collect();
+    people.sort();
+    people.dedup();
+    people
+}
+
+/// Run a command of `peer_id` for the activity of their voice room and tell the room.
+pub async fn command(sessions: &SessionManager, peer_id: u32, command: ActivityCommand) -> Result<(), ServerError> {
+    let (user, short, staff) = {
+        let session = sessions.sessions.get(&peer_id).ok_or(ServerError::Unauthorized)?;
+        let short = session
+            .current_voice_channel
+            .ok_or_else(|| ServerError::BadRequest("Join a voice room first".into()))?;
+        (session.user_id, short, permissions::allows(&session.role, Permission::ModerateVoice))
+    };
+    sessions
+        .allow_action(user, "room_activity", COMMANDS_PER_WINDOW, COMMAND_WINDOW)
+        .map_err(ServerError::TooManyRequests)?;
+    // One command at a time: the room receives the states in the order they were made.
+    let _order = sessions.activity_order.lock().await;
+    let tracks = if matches!(command, ActivityCommand::MelodyStart { .. }) {
+        let music = sessions.music.get().ok_or_else(|| ServerError::NotFound("Music is disabled".into()))?;
+        music.require_enabled()?;
+        music.library().await?
+    } else {
+        Vec::new()
+    };
+    let people = people_in(sessions, short);
+    let starts_melody = matches!(command, ActivityCommand::MelodyStart { .. });
+    {
+        let mut room = sessions
+            .voice_rooms
+            .get_mut(&short)
+            .ok_or_else(|| ServerError::NotFound("Voice room not found".into()))?;
+        // They may have left while the library was read; an empty room must not keep a game.
+        if !room.participants.contains(&peer_id) {
+            return Err(ServerError::Forbidden);
+        }
+        apply(&mut room.activities, command, user, staff, &people, tracks, now_ms())?;
+    }
+    if starts_melody && let Some(music) = sessions.music.get() {
+        music.pause_for_activity(sessions, short).await;
+    }
+    publish(sessions, short).await;
+    arm_timer(sessions, short);
+    Ok(())
+}
+
+fn apply(
+    slot: &mut RoomActivities,
+    command: ActivityCommand,
+    user: Uuid,
+    staff: bool,
+    people: &[Uuid],
+    tracks: Vec<finch_protocol::models::MusicTrack>,
+    now: u64,
+) -> Result<(), ServerError> {
+    if let ActivityCommand::Start { activity } = command {
+        if slot.active.is_some() {
+            return Err(ServerError::BadRequest("Another activity is already running".into()));
+        }
+        let game = match activity {
+            ActivityKind::Chess => Game::Chess(Box::new(chess::ChessGame::new(user))),
+            ActivityKind::Wheel => Game::Wheel(WheelState::default()),
+            ActivityKind::Melody => Game::Melody(melody::MelodyGame::default()),
+        };
+        slot.active = Some(Active { id: Uuid::new_v4(), started_by: user, game });
+        slot.cancel_timer();
+        return Ok(());
+    }
+    let active = slot.active.as_mut().ok_or_else(no_activity)?;
+    match command {
+        ActivityCommand::Close => {
+            if !active.may_close(user, staff, people, now) {
+                return Err(ServerError::Forbidden);
+            }
+            slot.active = None;
+        }
+        ActivityCommand::ChessSit { color } => active.chess()?.sit(user, color)?,
+        ActivityCommand::ChessStand => active.chess()?.stand(user)?,
+        ActivityCommand::ChessMove { uci } => active.chess()?.play(user, &uci)?,
+        ActivityCommand::ChessResign => active.chess()?.resign(user)?,
+        ActivityCommand::ChessDraw => active.chess()?.draw(user)?,
+        ActivityCommand::ChessDeclineDraw => active.chess()?.decline_draw(user)?,
+        ActivityCommand::ChessRematch => active.chess()?.rematch(user)?,
+        ActivityCommand::WheelSet { options } => wheel::set_options(active.wheel()?, options, now)?,
+        ActivityCommand::WheelSpin => wheel::spin(active.wheel()?, user, now)?,
+        ActivityCommand::MelodyStart { rounds } => active.melody()?.start(tracks, rounds, now)?,
+        ActivityCommand::MelodyAnswer { round, option } => {
+            let game = active.melody()?;
+            game.answer(user, round, option, now)?;
+            if game.all_answered(people) {
+                game.advance(now);
+            }
+        }
+        ActivityCommand::Start { .. } => {}
+    }
+    slot.cancel_timer();
+    Ok(())
+}
+
+fn message(sessions: &SessionManager, short: u32) -> Option<ServerMessage> {
+    let channel_id = sessions.short_to_channel.get(&short).map(|channel| *channel)?;
+    let state = sessions.voice_rooms.get(&short).map(|room| room.activities.state())?;
+    Some(ServerMessage::RoomActivityChanged { channel_id, state, server_ms: now_ms() })
+}
+
+async fn publish(sessions: &SessionManager, short: u32) {
+    if let Some(message) = message(sessions, short) {
+        sessions.broadcast_voice(short, message, None).await;
+    }
+}
+
+/// Tell someone who has just joined what the room is playing.
+pub async fn send_state(sessions: &SessionManager, peer_id: u32) {
+    let _order = sessions.activity_order.lock().await;
+    let short = sessions.sessions.get(&peer_id).and_then(|session| session.current_voice_channel);
+    if let Some(message) = short.and_then(|short| message(sessions, short)) {
+        sessions.send_control_to_peer(peer_id, &message);
+    }
+}
+
+/// "Guess the melody" moves on by the clock: wait for the end of the phase, then begin the next.
+fn arm_timer(sessions: &SessionManager, short: u32) {
+    let Some(mut room) = sessions.voice_rooms.get_mut(&short) else { return };
+    let slot = &mut room.activities;
+    let Some(Active { game: Game::Melody(game), .. }) = &slot.active else { return };
+    let Some(wait) = game.remaining(now_ms()) else { return };
+    slot.cancel_timer();
+    let revision = slot.revision;
+    let sessions = sessions.clone();
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let _order = sessions.activity_order.lock().await;
+        {
+            let Some(mut room) = sessions.voice_rooms.get_mut(&short) else { return };
+            let slot = &mut room.activities;
+            if slot.revision != revision {
+                return;
+            }
+            // This task is the timer: forget it, so that changing the slot does not abort it.
+            slot.timer = None;
+            let Some(Active { game: Game::Melody(game), .. }) = &mut slot.active else { return };
+            game.advance(now_ms());
+        }
+        publish(&sessions, short).await;
+        arm_timer(&sessions, short);
+    });
+    slot.timer = Some(timer.abort_handle());
+}

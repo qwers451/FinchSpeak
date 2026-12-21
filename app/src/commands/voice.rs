@@ -3,6 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use finch_audio::{list_input_devices, list_output_devices};
+use finch_protocol::activities::ActivityCommand;
 use finch_protocol::messages::ClientMessage;
 use tauri::{AppHandle, Emitter, State};
 use tracing::info;
@@ -62,6 +63,37 @@ pub async fn call_user(user_id: String, state: State<'_, AppState>) -> Result<()
     send_call(&state, ClientMessage::CallUser { user_id }).await
 }
 
+fn parse_ring(ring_id: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(ring_id).map_err(|e| format!("Invalid call UUID: {}", e))
+}
+
+/// Ring one person until they answer; they hear `ringtone`.
+#[tauri::command]
+pub async fn ring_user(user_id: String, ringtone: String, state: State<'_, AppState>) -> Result<(), String> {
+    let user_id = Uuid::parse_str(&user_id).map_err(|e| format!("Invalid user UUID: {}", e))?;
+    send_call(&state, ClientMessage::RingUser { user_id, ringtone }).await
+}
+
+/// Hang up a call I started.
+#[tauri::command]
+pub async fn cancel_ring(ring_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    send_call(&state, ClientMessage::CancelRing { ring_id: parse_ring(&ring_id)? }).await
+}
+
+/// Answer or decline a call to me; I may be in no room at all.
+#[tauri::command]
+pub async fn answer_ring(ring_id: String, accept: bool, state: State<'_, AppState>) -> Result<(), String> {
+    let ring_id = parse_ring(&ring_id)?;
+    let sender = state.control_tx.read().await.clone().ok_or("Not connected via QUIC")?;
+    sender.send(ClientMessage::AnswerRing { ring_id, accept }).await.map_err(|e| e.to_string())
+}
+
+/// Start, play or close the activity of my voice room.
+#[tauri::command]
+pub async fn room_activity_command(command: ActivityCommand, state: State<'_, AppState>) -> Result<(), String> {
+    send_call(&state, ClientMessage::RoomActivityCommand { command }).await
+}
+
 #[tauri::command]
 pub async fn join_voice_channel(
     channel_id: String,
@@ -84,7 +116,7 @@ pub async fn join_voice_channel(
         .map_err(|e| format!("Failed to send JoinVoice: {}", e))?;
 
     *state.current_voice_channel.write().await = Some(short_id);
-    state.music.set_room(Some(ch_uuid));
+    state.set_music_room(Some(ch_uuid));
     state.mixer.lock().await.clear_playout();
 
     if switching {
@@ -167,7 +199,7 @@ pub(crate) async fn leave_room(state: &AppState) {
     state.stop_screen_share();
     state.stop_watching().await;
     *state.current_voice_channel.write().await = None;
-    state.music.set_room(None);
+    state.set_music_room(None);
     state.mixer.lock().await.clear_playout();
 
     info!("Left voice channel");

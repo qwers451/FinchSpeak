@@ -278,6 +278,69 @@ export interface FlockCall {
   channel_id: string;
 }
 
+export type RingStatus = 'ringing' | 'accepted' | 'declined' | 'busy' | 'do_not_disturb' | 'offline' | 'no_answer' | 'cancelled';
+/** Someone rings me; I hear the melody they chose. */
+export interface IncomingRing {
+  ring_id: string;
+  from_user_id: string;
+  from_name: string;
+  channel_id: string;
+  ringtone: string;
+}
+export interface RingChanged {
+  ring_id: string;
+  /** The person called. */
+  user_id: string;
+  status: RingStatus;
+}
+
+export type ActivityKind = 'chess' | 'wheel' | 'melody';
+export type ChessColor = 'white' | 'black';
+export type ChessEnd = 'checkmate' | 'resignation' | 'stalemate' | 'repetition' | 'fifty_moves' | 'insufficient_material' | 'agreement';
+export type ActivityCommand =
+  | { kind: 'start'; activity: ActivityKind }
+  | { kind: 'close' | 'chess_stand' | 'chess_resign' | 'chess_draw' | 'chess_decline_draw' | 'chess_rematch' | 'wheel_spin' }
+  | { kind: 'chess_sit'; color: ChessColor }
+  | { kind: 'chess_move'; uci: string }
+  | { kind: 'wheel_set'; options: string[] }
+  | { kind: 'melody_start'; rounds: number }
+  | { kind: 'melody_answer'; round: number; option: number };
+
+export interface ChessState {
+  white: string | null;
+  black: string | null;
+  fen: string;
+  turn: ChessColor;
+  check: boolean;
+  /** Legal moves in UCI notation; empty when nobody can move. */
+  legal: string[];
+  moves: string[];
+  last: string | null;
+  draw_offer: ChessColor | null;
+  result: { winner: ChessColor | null; reason: ChessEnd } | null;
+}
+export interface WheelState {
+  options: string[];
+  spin: { spin_id: string; index: number; by: string; at_server_ms: number; duration_ms: number } | null;
+}
+export interface MelodyState {
+  phase: 'lobby' | 'countdown' | 'playing' | 'reveal' | 'finished';
+  round: number;
+  rounds: number;
+  options: string[];
+  /** Known once the round is over. */
+  correct: number | null;
+  ends_at_server_ms: number;
+  phase_ms: number;
+  scores: { user_id: string; points: number; answered: boolean; option: number | null }[];
+}
+export interface RoomActivityState {
+  activity_id: string;
+  started_by: string;
+  activity: ({ kind: 'chess' } & ChessState) | ({ kind: 'wheel' } & WheelState) | ({ kind: 'melody' } & MelodyState);
+}
+export interface RoomActivityEvent { channel_id: string; state: RoomActivityState | null; server_ms: number }
+
 export interface SessionEvents {
   authenticated: {
     session_generation?: number;
@@ -299,6 +362,9 @@ export interface SessionEvents {
   'new-message': IncomingMessage;
   'activity-changed': { user_id: string; game: string | null };
   'flock-call': FlockCall;
+  'incoming-ring': IncomingRing;
+  'ring-changed': RingChanged;
+  'room-activity': RoomActivityEvent;
   'sound-played': { sound_id: string; user_id: string };
   'message-rejected': { client_msg_id: string; code: number; message: string };
   'user-speaking': { peer_id: number; is_speaking: boolean };

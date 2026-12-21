@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
+use finch_protocol::activities::RingStatus;
 use finch_protocol::messages::ServerMessage;
 use tokio::sync::mpsc::Sender;
 use uuid::Uuid;
@@ -45,6 +46,7 @@ pub struct ClientSession {
 #[derive(Default)]
 pub struct VoiceRoom {
     pub music: crate::music::queue::RoomMusic,
+    pub activities: crate::activities::RoomActivities,
     /// Peer IDs of users currently in this voice room.
     pub participants: HashSet<u32>,
     /// Streamers in this room and their active viewers (streamer_peer_id -> set of viewer_peer_ids).
@@ -88,6 +90,10 @@ pub struct SessionManager {
     media_config: Arc<std::sync::OnceLock<LimitsConfig>>,
     /// One media budget per user, shared by all of that user's sessions; dropped with the last session.
     media_budgets: Arc<DashMap<Uuid, Arc<Mutex<MediaRateLimiter>>>>,
+    /// Calls that are ringing now.
+    pub(crate) rings: Arc<Mutex<Vec<crate::ring::Ring>>>,
+    /// Held while a room activity changes and is sent, so states arrive in order.
+    pub(crate) activity_order: Arc<tokio::sync::Mutex<()>>,
     /// Sign-in deadline and unauthenticated slots, set with the limits; unset means the defaults.
     preauth: Arc<std::sync::OnceLock<crate::limits::PreAuth>>,
 }
@@ -132,6 +138,8 @@ impl SessionManager {
             voice_broadcast_pending: Arc::new(DashMap::new()),
             media_config: Arc::new(std::sync::OnceLock::new()),
             media_budgets: Arc::new(DashMap::new()),
+            rings: Arc::new(Mutex::new(Vec::new())),
+            activity_order: Arc::new(tokio::sync::Mutex::new(())),
             preauth: Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -274,6 +282,7 @@ impl SessionManager {
             // The media budget is the user's: it goes when the user's last session does.
             if !self.sessions.iter().any(|active| active.user_id == session.user_id) {
                 self.media_budgets.remove(&session.user_id);
+                self.finish_rings(RingStatus::Offline, |ring| ring.callee == session.user_id);
             }
             if let Some(short_id) = session.current_voice_channel {
                 self.leave_voice(peer_id, short_id);
@@ -321,8 +330,13 @@ impl SessionManager {
             for viewers in room.screen_subscribers.values_mut() {
                 viewers.remove(&peer_id);
             }
-            if room.participants.is_empty() { room.music.clear() } else { Vec::new() }
+            if room.participants.is_empty() {
+                room.activities.clear();
+                room.music.clear()
+            } else { Vec::new() }
         } else { Vec::new() };
+        // The call led to the room its caller has now left.
+        self.finish_rings(RingStatus::Cancelled, |ring| ring.caller_peer == peer_id && ring.room == short_id);
         self.forget_keyframe_pairs(peer_id);
         if let Some(music) = self.music.get() { music.dispose_tracks(removed); }
     }
@@ -343,6 +357,11 @@ impl SessionManager {
 
         let mut room = self.voice_rooms.entry(short_id).or_default();
         room.participants.insert(peer_id);
+        drop(room);
+        // Coming to the caller's room answers the call, whichever way they came.
+        if let Some(user_id) = self.sessions.get(&peer_id).map(|session| session.user_id) {
+            self.finish_rings(RingStatus::Accepted, |ring| ring.callee == user_id && ring.room == short_id);
+        }
     }
 
     /// Leave a voice room.
@@ -386,6 +405,7 @@ impl SessionManager {
         for (peer_id, _, _) in &evicted {
             self.forget_keyframe_pairs(*peer_id);
         }
+        self.finish_rings(RingStatus::Cancelled, |ring| ring.room == short_id);
         if let Some((_, mut room)) = self.voice_rooms.remove(&short_id)
             && let Some(music) = self.music.get()
         { music.dispose_tracks(room.music.clear()); }

@@ -7,6 +7,8 @@ The licenses directory contains upstream WebRTC notices, third-party notices, PA
 
 Earshot1.2.2: MIT OR Apache-2.0; license texts acquired from the exact published crate source revision c400f15bd232dda30a297eec90235bd09066cab7 (the crate omits root license files). See licenses/earshot-LICENSE-MIT and earshot-LICENSE-APACHE. Opus BSD notice is licenses/opus-COPYING.
 
+cozy-chess 0.3.4 (MIT) supplies the chess rules of the server's room activities; the client only shows the legal moves it is sent.
+
 
 ## Interface fonts and supplied design assets
 Inter and JetBrains Mono font files bundled with the owner-supplied FinchSpeak UI kit are distributed under the SIL Open Font License 1.1. Their notices are included as licenses/OFL-Inter.txt and licenses/OFL-JetBrainsMono.txt and alongside the bundled fonts. The FinchSpeak custom brand, illustrations and UI glyphs come from the owner-supplied finchspeak-ui-kit rev 2.0; the preview scripts and asset generators are not executed or included in the application. Claude Dark uses original FinchSpeak artwork and styling inspired by the requested visual direction.

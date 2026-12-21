@@ -1,0 +1,88 @@
+/* Calls that ring: above every window, at the top. */
+.ring-stack { position: fixed; top: 48px; left: 50%; transform: translateX(-50%); z-index: 80; display: flex; flex-direction: column; gap: 8px; width: 460px; max-width: calc(100vw - 24px); }
+.ring-card { display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-pop); }
+.ring-card.incoming { padding: 16px; border-color: var(--teal); }
+.ring-text { min-width: 0; }
+.ring-avatar { position: relative; flex: none; display: inline-flex; border-radius: 50%; }
+.ring-avatar::after { content: ""; position: absolute; inset: 0; border-radius: 50%; border: 2px solid var(--teal); opacity: 0; animation: ring-ripple 1.8s ease-out infinite; }
+@keyframes ring-ripple { from { transform: scale(1); opacity: .8; } to { transform: scale(1.45); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .ring-avatar::after { animation: none; } }
+:root[data-reduce-motion="true"] .ring-avatar::after { animation: none; }
+
+/* Room activities. */
+.activity-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 12px; }
+.activity-choice { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 16px; text-align: left; font: inherit; color: var(--text); background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--r-lg); cursor: pointer; }
+.activity-choice:hover { background: var(--bg-hover); }
+.activity-choice:focus-visible, .melody-option:focus-visible, .wheel-remove:focus-visible { outline: none; box-shadow: var(--glow-focus); }
+.activity-picture { font-size: 40px; line-height: 48px; color: var(--yellow); }
+.activity-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.activity-foot { display: flex; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+
+.chess { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 16px; }
+/* The board stays whole in a short window: its height is what is left under the title and the footer. */
+.chess-board-wrap { position: relative; width: 100%; max-width: min(500px, calc(100vh - 220px)); min-width: 240px; justify-self: center; }
+.chess-board { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); aspect-ratio: 1; border-radius: var(--r-sm); overflow: hidden; container-type: inline-size; }
+.chess-square { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; aspect-ratio: 1; padding: 0; border: 0; border-radius: 0; background: #E9DCC3; cursor: pointer; }
+.chess-square.dark { background: #A67B5B; }
+.chess-square.last { background: #E8D27A; }
+.chess-square.dark.last { background: #BFA04A; }
+.chess-square.selected { background: #8FB97A; }
+.chess-square.check { background: #D9604C; }
+.chess-square:focus-visible { outline: 3px solid #1E6BFF; outline-offset: -3px; z-index: 1; }
+.chess-square.target::after { content: ""; position: absolute; width: 30%; height: 30%; border-radius: 50%; background: rgba(20, 60, 30, .42); }
+.chess-square.target.taken::after { width: 88%; height: 88%; background: none; border: 4px solid rgba(20, 60, 30, .5); box-sizing: border-box; }
+.chess-piece { font: 400 10cqw/1 "Segoe UI Symbol", "Noto Sans Symbols 2", "DejaVu Sans", sans-serif; -webkit-text-stroke: .35cqw transparent; paint-order: stroke fill; user-select: none; }
+.chess-piece.white { color: #FFFDF6; -webkit-text-stroke-color: #2B2320; }
+.chess-piece.black { color: #231C1A; -webkit-text-stroke-color: #F3E7D3; }
+.chess-coord { position: absolute; font: 700 10px/1 var(--font-ui); color: #6B4A33; pointer-events: none; }
+.chess-square.dark .chess-coord { color: #F3E7D3; }
+.chess-coord.coord-rank { top: 3px; left: 3px; }
+.chess-coord.coord-file { right: 3px; bottom: 3px; }
+.chess-promotion { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); display: grid; grid-template-columns: repeat(4, 64px); gap: 4px; padding: 8px; background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--shadow-pop); }
+.chess-promotion .chess-square { border-radius: var(--r-xs); }
+.chess-promotion .chess-piece { font-size: 48px; -webkit-text-stroke-width: 1.5px; }
+.chess-info { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.chess-seat { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 10px; background: var(--bg-card); border: 1px solid var(--line-soft); border-radius: var(--r-md); min-width: 0; }
+.chess-seat.active { border-color: var(--yellow); }
+.chess-side { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 1px solid var(--text-3); }
+.chess-side.white { background: #FFFDF6; }
+.chess-side.black { background: #231C1A; }
+.chess-status { display: flex; flex-direction: column; gap: 2px; }
+.chess-moves { flex: 1 1 80px; min-height: 60px; max-height: 190px; overflow-y: auto; margin: 0; padding: 8px 10px; list-style: none; background: var(--bg-deep); border-radius: var(--r-md); font: 500 13px/22px var(--font-ui); }
+.chess-moves li { display: grid; grid-template-columns: 30px 1fr 1fr; }
+
+.wheel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 300px); gap: 20px; }
+.wheel-stage { position: relative; display: flex; flex-direction: column; align-items: center; gap: 12px; min-width: 0; }
+.wheel-stage svg { width: 100%; max-width: min(400px, calc(100vh - 280px)); min-width: 200px; }
+.wheel-pointer { position: absolute; top: -4px; left: 50%; transform: translateX(-50%); z-index: 1; border: 12px solid transparent; border-top: 20px solid var(--yellow); border-bottom: 0; }
+.wheel-disc { transform-origin: 0 0; }
+.wheel-label { font: 700 9px/1 var(--font-ui); fill: #fff; }
+.wheel-result { min-height: 32px; max-width: 100%; text-align: center; }
+.wheel-result strong { font: 800 22px/28px var(--font-head); color: var(--yellow); overflow-wrap: anywhere; }
+.wheel-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.wheel-side .input { min-width: 0; }
+.wheel-options { flex: 1; max-height: 260px; overflow-y: auto; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.wheel-options li { display: flex; align-items: center; gap: 8px; min-height: 30px; }
+.wheel-dot { flex: none; width: 12px; height: 12px; border-radius: 50%; }
+.wheel-remove { flex: none; display: inline-flex; padding: 5px; border: 0; border-radius: var(--r-xs); background: none; color: var(--text-3); cursor: pointer; }
+.wheel-remove:hover { color: var(--red-text); background: var(--bg-hover); }
+
+.melody { display: flex; flex-direction: column; gap: 16px; }
+.melody-head { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.melody-head h3 { margin: 0; overflow-wrap: anywhere; }
+.melody-time { width: 100%; height: 6px; border-radius: 3px; background: var(--bg-hover); overflow: hidden; }
+.melody-time span { display: block; height: 100%; background: var(--yellow); border-radius: 3px; transition: width .2s linear; }
+.melody-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 8px; }
+.melody-option { min-height: 56px; padding: 10px 14px; text-align: left; font: 600 14px/20px var(--font-ui); color: var(--text); background: var(--bg-card); border: 2px solid var(--line); border-radius: var(--r-md); cursor: pointer; overflow-wrap: anywhere; }
+.melody-option:hover:not(:disabled) { background: var(--bg-hover); }
+.melody-option:disabled { cursor: default; }
+.melody-option.picked { border-color: var(--yellow); }
+.melody-option.wrong { border-color: var(--red); }
+.melody-option.right { border-color: var(--teal); background: color-mix(in srgb, var(--teal) 22%, var(--bg-card)); }
+.melody-scores { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+.melody-scores li { display: flex; align-items: center; gap: 8px; }
+.melody-place { width: 18px; text-align: right; }
+
+@media (max-width: 720px) {
+  .chess, .wheel { grid-template-columns: minmax(0, 1fr); }
+}

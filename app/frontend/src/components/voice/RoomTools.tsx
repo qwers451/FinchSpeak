@@ -3,6 +3,8 @@ import { activeVoiceChannel } from '../../stores/voiceStore';
 import { isSharing, stopSharing } from '../../stores/screenStore';
 import { musicAvailable, musicPanelOpen, musicPosition, musicState, sendMusicCommand, setMusicPanelOpen } from '../../stores/musicStore';
 import { setSoundboardOpen, soundboardAvailable } from '../../stores/soundboardStore';
+import { ACTIVITY_NAMES, activitiesAvailable, activityPanelOpen, isMyChessTurn, roomActivity, setActivityPanelOpen } from '../../stores/roomActivityStore';
+import { ActivityWindow } from '../activities/ActivityWindow';
 import { Button, Modal, RoomIcon } from '../../ui';
 import { MusicPanel, formatClock } from '../music/MusicPanel';
 import { SoundboardPanel } from './SoundboardPanel';
@@ -45,6 +47,12 @@ export function RoomTools(props: { compact?: boolean }) {
               <span class="rt-label">{t('Sounds')}</span>
             </Button>
           </Show>
+          <Show when={activitiesAvailable()}>
+            <Button size="sm" variant={isMyChessTurn() ? 'primary' : 'secondary'} icon="gamepad" aria-label={t('Activities')} aria-pressed={activityPanelOpen()}
+              title={roomActivity() ? t(ACTIVITY_NAMES[roomActivity()!.activity.kind]) : t('Play together')} onClick={() => setActivityPanelOpen(true)}>
+              <span class="rt-label">{isMyChessTurn() ? t('Your move') : t('Activities')}</span>
+            </Button>
+          </Show>
           <Button size="sm" variant="secondary" roomIcon="screen" class={isSharing() ? 'live' : ''} aria-label={t('Screen')} aria-pressed={isSharing()} title={t(isSharing() ? 'Stop sharing' : 'Share your screen')} onClick={() => (isSharing() ? void stopSharing() : setPicker(true))}>
             <span class="rt-label">{t('Screen')}</span>
           </Button>
@@ -64,6 +72,7 @@ export function RoomToolWindows() {
         <MusicPanel modal onClose={close} />
       </Modal>
       <Show when={soundboardAvailable()}><SoundboardPanel /></Show>
+      <ActivityWindow />
     </>
   );
 }
