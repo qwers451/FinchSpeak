@@ -1,6 +1,7 @@
+import { WinterEntry } from '../WinterEntry';
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { setAdminOpen } from '../../stores/adminStore';
-import { markRead, unread } from '../../stores/activityStore';
+import { unread } from '../../stores/activityStore';
 import { setProfileOpen } from '../../stores/profileStore';
 import { activeChannel, channels, selectChannel } from '../../stores/chatStore';
 import {
@@ -39,7 +40,7 @@ function HouseIcon() {
 
 /** A text channel as a birdhouse row; the badge counts what is unread inside. */
 function HouseRow(props: { channel: Channel; onDialog: (dialog: ChannelDialog) => void }) {
-  const open = () => { void selectChannel(props.channel); markRead(props.channel.id); };
+  const open = () => void selectChannel(props.channel);
   const isOpen = () => activeChannel()?.id === props.channel.id;
   return (
     <div
@@ -71,7 +72,7 @@ function HouseRow(props: { channel: Channel; onDialog: (dialog: ChannelDialog) =
  * on the wire. The rest of the window is a full-size chat or room. Colours come from the theme, so every theme and the
  * custom designs apply here too.
  */
-export function TreeView() {
+export function TreeView(props: { onOpenTree?: () => void; onOpenActivity?: () => void }) {
   const [dialog, setDialog] = createSignal<ChannelDialog>(null);
   const nests = createMemo(() => channels().filter((channel) => channel.channel_type === 'voice'));
   const houses = createMemo(() => channels().filter((channel) => channel.channel_type === 'text'));
@@ -106,6 +107,7 @@ export function TreeView() {
         </header>
 
         <div class="tree-scroll">
+          <Show when={props.onOpenTree}>{(open) => <WinterEntry open={open()} />}</Show>
           <span class="sec-label tree-sec">{t('Nests')}</span>
           <div class="tree-trunk">
             <For each={nests()} fallback={<div class="nempty">{t('No nests yet')}</div>}>
@@ -162,6 +164,9 @@ export function TreeView() {
               <Button iconOnly size="sm" variant="danger" icon="hangup" class="tree-leave" label={t('Leave room')} title={t('Fly out of the nest')} onClick={() => void leaveVoice()} />
             </Show>
             <Button iconOnly size="sm" variant="ghost" icon="gear" label={t('Profile and settings')} onClick={() => setProfileOpen(true)} />
+            <Show when={props.onOpenActivity}>
+              <Button iconOnly size="sm" variant="ghost" icon="clock" label={t('Server activity')} onClick={props.onOpenActivity} />
+            </Show>
             <Show when={isStaff()}>
               <Button iconOnly size="sm" variant="ghost" icon="shield" label={t('Administration')} class="ty" onClick={() => setAdminOpen(true)} />
             </Show>

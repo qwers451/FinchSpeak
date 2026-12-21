@@ -25,6 +25,53 @@ fn open_registration() -> finch_server::config::ServerConfig {
 }
 
 
+#[tokio::test]
+async fn fs_028_message_and_channel_delete_remove_previews_only_after_commit() -> anyhow::Result<()> {
+    let pool = init_db("sqlite::memory:").await?;
+    let app = create_router(pool.clone(), open_registration(), finch_server::session::SessionManager::new());
+    let request = Request::builder().method("POST").uri("/api/auth/register")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"username":"alice", "password":"password_123"}).to_string()))?;
+    let response = app.clone().oneshot(request).await?;
+    let auth: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let token = auth["token"].as_str().unwrap();
+    let user: String = sqlx::query_scalar("SELECT id FROM users").fetch_one(&pool).await?;
+    let channel = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO channels (id, short_id, name, channel_type, position, created_at) VALUES (?, 9, 'files', 'text', 1, 0)")
+        .bind(&channel).execute(&pool).await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("photo");
+    let thumb = dir.path().join("photo.thumb");
+    for target in ["messages", "channels"] {
+        std::fs::write(&file, b"photo")?;
+        std::fs::write(&thumb, b"preview")?;
+        let message = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO messages (id, channel_id, author_id, content, created_at) VALUES (?, ?, ?, '', 0)")
+            .bind(&message).bind(&channel).bind(&user).execute(&pool).await?;
+        sqlx::query("INSERT INTO attachments (id, message_id, uploader_id, filename, content_type, size_bytes, storage_path, thumb_path, created_at)
+                     VALUES ('a', ?, ?, 'photo.png', 'image/png', 5, ?, ?, 0)")
+            .bind(&message).bind(&user).bind(file.to_string_lossy()).bind(thumb.to_string_lossy()).execute(&pool).await?;
+        let id = if target == "messages" { &message } else { &channel };
+        let request = || Request::builder().method("DELETE").uri(format!("/api/{target}/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty());
+        let reject = format!(
+            "CREATE TRIGGER reject_delete AFTER DELETE ON {target}
+             WHEN (SELECT COUNT(*) FROM pending_attachment_deletes) = 2
+             BEGIN SELECT RAISE(ABORT, 'rollback'); END"
+        );
+        sqlx::query(&reject).execute(&pool).await?;
+        assert!(app.clone().oneshot(request()?).await?.status().is_server_error());
+        assert!(file.exists() && thumb.exists());
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_attachment_deletes")
+            .fetch_one(&pool).await?;
+        assert_eq!(queued, 0, "{target} queued paths from a rolled-back delete");
+        sqlx::query("DROP TRIGGER reject_delete").execute(&pool).await?;
+        assert_eq!(app.clone().oneshot(request()?).await?.status(), StatusCode::NO_CONTENT);
+        assert!(!file.exists() && !thumb.exists(), "{target} left files on disk");
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aud038_concurrent_first_registrations_create_one_admin() -> anyhow::Result<()> {
     let pool = init_db("sqlite::memory:").await?;
@@ -714,5 +761,46 @@ async fn twenty_first_sign_in_from_one_address_is_429_with_retry_after() -> anyh
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     let seconds: u64 = retry_after.ok_or_else(|| anyhow::anyhow!("Retry-After is missing"))?.parse()?;
     assert!((1..=601).contains(&seconds), "got {seconds}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn winter_tree_shares_one_ornament_per_member_and_day() -> anyhow::Result<()> {
+    let pool = init_db("sqlite::memory:").await?;
+    let app = create_router(pool.clone(), open_registration(), finch_server::session::SessionManager::new());
+    let path = "/api/winter-tree";
+    let decorate = |token: &str, style: &str| {
+        let request = Request::builder().method("POST").uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"style":style}).to_string())).unwrap();
+        app.clone().oneshot(request)
+    };
+    assert_eq!(call(&app, "GET", path, "invalid").await?.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(decorate("invalid", "star").await?.status(), StatusCode::UNAUTHORIZED);
+    let (admin, _) = register_named(&app, "admin", "admin_pass_1").await?;
+    let (alice, id) = register_named(&app, "alice", "alice_pass_1").await?;
+    let (_, state) = call(&app, "GET", "/api/state", &admin).await?;
+    assert!(state["features"].as_array().unwrap().contains(&json!("winter_tree")));
+    assert_eq!(decorate(&alice, "unknown").await?.status(), StatusCode::BAD_REQUEST);
+    let (a, b) = tokio::join!(decorate(&alice, "bell"), decorate(&alice, "bell"));
+    for response in [a?, b?] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(value["ornaments"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(decorate(&alice, "star").await?.status(), StatusCode::OK);
+    let (_, tree) = call(&app, "GET", path, &admin).await?;
+    let today: i64 = sqlx::query_scalar("SELECT unixepoch()/86400").fetch_one(&pool).await?;
+    assert_eq!(tree["today"], today);
+    assert_eq!(tree["ornaments"], json!([{"user_id":id,"display_name":"alice","day":today,"style":"bell"}]));
+    assert_eq!(decorate(&admin, "star").await?.status(), StatusCode::OK);
+    assert_eq!(call(&app, "GET", path, &alice).await?.1["ornaments"].as_array().unwrap().len(), 2);
+    sqlx::query("UPDATE users SET banned_at=1 WHERE id=?").bind(&id).execute(&pool).await?;
+    assert_eq!(call(&app, "GET", path, &alice).await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(decorate(&alice, "gold").await?.status(), StatusCode::FORBIDDEN);
+    let (_, filtered) = call(&app, "GET", path, &admin).await?;
+    assert_eq!(filtered["ornaments"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["ornaments"][0]["style"], "star");
     Ok(())
 }

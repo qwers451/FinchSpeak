@@ -70,6 +70,19 @@ describe('room music state', () => {
     expect(musicPosition()).toBe(0);
   });
 
+  it('FS-061 clears the track and its timer until the rejoined room sends fresh state', () => {
+    const old = { channel_id: ROOM, server_ms: 50_000, state: { queue: [entry], playing: playing() } };
+    applyMusicState(old);
+    expect(musicState()?.playing?.entry.track.id).toBe(TRACK_ID);
+    setActiveVoiceChannel(null);
+    expect(vi.getTimerCount()).toBe(0);
+    applyMusicState(old);
+    setActiveVoiceChannel(room(ROOM));
+    expect(musicState()).toBeNull();
+    applyMusicState({ channel_id: ROOM, server_ms: 53_000, state: { queue: [], playing: null } });
+    expect(musicState()).toEqual({ queue: [], playing: null });
+  });
+
   it('a state for another room replaces the old one', () => {
     applyMusicState({ channel_id: ROOM, server_ms: 50_000, state: { queue: [entry], playing: playing() } });
     setActiveVoiceChannel(room(OTHER_ROOM));
@@ -104,6 +117,17 @@ describe('room music volume', () => {
     vi.spyOn(api, 'musicSetVolume').mockResolvedValue();
     await setMusicVolume(4);
     expect(musicVolume()).toBe(1);
+  });
+
+  it('FS-062 keeps the applied volume when muting is refused', async () => {
+    const sent = vi.spyOn(api, 'musicSetVolume').mockResolvedValueOnce()
+      .mockRejectedValueOnce('Volume unavailable');
+    await setMusicVolume(0.5);
+    await toggleMusicMute().catch(() => undefined);
+    expect(sent).toHaveBeenLastCalledWith(0);
+    expect(musicVolume()).toBe(0.5);
+    expect(JSON.parse(localStorage.getItem('finchspeak.volumes') ?? '{}')).toMatchObject({ music: 0.5 });
+    expect(appError()).toBe(describeError('Volume unavailable'));
   });
 
   it('mute remembers the previous volume and a second press restores it', async () => {

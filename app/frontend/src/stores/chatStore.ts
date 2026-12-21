@@ -1,16 +1,19 @@
-import { createSignal } from 'solid-js';
-import type { Channel, Message, IncomingMessage } from '../types';
+import { resetAttachments } from './attachmentStore';
+import { batch, createSignal } from 'solid-js';
+import type { Channel, Message, IncomingMessage, MessageHistory } from '../types';
 import { api } from '../services/api';
 import { currentUser } from './authStore';
 import { setAppError } from './notificationStore';
-import { outboxForChannel, removeFromOutbox, saveToOutbox, type OutboxEntry } from './outbox';
+import { outboxForChannel, outboxFull, readOutbox, removeFromOutbox, saveToOutbox, type OutboxEntry } from './outbox';
 import { t } from '../i18n';
 import { describeError } from '../i18n/errors';
+import { serverFeatures, sessionGuard } from './sessionStore';
 
 export const [channels, setChannels] = createSignal<Channel[]>([]);
 export const [activeChannel, setActiveChannel] = createSignal<Channel | null>(null);
 export const [messages, setMessages] = createSignal<Message[]>([]);
 export const [chatLoading, setChatLoading] = createSignal<boolean>(false);
+export const [latestHistorySynced, setLatestHistorySynced] = createSignal(0);
 /** Older messages exist on the server beyond the oldest one shown. */
 export const [hasMoreHistory, setHasMoreHistory] = createSignal<boolean>(false);
 export const [loadingOlder, setLoadingOlder] = createSignal<boolean>(false);
@@ -24,9 +27,23 @@ export const [revealTarget, setRevealTarget] = createSignal<string | null>(null)
 export const [editRequest, setEditRequest] = createSignal<string | null>(null);
 
 export const HISTORY_PAGE = 50;
-export const MAX_MESSAGE_CHARS = 4000;
+const LEGACY_MESSAGE_LIMIT = 4_000;
+const MESSAGE_LIMIT = 32_000;
 
-let historyRequest = 0;
+export function messageLimit(): number {
+  return serverFeatures().includes('long_chat_messages') ? MESSAGE_LIMIT : LEGACY_MESSAGE_LIMIT;
+}
+
+export function messageOverLimit(content: string): number {
+  let length = 0;
+  for (const _point of content.trim()) length++;
+  return Math.max(0, length - messageLimit());
+}
+
+type MessageChange = (items: Message[]) => Message[];
+let historyChanges: MessageChange[] | undefined;
+let historyCursor: string | undefined;
+let channelChanges: Map<string, Channel | null> | undefined;
 const receivedMessageIds = new Set<string>();
 
 const isLocal = (id: string) => id.startsWith('local-');
@@ -36,57 +53,96 @@ function chronological(items: Message[]) {
 }
 
 export function resetChatState() {
-  historyRequest++;
-  receivedMessageIds.clear();
-  setActiveChannel(null);
+  for (const timer of awaitingEcho.values()) clearTimeout(timer);
+  awaitingEcho.clear();
+  deliveryListeners.clear();
+  resetAttachments();
+  channelChanges = undefined;
+  clearSelection();
   setChannels([]);
-  setMessages([]);
-  setChatLoading(false);
-  setHasMoreHistory(false);
-  setLoadingOlder(false);
-  setReplyingTo(null);
 }
 
 export async function loadChannels() {
+  const current = sessionGuard();
+  const changes = new Map<string, Channel | null>();
+  channelChanges = changes;
   try {
     const list = await api.listChannels();
-    setChannels(list);
-    if (!activeChannel() && list.length > 0) {
-      const firstText = list.find((c) => c.channel_type === 'text') || list[0];
-      selectChannel(firstText);
+    if (!current() || channelChanges !== changes) return;
+    const merged = new Map(list.map(channel => [channel.id, channel]));
+    for (const [id, channel] of changes) {
+      if (channel) merged.set(id, channel);
+      else merged.delete(id);
+    }
+    applyChannelSnapshot([...merged.values()].sort((a, b) => a.position - b.position));
+    if (!activeChannel() && merged.size) {
+      const firstText = channels().find(channel => channel.channel_type === 'text') ?? channels()[0];
+      void selectChannel(firstText);
     }
   } catch (err) {
+    if (!current() || channelChanges !== changes) return;
     setAppError(describeError(err));
     console.error('Failed to load channels:', err);
+  } finally {
+    if (channelChanges === changes) channelChanges = undefined;
   }
 }
 
+/** An authenticated snapshot supersedes HTTP requests from before authentication. */
+export function applyChannelSnapshot(list: Channel[]) {
+  channelChanges = undefined;
+  const open = activeChannel();
+  batch(() => {
+    setChannels(list);
+    if (!open) return;
+    const updated = list.find(channel => channel.id === open.id);
+    if (updated?.channel_type === open.channel_type) setActiveChannel(updated);
+    else clearSelection();
+  });
+}
+
+function clearSelection() {
+  historyChanges = undefined;
+  historyCursor = undefined;
+  receivedMessageIds.clear();
+  batch(() => {
+    setActiveChannel(null);
+    setMessages([]);
+    setChatLoading(false);
+    setHasMoreHistory(false);
+    setLoadingOlder(false);
+    setReplyingTo(null);
+    setRevealTarget(null);
+    setEditRequest(null);
+  });
+}
+
 export function handleChannelCreated(channel: Channel) {
-  setChannels((prev) =>
-    prev.some((c) => c.id === channel.id)
-      ? prev
-      : [...prev, channel].sort((a, b) => a.position - b.position)
-  );
+  upsertChannel(channel);
 }
 
 export function handleChannelUpdated(channel: Channel) {
-  setChannels((prev) => prev.map((c) => (c.id === channel.id ? channel : c)).sort((a, b) => a.position - b.position));
+  upsertChannel(channel);
+}
+
+function upsertChannel(channel: Channel) {
+  channelChanges?.set(channel.id, channel);
+  setChannels(previous => [...previous.filter(candidate => candidate.id !== channel.id), channel]
+    .sort((a, b) => a.position - b.position));
   if (activeChannel()?.id === channel.id) setActiveChannel(channel);
 }
 
 /** A channel was deleted: drop it, and leave it if it was open. */
 export function handleChannelDeleted(channelId: string) {
-  setChannels((prev) => prev.filter((c) => c.id !== channelId));
-  if (activeChannel()?.id === channelId) {
-    setMessages([]);
-    receivedMessageIds.clear();
-    const next = channels().find((c) => c.channel_type === 'text') ?? null;
-    if (next) void selectChannel(next);
-    else setActiveChannel(null);
-  }
+  channelChanges?.set(channelId, null);
+  setChannels(previous => previous.filter(channel => channel.id !== channelId));
+  if (activeChannel()?.id !== channelId) return;
+  const next = channels().find(channel => channel.channel_type === 'text');
+  if (next) void selectChannel(next);
+  else clearSelection();
 }
 
-function failedFromOutbox(entry: OutboxEntry): Message {
+function pendingFromOutbox(entry: OutboxEntry): Message {
   const user = currentUser();
   return {
     id: `local-${entry.client_msg_id}`,
@@ -97,98 +153,187 @@ function failedFromOutbox(entry: OutboxEntry): Message {
     attachments: [],
     timestamp: entry.timestamp,
     client_msg_id: entry.client_msg_id,
-    state: 'failed',
-    failure: 'Not sent',
+    state: entry.failed ? 'failed' : awaitingEcho.has(entry.client_msg_id) ? 'sending' : 'unknown',
   };
 }
 
-export async function selectChannel(channel: Channel) {
-  const request = ++historyRequest;
-  if (activeChannel()?.id !== channel.id) {
-    setMessages([]);
-    receivedMessageIds.clear();
-    setHasMoreHistory(false);
-    setReplyingTo(null);
-  }
-  setActiveChannel(channel);
-  const isCurrent = () => request === historyRequest && activeChannel()?.id === channel.id;
-  if (channel.channel_type === 'text') {
-    setChatLoading(true);
-    try {
-      const history = await api.fetchChannelMessages(channel.id, undefined, HISTORY_PAGE);
-      if (!isCurrent()) return;
-      const historyMessages = history.messages.map((message) => ({ ...message, channel_id: channel.id }));
-      const historyIds = new Set(historyMessages.map((message) => message.id));
-      // Pending messages the server already stored (e.g. sent just before a reconnect).
-      const ownHistory = historyMessages.filter((message) => message.author_id === currentUser()?.id);
-      const stored = new Set(ownHistory.flatMap((message) => message.client_msg_id ? [`local-${message.client_msg_id}`] : []));
-      for (const message of ownHistory) if (message.client_msg_id) removeFromOutbox(message.client_msg_id);
-      const outbox = outboxForChannel(channel.id).map(failedFromOutbox);
-      setHasMoreHistory(history.has_more);
-      setMessages((previous) => {
-        const keep = previous.filter((message) => !historyIds.has(message.id) && !stored.has(message.id));
-        const keptIds = new Set(keep.map((message) => message.id));
-        return chronological([...historyMessages, ...keep, ...outbox.filter((message) => !keptIds.has(message.id) && !stored.has(message.id))]);
-      });
-    } catch (err) {
-      if (!isCurrent()) return;
-      setAppError(describeError(err));
-      console.error('Failed to load messages for channel:', err);
-    } finally {
-      if (isCurrent()) setChatLoading(false);
+let selectionSerial = 0;
+let revealSerial = 0;
+export async function selectChannel(channel: Channel, resync = false) {
+  selectionSerial++;
+  const changed = activeChannel()?.id !== channel.id;
+  const changes: MessageChange[] = [];
+  if (changed || resync) receivedMessageIds.clear();
+  if (changed) historyCursor = undefined;
+  const text = channel.channel_type === 'text';
+  historyChanges = text ? changes : undefined;
+  batch(() => {
+    if (changed) {
+      setMessages([]);
+      setHasMoreHistory(false);
+      setReplyingTo(null);
     }
-  } else {
-    setChatLoading(false);
-  }
-}
+    setActiveChannel(channel);
+    setLoadingOlder(false);
+    setChatLoading(text);
+  });
+  if (!text) return;
 
-/** Load the page of messages older than the oldest one shown (scrolling up). */
-export async function loadOlder() {
-  const channel = activeChannel();
-  if (!channel || loadingOlder() || !hasMoreHistory()) return;
-  const oldest = messages().find((message) => !isLocal(message.id));
-  if (!oldest) return;
-  setLoadingOlder(true);
-  const request = historyRequest;
+  const owner = sessionGuard();
+  const isCurrent = () => owner() && historyChanges === changes && activeChannel()?.id === channel.id;
   try {
-    const page = await api.fetchChannelMessages(channel.id, undefined, HISTORY_PAGE, oldest.id);
-    if (request !== historyRequest || activeChannel()?.id !== channel.id) return;
-    const older = page.messages.map((message) => ({ ...message, channel_id: channel.id }));
-    setHasMoreHistory(page.has_more);
-    setMessages((previous) => {
-      const known = new Set(previous.map((message) => message.id));
-      return chronological([...older.filter((message) => !known.has(message.id)), ...previous]);
+    const history = await api.fetchChannelMessages(channel.id, undefined, HISTORY_PAGE);
+    if (!isCurrent()) return;
+    const stored = applyHistoryPage(history, channel.id);
+    batch(() => {
+      const replaceStored = resync || changed || !history.has_more;
+      if (replaceStored || !historyCursor) setPageCursor(stored, history.has_more);
+      const waiting = outboxForChannel(channel.id).map(pendingFromOutbox);
+      const previous = new Map(messages().map(message => [message.id, message]));
+      const merged = new Map(replaceStored
+        ? []
+        : messages().filter(message => !isLocal(message.id)).map(message => [message.id, message]));
+      for (const message of stored) merged.set(message.id, message);
+      const reconciled = changes.reduce((items, change) => change(items), [...merged.values()]);
+      setMessages(chronological([...reconciled, ...waiting.map(message => previous.get(message.id) ?? message)]));
+      setChatLoading(false);
+      setLatestHistorySynced(count => count + 1);
     });
   } catch (err) {
+    if (!isCurrent()) return;
     setAppError(describeError(err));
+    console.error('Failed to load messages for channel:', err);
   } finally {
-    setLoadingOlder(false);
+    if (historyChanges === changes) {
+      historyChanges = undefined;
+      if (owner() && activeChannel()?.id === channel.id) setChatLoading(false);
+    }
   }
 }
 
-function markFailed(pendingId: string, reason: string) {
-  setMessages((prev) => prev.map((message) => (message.id === pendingId ? { ...message, state: 'failed' as const, failure: reason } : message)));
+function applyHistoryPage(page: MessageHistory, channelId: string): Message[] {
+  const stored = chronological(page.messages.map(message => ({ ...message, channel_id: channelId })));
+  const owner = currentUser()?.id;
+  for (const message of stored) {
+    if (message.author_id === owner && message.client_msg_id) confirmDelivery(channelId, message.client_msg_id);
+  }
+  return stored;
 }
 
-async function deliver(pending: Message, attachmentIds: string[], replyToId: string | undefined) {
-  const clientMsgId = pending.client_msg_id!;
-  saveToOutbox({
-    client_msg_id: clientMsgId, channel_id: pending.channel_id, content: pending.content,
-    attachments: attachmentIds, reply_to: replyToId ?? null, timestamp: pending.timestamp,
-  });
+function setPageCursor(stored: Message[], hasMore: boolean) {
+  historyCursor = stored[0]?.id;
+  setHasMoreHistory(hasMore && historyCursor !== undefined);
+}
+
+/** Load before the oldest server page, even if its first message was deleted live. */
+export async function loadOlder() {
+  const channel = activeChannel();
+  const cursor = historyCursor;
+  if (!channel || !cursor || chatLoading() || loadingOlder() || !hasMoreHistory()) return;
+  const owner = sessionGuard();
+  const changes: MessageChange[] = [];
+  historyChanges = changes;
+  const isCurrent = () => owner() && historyChanges === changes && activeChannel()?.id === channel.id;
+  setLoadingOlder(true);
   try {
-    await api.sendTextMessage(pending.channel_id, pending.content, attachmentIds, clientMsgId, replyToId);
+    const page = await api.fetchChannelMessages(channel.id, undefined, HISTORY_PAGE, cursor);
+    if (!isCurrent()) return;
+    const stored = applyHistoryPage(page, channel.id);
+    setPageCursor(stored, page.has_more);
+    const older = changes.reduce((items, change) => change(items), stored);
+    const waiting = new Set(outboxForChannel(channel.id).map(entry => entry.client_msg_id));
+    setMessages(previous => {
+      const merged = new Map(older.map(message => [message.id, message]));
+      for (const message of previous) {
+        if (!isLocal(message.id) || waiting.has(message.client_msg_id!)) merged.set(message.id, message);
+      }
+      return chronological([...merged.values()]);
+    });
   } catch (err) {
-    markFailed(pending.id, String(err));
-    setAppError(t('Message not sent: {error}', { error: describeError(err) }));
-    console.error('Failed to send text message:', err);
+    if (isCurrent()) setAppError(describeError(err));
+  } finally {
+    if (historyChanges === changes) {
+      historyChanges = undefined;
+      if (owner() && activeChannel()?.id === channel.id) setLoadingOlder(false);
+    }
   }
 }
 
-export async function sendMessage(content: string, attachments?: string[]) {
+type DeliveryResult = 'confirmed' | 'failed' | 'unknown';
+const awaitingEcho = new Map<string, ReturnType<typeof setTimeout>>();
+const deliveryListeners = new Map<string, (result: DeliveryResult) => void>();
+
+/** A postcard preview can be closed while its message stays in the destination's outbox. */
+export function observeDelivery(id: string, listener: (result: DeliveryResult) => void) {
+  deliveryListeners.set(id, listener);
+  return () => { deliveryListeners.delete(id); };
+}
+
+function finishAttempt(id: string, result: DeliveryResult, failure?: string) {
+  clearTimeout(awaitingEcho.get(id));
+  awaitingEcho.delete(id);
+  if (result !== 'confirmed') {
+    setMessages(previous => previous.map(message => message.id === 'local-' + id
+      ? { ...message, state: result, failure } : message));
+  }
+  deliveryListeners.get(id)?.(result);
+}
+
+function confirmDelivery(channelId: string, id: string) {
+  if (!outboxForChannel(channelId).some(entry => entry.client_msg_id === id)) return;
+  removeFromOutbox(id);
+  finishAttempt(id, 'confirmed');
+}
+
+/** A disconnect can lose either the request or the acknowledgement. History may still confirm it. */
+export function interruptDeliveries() {
+  for (const id of awaitingEcho.keys()) finishAttempt(id, 'unknown');
+}
+
+export function canQueueMessage() {
+  if (!outboxFull()) return true;
+  setAppError(t('The outbox is full. Wait for delivery or remove an unsent message.'));
+  return false;
+}
+
+function reserve(entry: OutboxEntry) {
+  if (saveToOutbox(entry)) return true;
+  if (canQueueMessage()) setAppError(t('Could not save this message for retry.'));
+  return false;
+}
+
+async function deliver(entry: OutboxEntry) {
+  const current = sessionGuard();
+  const id = entry.client_msg_id;
+  const timer = setTimeout(() => {
+    if (awaitingEcho.get(id) === timer && current()) finishAttempt(id, 'unknown');
+  }, 30_000);
+  awaitingEcho.set(id, timer);
+  try {
+    await api.sendTextMessage(entry.channel_id, entry.content, entry.attachments, id, entry.reply_to ?? undefined);
+  } catch (err) {
+    if (!current() || awaitingEcho.get(id) !== timer) return;
+    saveToOutbox({ ...entry, failed: true });
+    finishAttempt(id, 'failed', String(err));
+    setAppError(t('Message not sent: {error}', { error: describeError(err) }));
+  }
+}
+
+/** Queue an attachment for an explicitly selected text channel without changing the open chat or reply. */
+export function sendPostcard(channelId: string, attachmentId: string, id: string) {
+  const entry: OutboxEntry = {
+    channel_id: channelId, client_msg_id: id, content: '', attachments: [attachmentId], timestamp: Math.floor(Date.now() / 1000),
+  };
+  if (!reserve(entry)) return false;
+  void deliver(entry);
+  return true;
+}
+
+/** A null result means no local slot was allocated. Leave the draft and attachments intact. */
+export function sendMessage(content: string, attachments: string[] = []): Promise<void> | null {
   const current = activeChannel();
   const text = content.trim();
-  if (!current || (!text && !attachments?.length)) return;
+  if (current?.channel_type !== 'text' || (!text && !attachments.length) || messageOverLimit(text)) return null;
   const user = currentUser();
   const replied = replyingTo();
   // The server echoes this id in the stored message and in a rejection, so the pending message is
@@ -206,18 +351,29 @@ export async function sendMessage(content: string, attachments?: string[]) {
     state: 'sending',
     reply_to: replied ? { message_id: replied.id, author_name: replied.author_name, snippet: replied.content.slice(0, 120) } : null,
   };
+  const entry = {
+    client_msg_id: clientMsgId, channel_id: current.id, content: text,
+    attachments, reply_to: replied?.id ?? null, timestamp: optimisticMsg.timestamp,
+  };
+  if (!reserve(entry)) return null;
   setReplyingTo(null);
   setMessages((prev) => [...prev, optimisticMsg]);
-  await deliver(optimisticMsg, attachments ?? [], replied?.id);
+  return deliver(entry);
 }
 
 /** Send a message that failed once more, with its original id. */
 export async function retryMessage(id: string) {
-  const message = messages().find((candidate) => candidate.id === id && candidate.state === 'failed');
-  if (!message?.client_msg_id) return;
+  const message = messages().find(candidate => candidate.id === id && (candidate.state === 'failed' || candidate.state === 'unknown'));
+  if (!message?.client_msg_id || message.author_id !== currentUser()?.id) return;
   const saved = outboxForChannel(message.channel_id).find((entry) => entry.client_msg_id === message.client_msg_id);
+  if (!saved || !Array.isArray(saved.attachments)) {
+    setAppError(t('The original message is unavailable. Attach the files again.'));
+    return;
+  }
+  const retry = { ...saved, failed: false };
+  if (!reserve(retry)) return;
   setMessages((prev) => prev.map((candidate) => (candidate.id === id ? { ...candidate, state: 'sending' as const, failure: undefined } : candidate)));
-  await deliver({ ...message, state: 'sending' }, saved?.attachments ?? [], saved?.reply_to ?? message.reply_to?.message_id);
+  await deliver(retry);
 }
 
 /** Drop a message that was never sent. */
@@ -229,8 +385,10 @@ export function discardFailed(id: string) {
 
 /** The server refused a message we sent: keep exactly that one, marked as not sent, and say why. */
 export function handleMessageRejected(rejection: { client_msg_id: string; code: number; message: string }) {
-  const pendingId = `local-${rejection.client_msg_id}`;
-  if (messages().some((message) => message.id === pendingId)) markFailed(pendingId, rejection.message);
+  const entry = readOutbox().find(candidate => candidate.client_msg_id === rejection.client_msg_id);
+  if (!entry) return;
+  saveToOutbox({ ...entry, failed: true });
+  finishAttempt(entry.client_msg_id, 'failed', rejection.message);
   setAppError(t('Message not sent: {error}', { error: rejection.message }));
 }
 
@@ -238,73 +396,83 @@ export function handleIncomingMessage(incoming: IncomingMessage | Message) {
   const msg: Message = 'message_id' in incoming
     ? (({ message_id, ...rest }) => ({ ...rest, id: message_id }))(incoming)
     : incoming;
-  if (msg.client_msg_id && msg.author_id === currentUser()?.id) removeFromOutbox(msg.client_msg_id);
+  if (msg.client_msg_id && msg.author_id === currentUser()?.id) confirmDelivery(msg.channel_id, msg.client_msg_id);
   const current = activeChannel();
   if (current && msg.channel_id === current.id) {
     if (receivedMessageIds.has(msg.id)) return;
     receivedMessageIds.add(msg.id);
-    setMessages((prev) => {
-      // By id when the server echoed one; by author and text only for servers that do not.
-      const pendingIndex = msg.client_msg_id
-        ? prev.findIndex((message) => message.id === `local-${msg.client_msg_id}` && message.author_id === msg.author_id && message.channel_id === msg.channel_id)
-        : prev.findIndex((message) => isLocal(message.id) && message.state !== 'failed' &&
-            message.author_id === msg.author_id && message.content === msg.content);
-      const filtered = prev.filter((_, index) => index !== pendingIndex);
-      return filtered.some((message) => message.id === msg.id) ? filtered : chronological([...filtered, msg]);
+    historyChanges?.push(items => items.some(message => message.id === msg.id) ? items : [...items, msg]);
+    // Older servers omit the client ID. Match one local row by author and content on their live echo.
+    const pending = messages().find(message => isLocal(message.id) && message.author_id === msg.author_id
+      && message.channel_id === msg.channel_id && (msg.client_msg_id
+        ? message.client_msg_id === msg.client_msg_id
+        : message.state !== 'failed' && message.content === msg.content));
+    if (!msg.client_msg_id && pending?.client_msg_id) confirmDelivery(msg.channel_id, pending.client_msg_id);
+    setMessages(previous => {
+      const remaining = previous.filter(message => message.id !== pending?.id);
+      return remaining.some(message => message.id === msg.id) ? remaining : chronological([...remaining, msg]);
     });
   }
 }
 
 // --- editing, deleting, reacting ---------------------------------------------------------------
 
-const updateMessage = (id: string, change: (message: Message) => Message) =>
-  setMessages((previous) => previous.map((message) => (message.id === id ? change(message) : message)));
+function applyMessageChange(change: MessageChange) {
+  historyChanges?.push(change);
+  setMessages(change);
+}
 
 export function handleMessageEdited(edit: { message_id: string; content: string; edited_at: number }) {
-  updateMessage(edit.message_id, (message) => ({ ...message, content: edit.content, edited_at: edit.edited_at }));
-  // A quote of the edited message follows it.
-  setMessages((previous) => previous.map((message) =>
-    message.reply_to?.message_id === edit.message_id && !message.reply_to.deleted
-      ? { ...message, reply_to: { ...message.reply_to, snippet: edit.content.replace(/\s+/g, ' ').slice(0, 120) } }
-      : message));
+  setReplyingTo(reply => reply?.id === edit.message_id
+    ? { ...reply, content: edit.content, edited_at: edit.edited_at } : reply);
+  applyMessageChange(previous => previous.map(message => {
+    if (message.id === edit.message_id) return { ...message, content: edit.content, edited_at: edit.edited_at };
+    if (message.reply_to?.message_id === edit.message_id && !message.reply_to.deleted) {
+      return { ...message, reply_to: { ...message.reply_to, snippet: edit.content.replace(/\s+/g, ' ').slice(0, 120) } };
+    }
+    return message;
+  }));
 }
 
 export function handleMessageDeleted(deleted: { message_id: string }) {
-  setMessages((previous) => previous
-    .filter((message) => message.id !== deleted.message_id)
-    .map((message) => message.reply_to?.message_id === deleted.message_id
+  applyMessageChange(previous => previous
+    .filter(message => message.id !== deleted.message_id)
+    .map(message => message.reply_to?.message_id === deleted.message_id
       ? { ...message, reply_to: { ...message.reply_to, author_name: '', snippet: '', deleted: true } }
       : message));
-  receivedMessageIds.delete(deleted.message_id);
   if (replyingTo()?.id === deleted.message_id) setReplyingTo(null);
 }
 
 export function handleReactionChanged(change: { message_id: string; user_id: string; emoji: string; added: boolean }) {
-  updateMessage(change.message_id, (message) => {
-    const reactions = (message.reactions ?? []).map((r) => ({ ...r, user_ids: [...r.user_ids] }));
-    const entry = reactions.find((r) => r.emoji === change.emoji);
+  applyMessageChange(previous => previous.map(message => {
+    if (message.id !== change.message_id) return message;
+    const reactions = (message.reactions ?? []).map(r => ({ ...r, user_ids: [...r.user_ids] }));
+    const entry = reactions.find(r => r.emoji === change.emoji);
     if (change.added) {
       if (!entry) reactions.push({ emoji: change.emoji, user_ids: [change.user_id] });
       else if (!entry.user_ids.includes(change.user_id)) entry.user_ids.push(change.user_id);
     } else if (entry) {
-      entry.user_ids = entry.user_ids.filter((id) => id !== change.user_id);
+      entry.user_ids = entry.user_ids.filter(id => id !== change.user_id);
     }
-    return { ...message, reactions: reactions.filter((r) => r.user_ids.length > 0) };
-  });
+    return { ...message, reactions: reactions.filter(r => r.user_ids.length > 0) };
+  }));
 }
 
 /** Show someone's new display name on the messages already on screen. */
 export function renameAuthor(userId: string, name: string) {
-  setMessages((previous) => previous.map((message) => (message.author_id === userId ? { ...message, author_name: name } : message)));
+  applyMessageChange(previous => previous.map(message => message.author_id === userId ? { ...message, author_name: name } : message));
 }
 
 export async function editMessage(id: string, content: string) {
   const text = content.trim();
-  if (!text) return;
+  if (!text || messageOverLimit(text)) return false;
+  const owner = sessionGuard();
   try {
     await api.editMessage(id, text);
+    return owner();
   } catch (err) {
-    setAppError(describeError(err));
+    if (owner()) setAppError(describeError(err));
+    return false;
   }
 }
 
@@ -332,10 +500,17 @@ export async function toggleReaction(message: Message, emoji: string) {
 export async function revealMessage(channelId: string, messageId: string, maxPages = 20): Promise<boolean> {
   const channel = channels().find((candidate) => candidate.id === channelId);
   if (!channel) return false;
-  if (activeChannel()?.id !== channelId || messages().length === 0) await selectChannel(channel);
+  const owner = sessionGuard();
+  const attempt = ++revealSerial;
+  const initial = activeChannel()?.id !== channelId || messages().length === 0 ? selectChannel(channel) : null;
+  const selection = selectionSerial;
+  const valid = () => owner() && attempt === revealSerial && selection === selectionSerial && activeChannel()?.id === channelId;
+  if (initial) await initial;
+  if (!valid()) return false;
   for (let page = 0; page < maxPages && !messages().some((message) => message.id === messageId); page++) {
     if (!hasMoreHistory()) break;
     await loadOlder();
+    if (!valid()) return false;
   }
   const found = messages().some((message) => message.id === messageId);
   if (found) setRevealTarget(messageId);

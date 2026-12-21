@@ -192,6 +192,10 @@ async fn history_batches_only_page_attachments_and_preserves_pagination() -> any
     assert_eq!(single["messages"].as_array().unwrap().len(), 1);
     assert_eq!(single["messages"][0]["id"], ids[4]);
     assert_eq!(single["has_more"], true);
+    let gallery = history(&app, token, &channel, "attachments_only=true&limit=3").await?;
+    assert_eq!(gallery["messages"][0]["id"], ids[1]);
+    assert_eq!(gallery["messages"][1]["attachments"].as_array().unwrap().len(), 2);
+    assert_eq!(gallery["has_more"], true);
     let request = Request::builder()
         .uri(format!("/api/channels/{channel}/messages"))
         .body(Body::empty())?;

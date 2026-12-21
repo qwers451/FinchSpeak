@@ -45,6 +45,7 @@ pub struct ConnectParams {
 pub struct Session {
     pub connection: Connection,
     pub control_tx: mpsc::Sender<ClientMessage>,
+    pub voice_ack: VoiceAck,
     pub user_id: Uuid,
     pub session_peer_id: u32,
     pub channels: Vec<ChannelMapping>,
@@ -68,6 +69,34 @@ pub enum SessionEvent {
     UniStream { header: MediaHeader, payload: Bytes },
     /// The control stream ended; the session is unusable.
     ConnectionLost(String),
+}
+
+/// Received independently of the UI event pump (which may be waiting on the room lock).
+#[derive(Clone, Debug)]
+pub struct VoiceAck(tokio::sync::broadcast::Sender<Option<Uuid>>);
+
+impl VoiceAck {
+    /// Callers serialize transitions. On ambiguity reconnect instead of consuming a late reply.
+    pub async fn join(&self, tx: &mpsc::Sender<ClientMessage>, connection: &Connection, channel_id: Uuid) -> Result<(), String> {
+        let mut rx = self.0.subscribe();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tx.send(ClientMessage::JoinVoice { channel_id }).await.ok()?;
+            loop {
+                match rx.recv().await.ok()? {
+                    Some(id) if id != channel_id => continue,
+                    result => return Some(result.is_some()),
+                }
+            }
+        }).await;
+        match reply {
+            Ok(Some(true)) => Ok(()),
+            Ok(Some(false)) => Err("room refused".into()),
+            _ => {
+                connection.close(0u32.into(), b"room acknowledgement lost");
+                Err("Voice join not acknowledged".into())
+            }
+        }
+    }
 }
 
 impl Session {
@@ -112,7 +141,9 @@ pub async fn connect(
         issue.clone(),
     )?;
 
-    let mut endpoint = Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))
+    let socket = finch_protocol::transport::bind_media(SocketAddr::from(([0, 0, 0, 0], 0)))
+        .map_err(|e| ClientError::Quic(e.to_string()))?;
+    let mut endpoint = Endpoint::new(Default::default(), None, socket, Arc::new(quinn::TokioRuntime))
         .map_err(|e| ClientError::Quic(e.to_string()))?;
     endpoint.set_default_client_config(client_config);
 
@@ -151,7 +182,7 @@ pub async fn connect(
     let encoded = encode_message(&ClientMessage::Authenticate {
         token: params.token,
         supports_voice_extensions: true,
-        client_level: finch_protocol::CLIENT_LEVEL_1_8,
+        client_level: finch_protocol::CLIENT_LEVEL_1_9,
     })?;
     send_stream
         .write_all(&encoded)
@@ -216,6 +247,8 @@ pub async fn connect(
 
     // Task 2: Incoming Control Stream Receiver
     let control_events = event_tx.clone();
+    let voice_ack = VoiceAck(tokio::sync::broadcast::channel(8).0);
+    let room_result = voice_ack.clone();
     let reader_conn = connection.clone();
     tokio::spawn(async move {
         let mut chunk_buf = vec![0u8; 4096];
@@ -225,6 +258,18 @@ pub async fn connect(
             loop {
                 match decode_message::<ServerMessage>(&mut frame_buf) {
                     Ok(msg) => {
+                        match &msg {
+                            ServerMessage::UserJoinedVoice { peer_id, channel_id, .. } if *peer_id == session_peer_id => {
+                                let _ = room_result.0.send(Some(*channel_id));
+                            }
+                            ServerMessage::Error { code: 429, message } if message.ends_with("too many room joins") => {
+                                let _ = room_result.0.send(None);
+                            }
+                            ServerMessage::Error { code: 404, message } if message == "Voice room unavailable" => {
+                                let _ = room_result.0.send(None);
+                            }
+                            _ => {}
+                        }
                         if control_events.send(SessionEvent::Control(msg)).await.is_err() {
                             return;
                         }
@@ -334,6 +379,7 @@ pub async fn connect(
         Session {
             connection,
             control_tx,
+            voice_ack,
             user_id,
             session_peer_id,
             channels,

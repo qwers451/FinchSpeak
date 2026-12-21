@@ -1,0 +1,73 @@
+.overlay:has(.gallery-viewer), .overlay:has(.channel-gallery) {
+  padding: clamp(6px, 2vmin, 20px);
+  z-index: 51;
+}
+.overlay:has(.gallery-viewer) { z-index: 52; }
+.modal:has(> .gallery-viewer), .modal:has(> .channel-gallery) {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: clamp(8px, 2vmin, 20px);
+  scrollbar-gutter: auto;
+}
+.modal:has(> .channel-gallery) { max-height: min(100%, 800px); }
+.modal:has(> .gallery-viewer) .modal-heading, .modal:has(> .channel-gallery) .modal-heading {
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+}
+.modal:has(> .gallery-viewer) .modal-title {
+  font-size: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gallery-viewer {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: auto auto;
+  gap: 8px;
+}
+.img-viewer.gallery-stage {
+  grid-column: 1 / -1;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+.img-viewer.gallery-stage img {
+  flex: none;
+  max-width: none;
+  max-height: none;
+}
+.gallery-controls { justify-content: flex-end; }
+.gallery-controls .btn, .gallery-zoom .btn { font-variant-numeric: tabular-nums; min-width: 32px; }
+.gallery-controls .attachment-download-progress { max-width: 96px; }
+.channel-gallery {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  flex: 1;
+}
+.gallery-scroll { overflow: auto; overscroll-behavior: contain; }
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr));
+  gap: 16px;
+  padding: 3px 4px 16px;
+}
+.gallery-grid.gallery-files { grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); }
+.gallery-entry { min-width: 0; }
+.gallery-entry .file { width: 100%; min-width: 0; }
+.gallery-entry .img-thumb { width: 100% !important; height: auto !important; aspect-ratio: 4 / 3; }
+.gallery-entry .img-thumb img { object-fit: cover; }
+.mhead .search-box .input { max-width: 100%; }
+@media (max-width: 560px) {
+  .gallery-viewer { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) auto auto; }
+  .gallery-zoom, .gallery-controls { justify-content: center; }
+}

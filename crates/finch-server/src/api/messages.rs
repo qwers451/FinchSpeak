@@ -17,6 +17,8 @@ pub struct HistoryQuery {
     pub before: Option<i64>,
     /// Cursor: only messages older than this message id (UUID v7, time-ordered).
     pub before_id: Option<String>,
+    #[serde(default)]
+    pub attachments_only: bool,
     pub limit: Option<u32>,
 }
 
@@ -46,14 +48,20 @@ pub async fn channel_messages_handler(
     }
 
     // Fetch messages with author display_name
+    let gallery = if query.attachments_only {
+        "AND m.id IN (SELECT message_id FROM attachments WHERE message_id IS NOT NULL)"
+    } else {
+        ""
+    };
     let mut rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<i64>, i64, Option<String>)>(
-        "SELECT m.id, m.author_id, COALESCE(NULLIF(TRIM(u.display_name), ''), u.username), m.content, m.reply_ref, m.edited_at, m.created_at, m.client_msg_id
+        &format!("SELECT m.id, m.author_id, COALESCE(NULLIF(TRIM(u.display_name), ''), u.username), m.content, m.reply_ref, m.edited_at, m.created_at, m.client_msg_id
          FROM messages m
          JOIN users u ON m.author_id = u.id
          WHERE m.channel_id = ? AND m.created_at < ?
            AND (? IS NULL OR m.id < ?)
+           {gallery}
          ORDER BY m.created_at DESC, m.id DESC
-         LIMIT ?"
+         LIMIT ?")
     )
     .bind(&channel_id_str)
     .bind(before)
@@ -186,14 +194,8 @@ pub async fn delete_message_handler(
     if others && !crate::permissions::allows(&auth.role, crate::permissions::Permission::DeleteAnyMessage) {
         return Err(ServerError::Forbidden);
     }
-    let files: Vec<String> = sqlx::query_scalar("SELECT storage_path FROM attachments WHERE message_id = ?")
-        .bind(id.to_string())
-        .fetch_all(&state.pool)
-        .await?;
     sqlx::query("DELETE FROM messages WHERE id = ?").bind(id.to_string()).execute(&state.pool).await?;
-    for path in files {
-        let _ = std::fs::remove_file(path);
-    }
+    crate::cleanup::drain_attachment_queue(&state.pool).await;
     if others {
         crate::audit::record(&state.pool, &auth, "message_deleted", Some(&id.to_string()), Some(&format!("channel {channel_id}"))).await;
     }

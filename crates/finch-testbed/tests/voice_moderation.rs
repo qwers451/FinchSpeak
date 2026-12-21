@@ -124,6 +124,9 @@ async fn moving_someone_targets_the_selected_device() -> anyhow::Result<()> {
     other_device.control_tx.send(ClientMessage::JoinVoice { channel_id: voice_id }).await?;
     alice.expect_control(WAIT, |m| matches!(m, ServerMessage::UserJoinedVoice { peer_id, .. } if *peer_id == other_peer).then_some(())).await?;
 
+    assert_eq!(status(&moderator.api.moderate_voice(alice_id, "mute").await.unwrap_err()), Some(400));
+    moderator.api.moderate_voice_peer(alice_id, other_peer, "mute").await?;
+    alice.expect_control(WAIT, |m| matches!(m, ServerMessage::ServerMuteChanged { peer_id, server_muted: true } if *peer_id == other_peer).then_some(())).await?;
     moderator.api.move_voice(alice_id, other_peer, lounge_id).await?;
     let move_delivered = tokio::time::timeout(WAIT, async {
         while let Some(event) = other_events.recv().await {

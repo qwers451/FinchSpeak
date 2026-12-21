@@ -73,7 +73,7 @@ async fn fifty_people_voice_chat_and_two_screen_shares() -> anyhow::Result<()> {
     let sharer_peers: Vec<u32> = (0..SHARERS).map(|i| clients[SPEAKERS + i].session.session_peer_id).collect();
     for i in 0..SHARERS {
         let sharer = &clients[SPEAKERS + i];
-        sharer.send(ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 1920, height: 1080, fps: 30 }).await?;
+        sharer.send(ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 1920, height: 1080, fps: 30 }).await?;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     for i in 0..SHARERS {

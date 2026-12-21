@@ -12,7 +12,8 @@ import { describeError } from '../i18n/errors';
 import { setPendingInvite } from './inviteLink';
 import { setProfileMessage, setProfileOpen } from './profileState';
 
-export const [currentUser, setCurrentUser] = createSignal<User | null>(null);
+import { currentUser, setCurrentUser } from './sessionOwner';
+export { currentUser, setCurrentUser };
 const REMEMBER_KEY = 'finchspeak.login';
 const DEFAULT_SERVER = '';
 
@@ -29,6 +30,9 @@ function remember(serverUrl: string, username: string) {
 }
 const remembered = readRemembered();
 export const [serverUrl, setServerUrl] = createSignal<string>(remembered.serverUrl);
+// The sign-in form can change while the original request is in flight.
+let authenticatedServer: string | null = null;
+export const sessionServer = () => authenticatedServer ?? serverUrl();
 export const [rememberedUsername, setRememberedUsername] = createSignal<string>(remembered.username);
 export const [authLoading, setAuthLoading] = createSignal<boolean>(false);
 export const [resuming, setResuming] = createSignal<boolean>(false);
@@ -72,10 +76,12 @@ export async function loginUser(username: string, password: string, stay = true)
   try {
     await settleResumeInFlight();
     lastAttempt = { kind: 'login', username, password, stay };
-    const user = await api.login(serverUrl(), username, password, stay);
+    const address = serverUrl();
+    const user = await api.login(address, username, password, stay);
+    authenticatedServer = address;
     lastAttempt = null;
     staleResumeHeld = false;
-    remember(serverUrl(), username);
+    remember(address, username);
     setRememberedUsername(username);
     setPendingInvite(null);
     setCurrentUser(user);
@@ -100,11 +106,13 @@ export async function registerUser(username: string, displayName: string, passwo
   try {
     await settleResumeInFlight();
     lastAttempt = { kind: 'register', username, displayName, password, inviteCode, stay };
-    const user = await api.register(serverUrl(), username, displayName, password, inviteCode, stay);
+    const address = serverUrl();
+    const user = await api.register(address, username, displayName, password, inviteCode, stay);
+    authenticatedServer = address;
     lastAttempt = null;
     staleResumeHeld = false;
     setPendingInvite(null);
-    remember(serverUrl(), username);
+    remember(address, username);
     setRememberedUsername(username);
     setCurrentUser(user);
     await loadChannels();
@@ -194,9 +202,10 @@ async function attemptResume(): Promise<boolean> {
   const generation = attemptGeneration;
   // Stale once the user cancelled the retries (typed or signed in) or signed in meanwhile.
   const stale = () => generation !== attemptGeneration || currentUser() !== null;
+  const address = serverUrl();
   let user: User | null;
   try {
-    user = await api.resumeSession(serverUrl(), username);
+    user = await api.resumeSession(address, username);
   } catch (err: any) {
     if (stale()) return false;
     setAuthError(String(err));
@@ -217,6 +226,7 @@ async function attemptResume(): Promise<boolean> {
   }
   cancelResumeRetry();
   if (!user) return false;
+  authenticatedServer = address;
   setAuthError(null);
   setCurrentUser(user);
   // The generation is taken after this attempt's own cancelResumeRetry(); a later cancel or a sign-out makes it stale.
@@ -285,6 +295,7 @@ export async function logoutUser() {
   setProfileOpen(false);
   setProfileMessage(null);
   setCurrentUser(null);
+  authenticatedServer = null;
   // A token the server already revoked (401) is signed out all the same: nothing is left to end.
   if (failure && !/\bHTTP 401\b/.test(String(failure))) setAppError(describeError(failure));
 }

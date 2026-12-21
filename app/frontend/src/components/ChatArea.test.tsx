@@ -1,13 +1,15 @@
 import { render } from 'solid-js/web';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
-import { setCurrentUser } from '../stores/authStore';
-import { setUnread, resetActivity } from '../stores/activityStore';
-import { handleIncomingMessage, messages, replyingTo, sendMessage, setActiveChannel, setChatLoading, setMessages, setReplyingTo } from '../stores/chatStore';
+import { setCurrentUser, setServerUrl } from '../stores/authStore';
+import { beginRecording, cancelRecording } from './chat/VoiceNote';
+import { setUnread, resetActivity, unread } from '../stores/activityStore';
+import { handleReactionChanged, handleIncomingMessage, handleMessageEdited, messages, replyingTo, selectChannel, sendMessage, setActiveChannel, setChatLoading, setMessages, setReplyingTo } from '../stores/chatStore';
 import { setPendingFiles } from '../stores/attachmentStore';
+import { saveToOutbox } from '../stores/outbox';
 import { resetDraftCache } from '../stores/drafts';
 import { DEFAULT_PREFS, setPrefs } from '../stores/settingsStore';
-import { setConnectionStatus, setKnownUsers } from '../stores/sessionStore';
+import { setConnectionStatus, setKnownUsers, setServerFeatures } from '../stores/sessionStore';
 import type { Channel, Message, User } from '../types';
 import { clearToasts } from '../ui';
 import { ChatArea } from './ChatArea';
@@ -48,8 +50,10 @@ beforeEach(() => {
   resetActivity();
   clearToasts();
   setCurrentUser(me);
+  setServerUrl('https://one.example');
   setKnownUsers([me, bob, dave]);
   setConnectionStatus('connected');
+  setServerFeatures([]);
   setActiveChannel(channel);
   setMessages([]);
   setReplyingTo(null);
@@ -82,6 +86,42 @@ it('draws the "New messages" divider where the server says the unread part begin
   const rows = Array.from(host.querySelector('.message-list')!.children).map((el) => el.className.split(' ')[0]);
   expect(rows).toEqual(['daysep', 'msg', 'daysep', 'msg', 'msg']);
   expect(host.querySelector('.daysep.new')?.textContent).toBe('New messages');
+});
+
+it('FS-012 acknowledges delayed history in each focused channel', async () => {
+  vi.useFakeTimers();
+  const report = vi.spyOn(api, 'markChannelRead').mockResolvedValue();
+  const second = { ...channel, id: 'c2' };
+  const fetch = vi.spyOn(api, 'fetchChannelMessages')
+    .mockResolvedValueOnce({ channel_id: 'c1', has_more: false, messages: [msg('a1', bob, 1), msg('a2', bob, 2)] })
+    .mockResolvedValueOnce({ channel_id: 'c2', has_more: false, messages: [msg('b1', bob, 3)] });
+  mount();
+  await selectChannel(channel);
+  await vi.advanceTimersByTimeAsync(400);
+  await selectChannel(second);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(report.mock.calls).toEqual([['c1', 'a2'], ['c2', 'b1']]);
+});
+
+it('FS-012 preserves background unread history until the displayed chat gains focus', async () => {
+  vi.useFakeTimers();
+  const report = vi.spyOn(api, 'markChannelRead').mockResolvedValue();
+  const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+  setUnread({ c1: { count: 1, mention: false, firstUnreadId: 'background' } });
+  vi.spyOn(api, 'fetchChannelMessages').mockResolvedValue({ channel_id: 'c1', has_more: false, messages: [msg('background', bob, 1)] });
+  const host = mount();
+  await selectChannel(channel);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(host.querySelector('[data-message-id="background"]')).not.toBeNull();
+  expect(unread().c1?.count).toBe(1);
+  expect(report).not.toHaveBeenCalled();
+
+  focus.mockReturnValue(true);
+  window.dispatchEvent(new Event('focus'));
+  await vi.advanceTimersByTimeAsync(400);
+  expect(report).toHaveBeenCalledWith('c1', 'background');
+  expect(unread().c1).toBeUndefined();
 });
 
 it('highlights a message that mentions me and renders known mentions as chips', () => {
@@ -126,6 +166,23 @@ it('sends on Enter, keeps Shift+Enter for a new line, and clears the field', asy
   expect(box.value).toBe('');
 });
 
+it('sends a 32,000-code-point draft on an updated server and stops at one more', async () => {
+  setServerFeatures(['long_chat_messages']);
+  const send = vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+  const host = mount();
+  const box = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+  const content = '🎵'.repeat(32_000);
+  type(box, content + '🎵');
+  expect(host.querySelector('.composer')?.textContent).toContain('1 over');
+  press(box, 'Enter');
+  expect(send).not.toHaveBeenCalled();
+
+  type(box, `  ${content}\n`);
+  press(box, 'Enter');
+  await flush();
+  expect(send).toHaveBeenCalledWith('c1', content, [], expect.any(String), undefined);
+});
+
 it('refuses to send more than 4000 characters and says by how much', async () => {
   const send = vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
   const host = mount();
@@ -161,6 +218,17 @@ it('suggests members after @ and inserts the chosen login', async () => {
   expect(host.querySelector('[role="listbox"]')).toBeNull();
 });
 
+it('FS-016 clamps the mention cursor if a candidate leaves', async () => {
+  const box = mount().querySelector<HTMLTextAreaElement>('textarea')!;
+  type(box, 'ping @');
+  await flush();
+  press(box, 'ArrowDown');
+  setKnownUsers([me, bob]);
+  press(box, 'Enter');
+  await flush();
+  expect(box.value).toContain('@bob');
+});
+
 it('opens the mention list and the emoji picker inside the input anchor, above the field', async () => {
   const host = mount();
   const box = host.querySelector<HTMLTextAreaElement>('textarea')!;
@@ -190,6 +258,28 @@ it('finds the @word under the caret and ignores addresses', () => {
   expect(mentionAt('hello @bo and more', 9)).toEqual({ start: 6, query: 'bo' });
   expect(mentionAt('mail a@bo', 9)).toBeNull();
   expect(mentionAt('no mention', 10)).toBeNull();
+});
+
+it('FS-017/018 keeps rejected edits and ignores IME confirmation', async () => {
+  const save = vi.spyOn(api, 'editMessage').mockRejectedValue('offline');
+  setMessages([msg('m', me, 0, { content: 'original' })]);
+  const host = mount();
+  button(host, 'Edit message').click();
+  await flush();
+  const box = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')!;
+  type(box, 'still here');
+  box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+  expect(save).not.toHaveBeenCalled();
+  press(box, 'Enter');
+  await flush();
+  expect(save).toHaveBeenCalledOnce();
+  expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')?.value).toBe('still here');
+});
+
+it('FS-059 updates the reply draft after the quoted message changes', () => {
+  setReplyingTo(msg('a', bob, 0));
+  handleMessageEdited({ message_id: 'a', content: 'corrected', edited_at: 4 });
+  expect(replyingTo()?.content).toBe('corrected');
 });
 
 it('editing keeps the message until saved, Esc cancels, Enter saves through the server', async () => {
@@ -229,14 +319,63 @@ it('deleting asks first, and only the author (or an admin) is offered it', async
   expect(remove).toHaveBeenCalledWith('mine');
 });
 
+it('FS-006 locked recording blocks the hidden draft until cancellation', async () => {
+  const send = vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+  vi.spyOn(api, 'voiceNoteStart').mockResolvedValue();
+  vi.spyOn(api, 'voiceNoteCancel').mockResolvedValue();
+  const host = mount();
+  const box = host.querySelector('textarea')!;
+  type(box, 'invisible-draft');
+  await beginRecording('locked');
+  try {
+    button(host, 'Send').click();
+    press(box, 'Enter');
+    expect(send).not.toHaveBeenCalled();
+  } finally { await cancelRecording(); }
+  expect(host.querySelector('textarea')!.value).toBe('invisible-draft');
+});
+
+it('FS-058 keeps the draft and file when all 50 queue entries await confirmation', async () => {
+  const send = vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+  for (let i = 0; i < 50; i++) await sendMessage('pending-' + i);
+  setPendingFiles([{ key: 'file', status: 'ready', size: 1, name: 'kept.txt', info: { id: 'file', filename: 'kept.txt', size_bytes: 1, content_type: 'text/plain', url: '' } }]);
+  const host = mount();
+  const box = host.querySelector('textarea')!;
+  type(box, 'draft 51');
+  press(box, 'Enter');
+  expect(box.value).toBe('draft 51');
+  expect(host.textContent).toContain('kept.txt');
+  expect(send).toHaveBeenCalledTimes(50);
+});
+
 it('an unsent message shows Not sent with Retry and Delete', async () => {
   const send = vi.spyOn(api, 'sendTextMessage').mockResolvedValue();
+  saveToOutbox({ client_msg_id: 'x', channel_id: 'c1', content: 'Did anyone see the patch notes?', timestamp: T0, attachments: [], failed: true });
   setMessages([msg('local-x', me, 0, { state: 'failed', failure: 'offline', client_msg_id: 'x', content: 'Did anyone see the patch notes?' })]);
   const host = mount();
   expect(host.querySelector('.msg.failed')?.textContent).toContain('Not sent');
   Array.from(host.querySelectorAll('.msg.failed button')).find((b) => b.textContent === 'Retry')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   await flush();
   expect(send).toHaveBeenCalledWith('c1', 'Did anyone see the patch notes?', [], 'x', undefined);
+});
+
+it('lights the garland only when three different people react live', async () => {
+  vi.useFakeTimers();
+  setMessages([msg('a', bob, 0, { reactions: [{ emoji: '🎄', user_ids: ['me', 'bob'] }] }),
+    msg('b', bob, 1, { reactions: [{ emoji: '🎄', user_ids: ['me', 'bob', 'dave'] }] })]);
+  const host = mount();
+  const lights = () => host.querySelectorAll('.reaction-garland');
+  const react = (user_id: string) => handleReactionChanged({ message_id: 'a', user_id, emoji: '🎄', added: true });
+  expect(lights()).toHaveLength(0);
+  react('me');
+  expect(lights()).toHaveLength(0);
+  react('dave');
+  expect(lights()).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(800);
+  react('fourth');
+  await vi.advanceTimersByTimeAsync(500);
+  expect(lights()).toHaveLength(0);
+  vi.useRealTimers();
 });
 
 it('reaction chips show who reacted, mark mine, and toggle on click', async () => {
@@ -700,4 +839,60 @@ it('a picture that loads late keeps a reader at the bottom there, but leaves a r
   height = 1800;
   img.dispatchEvent(new Event('load'));
   expect(list.scrollTop).toBe(100);
+});
+
+it('caps an automatic gallery scan and resumes on request', async () => {
+  let index = 0;
+  const page = vi.spyOn(api, 'fetchChannelMessages').mockImplementation(async () => ({
+    channel_id: 'c1', messages: [msg(String(++index), bob, 10)], has_more: index < 8,
+  }));
+  button(mount(), 'Channel attachments').click();
+  await flush();
+  expect(page).toHaveBeenCalledTimes(3);
+  const more = [...document.querySelectorAll('button')].find(item => item.textContent === 'Load more')!;
+  more.click();
+  await flush();
+  expect(page).toHaveBeenCalledTimes(6);
+});
+
+it('finds older channel files by author without changing chat history', async () => {
+  setMessages([msg('recent', me, 100)]);
+  const attachment = { id: 'pdf', filename: 'winter.pdf', size_bytes: 8, content_type: 'application/pdf', url: '/api/files/pdf' };
+  const page = vi.spyOn(api, 'fetchChannelMessages')
+    .mockResolvedValueOnce({ channel_id: 'c1', messages: [msg('recent', me, 100)], has_more: true })
+    .mockResolvedValueOnce({ channel_id: 'c1', messages: [msg('old', bob, 10, { attachments: [attachment] })], has_more: false });
+  const host = mount();
+  expect(button(host, 'Channel attachments')).toBeTruthy();
+  button(host, 'Channel attachments').click();
+  button(document, 'Files').click();
+  const search = document.querySelector<HTMLInputElement>('[aria-label="Search attachments"]')!;
+  type(search, 'MaRLeY');
+  await vi.waitFor(() => expect(button(document, 'Download winter.pdf')).toBeTruthy());
+  expect(page.mock.calls[1]?.[3]).toBe('recent');
+  type(search, 'summer');
+  expect(button(document, 'Download winter.pdf')).toBeNull();
+  expect(messages().map(message => message.id)).toEqual(['recent']);
+});
+
+it('keeps the viewer open when older gallery pages arrive and closes only the viewer on Escape', async () => {
+  const attachment = { id: 'sun', filename: 'sun.jpg', size_bytes: 8, content_type: 'image/jpeg', url: '/api/files/sun' };
+  let finish!: () => void;
+  vi.spyOn(api, 'downloadFile').mockResolvedValue(new ArrayBuffer(8));
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:sun');
+  vi.spyOn(api, 'fetchChannelMessages')
+    .mockResolvedValueOnce({ channel_id: 'c1', messages: [msg('new', me, 100, { attachments: [attachment] })], has_more: true })
+    .mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ channel_id: 'c1', messages: [], has_more: false });
+    }));
+  const host = mount();
+  button(host, 'Channel attachments').click();
+  await vi.waitFor(() => expect(button(document, 'Open sun.jpg')?.disabled).toBe(false));
+  button(document, 'Open sun.jpg').click();
+  await vi.waitFor(() => expect(document.querySelector('.img-viewer img')).toBeTruthy());
+  finish();
+  await flush();
+  expect(document.querySelectorAll('[role=dialog]')).toHaveLength(2);
+  press(document.activeElement!, 'Escape');
+  expect(document.querySelectorAll('[role=dialog]')).toHaveLength(1);
+  expect(document.querySelector('.img-viewer')).toBeNull();
 });

@@ -1,6 +1,8 @@
-import { invoke } from '@tauri-apps/api/core';
+import { nativeSessionGeneration } from '../stores/sessionOwner';
+import { Channel as IpcChannel, invoke } from '@tauri-apps/api/core';
 import { disable, enable, isEnabled } from '@tauri-apps/plugin-autostart';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { ActivityPeriod, MemberActivitySummary, WinterTreeState } from '../types';
 import type { Notice, AuditEntry, DeviceSession, Role, SearchHit, ServerHealth, ServerOverview,UserStatus, AdminUser, Channel, IncomingMessage, Invite, MessageHistory, ScreenSources, User, AudioDevices, VoiceSettings, VoiceParticipant, SessionEvents, SessionSnapshot, ActivityCommand, MusicCommand, MusicEvents, MusicTrack, SoundInfo, AttachmentInfo, VoiceNote } from '../types';
 
 const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -9,7 +11,25 @@ let browserToken: string | null = null;
 let browserServerUrl = 'https://127.0.0.1:8443';
 let browserUser: User | null = null;
 
+export type DownloadProgress = { received: number; total: number | null };
+
+async function browserTree(style?: string): Promise<WinterTreeState> {
+  const response = await fetch(`${browserServerUrl}/api/winter-tree`, {
+    method: style === undefined ? 'GET' : 'POST',
+    headers: { Authorization: `Bearer ${browserToken}`, 'Content-Type': 'application/json' },
+    body: style === undefined ? undefined : JSON.stringify({ style }),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+// A reopened webview must not reuse attempts from the same native login.
+let voiceAttempt = Date.now() * 1000;
+const roomOperation = () => ({ expectedSession: nativeSessionGeneration(), attempt: ++voiceAttempt });
+
 export const api = {
+  winterTree: (): Promise<WinterTreeState> => isTauri() ? invoke('winter_tree') : browserTree(),
+  decorateTree: (style: string): Promise<WinterTreeState> => isTauri() ? invoke('decorate_tree', { style }) : browserTree(style),
   setActivitySharing: async (sessionGeneration: number, peerId: number, enabled: boolean, revision: number): Promise<void> => {
     if (isTauri()) await invoke('set_activity_sharing', { sessionGeneration, peerId, enabled, revision });
   },
@@ -100,6 +120,21 @@ export const api = {
     return null;
   },
 
+  browserFeatures: async (): Promise<string[] | null> => {
+    if (isTauri() || !browserToken) return null;
+    const response = await fetch(`${browserServerUrl}/api/state`, { headers: { Authorization: `Bearer ${browserToken}` } });
+    if (!response.ok) return null;
+    const state: { features?: string[] } = await response.json();
+    return (state.features ?? []).filter((name) => ['member_activity', 'long_chat_messages', 'winter_tree'].includes(name));
+  },
+
+  memberActivity: async (period: ActivityPeriod): Promise<MemberActivitySummary[]> => {
+    if (isTauri()) return invoke('member_activity', { period });
+    const response = await fetch(`${browserServerUrl}/api/activity?period=${period}`, { headers: { Authorization: `Bearer ${browserToken}` } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json();
+  },
+
   trustFingerprint: async (hostname: string, fingerprint: string): Promise<void> => {
     if (isTauri()) {
       return invoke('trust_fingerprint', { hostname, fingerprint });
@@ -138,12 +173,13 @@ export const api = {
     return resp.json();
   },
 
-  fetchChannelMessages: async (channelId: string, before?: number, limit?: number, beforeId?: string): Promise<MessageHistory> => {
+  fetchChannelMessages: async (channelId: string, before?: number, limit?: number, beforeId?: string, attachmentsOnly = false): Promise<MessageHistory> => {
     if (isTauri()) {
-      return invoke('fetch_channel_messages', { channelId, before, beforeId, limit });
+      return invoke('fetch_channel_messages', { channelId, before, beforeId, limit, attachmentsOnly });
     }
     let url = `${browserServerUrl}/api/channels/${channelId}/messages?limit=${limit || 50}`;
     if (before) url += `&before=${before}`;
+    if (attachmentsOnly) url += '&attachments_only=true';
     if (beforeId) url += `&before_id=${beforeId}`;
     const resp = await fetch(url, {
       headers: { Authorization: `Bearer ${browserToken}` },
@@ -261,13 +297,40 @@ export const api = {
     return resp.arrayBuffer();
   },
 
-  downloadFile: async (id: string): Promise<ArrayBuffer> => {
+  downloadFile: async (id: string, onProgress?: (progress: DownloadProgress) => void): Promise<ArrayBuffer> => {
     if (isTauri()) {
-      return invoke('download_file', { id });
+      if (!onProgress) return invoke('download_file', { id });
+      const progress = new IpcChannel<[number, number | null]>();
+      progress.onmessage = ([received, total]) => onProgress({ received, total });
+      return invoke('download_file_with_progress', { id, onProgress: progress });
     }
     const resp = await fetch(`${browserServerUrl}/api/files/${id}`, { headers: { Authorization: `Bearer ${browserToken}` } });
     if (!resp.ok) throw new Error(`Download failed: ${resp.status}`);
-    return resp.arrayBuffer();
+    if (!onProgress || !resp.body) return resp.arrayBuffer();
+
+    const total = Number(resp.headers.get('Content-Length')) || null;
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    onProgress({ received, total });
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.byteLength;
+        onProgress({ received, total });
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const data = new Uint8Array(received);
+    let offset = 0;
+    for (const chunk of chunks) {
+      data.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return data.buffer;
   },
 
   editMessage: async (messageId: string, content: string): Promise<void> => {
@@ -330,13 +393,13 @@ export const api = {
   // Voice
   joinVoiceChannel: async (channelId: string, shortId: number): Promise<void> => {
     if (isTauri()) {
-      return invoke('join_voice_channel', { channelId, shortId });
+      return invoke('join_voice_channel', { channelId, shortId, ...roomOperation() });
     }
   },
 
   leaveVoiceChannel: async (): Promise<void> => {
     if (isTauri()) {
-      return invoke('leave_voice_channel');
+      return invoke('leave_voice_channel', roomOperation());
     }
   },
 
@@ -444,8 +507,8 @@ export const api = {
     if (isTauri()) return invoke('backup_now');
   },
 
-  moderateVoice: async (userId: string, action: 'kick' | 'mute' | 'unmute'): Promise<void> => {
-    if (isTauri()) return invoke('moderate_voice', { userId, action });
+  moderateVoice: async (userId: string, action: 'kick' | 'mute' | 'unmute', peerId: number): Promise<void> => {
+    if (isTauri()) return invoke('moderate_voice', { userId, action, peerId });
   },
 
   moveVoice: async (userId: string, peerId: number, channelId: string): Promise<void> => {
@@ -500,10 +563,14 @@ export const api = {
     return { monitors: [], windows: [] };
   },
 
-  startScreenShare: async (kind: 'monitor' | 'window', id: number, withAudio = false, audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30): Promise<number | void> => {
+  startScreenShare: async (kind: 'monitor' | 'window' | 'game', id: number, withAudio = false, audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps: import('../types').ShareBitrate | undefined, attemptId: number, expectedSession: number | null): Promise<number | void> => {
     if (isTauri()) {
-      return invoke('start_screen_share', { kind, id, withAudio, audioScope, fps });
+      return invoke('start_screen_share', { kind, id, withAudio, audioScope, fps, bitrateKbps, attemptId, expectedSession });
     }
+  },
+
+  cancelScreenShare: async (attemptId: number): Promise<void> => {
+    if (isTauri()) await invoke('cancel_screen_share', { attemptId });
   },
 
   stopScreenShare: async (): Promise<void> => {
@@ -512,15 +579,22 @@ export const api = {
     }
   },
 
-  subscribeScreenShare: async (targetUserId: string, targetPeerId: number): Promise<void> => {
+  subscribeScreenShare: async (targetUserId: string, targetPeerId: number, request: {
+    attemptId: number; expectedSession: number | null; receiver: Promise<IpcChannel<ArrayBuffer> | null>; valid: () => boolean;
+  }): Promise<void> => {
     if (isTauri()) {
-      return invoke('subscribe_screen_share', { targetUserId, targetPeerId });
+      const onFrame = await request.receiver;
+      if (!request.valid()) return;
+      if (!onFrame) throw new Error('screen-decoder-unavailable');
+      return invoke('subscribe_screen_share', {
+        targetUserId, targetPeerId, onFrame, attemptId: request.attemptId, expectedSession: request.expectedSession,
+      });
     }
   },
 
-  unsubscribeScreenShare: async (targetUserId: string): Promise<void> => {
+  unsubscribeScreenShare: async (targetUserId: string, targetPeerId: number, attemptId: number): Promise<void> => {
     if (isTauri()) {
-      return invoke('unsubscribe_screen_share', { targetUserId });
+      return invoke('unsubscribe_screen_share', { targetUserId, targetPeerId, attemptId });
     }
   },
 

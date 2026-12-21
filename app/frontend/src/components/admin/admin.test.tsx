@@ -228,7 +228,7 @@ it('a moderator can silence and remove a member in the room, but not an admin', 
   await flush();
   button('Remove from the room').click();
   await flush();
-  expect(moderate.mock.calls).toEqual([['alice', 'mute'], ['alice', 'kick']]);
+  expect(moderate.mock.calls).toEqual([['alice', 'mute', 2], ['alice', 'kick', 2]]);
   host.querySelector('[data-peer-id="3"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
   await flush();
   expect(button('Silence for everyone')).toBeUndefined();
@@ -251,7 +251,7 @@ it('an admin may moderate everybody; a server-muted person shows the badge and c
   await flush();
   button('Allow to speak').click();
   await flush();
-  expect(moderate).toHaveBeenCalledWith('alice', 'unmute');
+  expect(moderate).toHaveBeenCalledWith('alice', 'unmute', 2);
 });
 
 it('members get no moderation actions', async () => {

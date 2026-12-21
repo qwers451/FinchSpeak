@@ -150,6 +150,23 @@ pub struct AudioEngineHandle {
 struct ScreenShareLifecycle {
     generation: u64,
     active: bool,
+    attempt_id: u64,
+    last_attempt: u64,
+}
+
+pub(crate) struct ScreenWatch {
+    pub attempt_id: u64,
+    pub generation: u64,
+    pub user_id: uuid::Uuid,
+    pub peer_id: u32,
+    pub ready: bool,
+    pub result: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ScreenWatchState {
+    pub last_attempt: u64,
+    pub current: Option<ScreenWatch>,
 }
 
 #[derive(Clone)]
@@ -162,6 +179,8 @@ pub struct AppState {
     pub auth_token: Arc<RwLock<Option<String>>>,
     pub current_user: Arc<RwLock<Option<UserDto>>>,
     pub quic_connection: Arc<RwLock<Option<quinn::Connection>>>,
+    pub voice_uuid: Arc<RwLock<Option<uuid::Uuid>>>,
+    pub voice_ack: Arc<RwLock<Option<finch_client_core::session::VoiceAck>>>,
     pub control_tx: Arc<RwLock<Option<mpsc::Sender<ClientMessage>>>>,
     pub session_peer_id: Arc<AtomicU32>,
     pub current_voice_channel: Arc<RwLock<Option<u32>>>,
@@ -182,13 +201,14 @@ pub struct AppState {
     pub ping_rtt_ms: Arc<AtomicU64>,
     pub audio_diagnostics: Arc<crate::audio_diagnostics::AudioDiagnostics>,
     /// Serialize explicit room changes with automatic reconnect membership restoration.
+    pub room_attempt: Arc<AtomicU64>,
     pub voice_transition: Arc<Mutex<()>>,
     /// Receiving side of the screen share being watched (at most one at a time).
     pub screen_viewer: Arc<Mutex<ScreenViewer>>,
     /// Session peer id of the sharer being watched; 0 = not watching.
     pub viewing_peer: Arc<AtomicU32>,
-    /// User whose share we watch; used to subscribe again after a reconnect.
-    pub viewing_user: Arc<RwLock<Option<uuid::Uuid>>>,
+    pub(crate) screen_watch: Arc<Mutex<ScreenWatchState>>,
+    pub(crate) screen_peer_supported: Arc<AtomicBool>,
     /// Our own running screen share, if any.
     pub screen_sharer: Arc<std::sync::Mutex<Option<ScreenSharer>>>,
     /// The sound of our shared screen, when we chose to share it.
@@ -207,6 +227,7 @@ pub struct AppState {
     /// Pending TOFU fingerprint to be accepted: (hostname, fingerprint)
     pub pending_fingerprint: Arc<RwLock<Option<(String, String)>>>,
     /// Screen video channel to WebCodecs in Webview
+    pub(crate) video_backlog: Arc<std::sync::Mutex<crate::connection::VideoBacklog>>,
     pub video_channel: Arc<RwLock<Option<tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>>>>,
     pub audio_engine: Arc<Mutex<crate::audio_engine::AudioEngine>>,
     /// Read by the audio worker thread when it opens devices, hence a std lock.
@@ -258,9 +279,28 @@ impl AppState {
         self.melody.set_room(room);
     }
 
-    pub(crate) fn reserve_screen_share(&self) -> Result<ScreenShareReservation, String> {
-        let generation = self.begin_screen_share()?;
+    pub(crate) fn reserve_screen_attempt(&self, attempt_id: u64) -> Result<ScreenShareReservation, String> {
+        let generation = self.begin_screen_attempt(attempt_id)?;
         Ok(ScreenShareReservation { state: self.clone(), generation, committed: false })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_screen_share(&self) -> Result<ScreenShareReservation, String> {
+        self.reserve_screen_attempt(self.screen_share_generation()? + 1)
+    }
+
+    /// Remember even a cancellation that overtook its start IPC. Invalidate preflight
+    /// immediately, including while Start is waiting for a control queue permit.
+    pub(crate) fn cancel_screen_attempt(&self, attempt_id: u64) -> Result<Option<u64>, String> {
+        let mut lifecycle = self.screen_share_lifecycle.lock().map_err(|_| "screen share state poisoned".to_string())?;
+        lifecycle.last_attempt = lifecycle.last_attempt.max(attempt_id);
+        if !lifecycle.active || lifecycle.attempt_id != attempt_id { return Ok(None); }
+        if self.screen_sharer.lock().map_err(|_| "screen share state poisoned".to_string())?.is_none() {
+            lifecycle.active = false;
+            return Ok(None);
+        }
+        // Installed workers need a serialized Stop alongside the control message.
+        Ok(Some(lifecycle.generation))
     }
 
     pub(crate) fn screen_share_generation(&self) -> Result<u64, String> {
@@ -268,14 +308,22 @@ impl AppState {
             .map_err(|_| "screen share state poisoned".to_string())
     }
 
-    /// Reserve one share identity before starting video or audio workers.
+    #[cfg(test)]
     pub(crate) fn begin_screen_share(&self) -> Result<u64, String> {
+        self.begin_screen_attempt(self.screen_share_generation()? + 1)
+    }
+
+    /// Reserve one share identity before starting video or audio workers.
+    fn begin_screen_attempt(&self, attempt_id: u64) -> Result<u64, String> {
         let mut lifecycle = self.screen_share_lifecycle.lock().map_err(|_| "screen share state poisoned".to_string())?;
+        if attempt_id <= lifecycle.last_attempt { return Err("screen-share-ended-before-start".into()); }
+        lifecycle.last_attempt = attempt_id;
         if lifecycle.active || self.screen_sharer.lock().map_err(|_| "screen share state poisoned".to_string())?.is_some() {
             return Err("You are already sharing your screen".into());
         }
         lifecycle.generation = lifecycle.generation.wrapping_add(1);
         lifecycle.active = true;
+        lifecycle.attempt_id = attempt_id;
         Ok(lifecycle.generation)
     }
 
@@ -313,13 +361,30 @@ impl AppState {
         was_active || had_sharer
     }
 
-    /// Forget the screen share we were watching.
+    /// Forget the screen share we were trying to watch or already watching.
     pub async fn stop_watching(&self) {
-        let peer_id = self.viewing_peer.swap(0, std::sync::atomic::Ordering::SeqCst);
+        let mut watch = self.screen_watch.lock().await;
+        watch.current = None;
+        self.clear_watch_receiver().await;
+    }
+
+    pub(crate) async fn stop_watching_peer(&self, peer_id: u32) {
+        let mut watch = self.screen_watch.lock().await;
+        if watch.current.as_ref().is_some_and(|target| target.peer_id == peer_id)
+            || self.viewing_peer.load(Ordering::SeqCst) == peer_id
+        {
+            watch.current = None;
+            self.clear_watch_receiver().await;
+        }
+    }
+
+    /// The caller holds screen_watch while resetting the media receiver.
+    pub(crate) async fn clear_watch_receiver(&self) {
+        let peer_id = self.viewing_peer.swap(0, Ordering::SeqCst);
         if peer_id != 0 {
             self.mixer.lock().await.retire_stream(finch_audio::screen_audio_key(peer_id));
         }
-        *self.viewing_user.write().await = None;
+        *self.video_channel.write().await = None;
         *self.screen_viewer.lock().await = ScreenViewer::new();
     }
 
@@ -332,6 +397,8 @@ impl AppState {
             auth_token: Arc::new(RwLock::new(None)),
             current_user: Arc::new(RwLock::new(None)),
             quic_connection: Arc::new(RwLock::new(None)),
+            voice_uuid: Arc::default(),
+            voice_ack: Arc::default(),
             control_tx: Arc::new(RwLock::new(None)),
             session_peer_id: Arc::new(AtomicU32::new(0)),
             current_voice_channel: Arc::new(RwLock::new(None)),
@@ -339,10 +406,12 @@ impl AppState {
             is_deafened: Arc::new(AtomicBool::new(false)),
             mixer: Arc::new(Mutex::new(AudioMixer::new())),
             audio_diagnostics: Arc::new(crate::audio_diagnostics::AudioDiagnostics::default()),
+            room_attempt: Arc::default(),
             voice_transition: Arc::new(Mutex::new(())),
             screen_viewer: Arc::new(Mutex::new(ScreenViewer::new())),
             viewing_peer: Arc::new(AtomicU32::new(0)),
-            viewing_user: Arc::new(RwLock::new(None)),
+            screen_watch: Arc::default(),
+            screen_peer_supported: Arc::default(),
             screen_sharer: Arc::new(std::sync::Mutex::new(None)),
             screen_audio: Arc::new(std::sync::Mutex::new(None)),
             screen_share_lifecycle: Arc::new(std::sync::Mutex::new(ScreenShareLifecycle::default())),
@@ -352,6 +421,7 @@ impl AppState {
             session_generation: Arc::new(AtomicU64::new(0)),
             reconnect_wake: Arc::new(tokio::sync::Notify::new()),
             pending_fingerprint: Arc::new(RwLock::new(None)),
+            video_backlog: Arc::default(),
             video_channel: Arc::new(RwLock::new(None)),
             audio_engine: Arc::new(Mutex::new(crate::audio_engine::AudioEngine::new())),
             audio_devices: Arc::new(std::sync::RwLock::new(AudioDeviceSelection::default())),

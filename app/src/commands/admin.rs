@@ -81,8 +81,8 @@ pub async fn backup_now(state: State<'_, AppState>) -> Result<(), String> {
 
 /// `kick` out of the voice room, `mute` or `unmute` in it.
 #[tauri::command]
-pub async fn moderate_voice(user_id: String, action: String, state: State<'_, AppState>) -> Result<(), String> {
-    api(&state).await?.moderate_voice(parse_user(&user_id)?, &action).await.map_err(|e| e.to_string())
+pub async fn moderate_voice(user_id: String, peer_id: u32, action: String, state: State<'_, AppState>) -> Result<(), String> {
+    api(&state).await?.moderate_voice_peer(parse_user(&user_id)?, peer_id, &action).await.map_err(|e| e.to_string())
 }
 
 /// Move someone who is in a voice room into another voice channel.

@@ -26,10 +26,10 @@ it('takes the unread counts the server reports, with the first unread message', 
   expect(unread()).toEqual({ c1: { count: 3, mention: true, mentions: 1, firstUnreadId: 'm10' } });
 });
 
-it('the open channel is not shown as unread when the window has focus', () => {
+it('retains the open channel unread count until the chat reports what was read', () => {
   setActiveChannel({ id: 'c1', short_id: 1, name: 'general', channel_type: 'text', position: 0, bitrate_kbps: 64 });
   setUnreadFromServer([{ channel_id: 'c1', count: 2, mentions: 0, first_unread_id: 'm1' }]);
-  expect(unread()).toEqual({});
+  expect(unread()).toEqual({ c1: { count: 2, mention: false, mentions: 0, firstUnreadId: 'm1' } });
 });
 
 it('keeps the first unread message of a channel while more arrive', () => {

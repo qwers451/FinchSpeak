@@ -260,14 +260,6 @@ pub async fn delete_channel_handler(
         }
     }
 
-    // Files of the channel's messages go with it.
-    let files: Vec<String> = sqlx::query_scalar(
-        "SELECT a.storage_path FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.channel_id = ?",
-    )
-    .bind(id.to_string())
-    .fetch_all(&state.pool)
-    .await?;
-
     // Send everyone out of the voice room before it disappears.
     for (peer_id, user_id, was_sharing) in state.sessions.close_voice_room(channel.short_id) {
         if was_sharing {
@@ -280,9 +272,7 @@ pub async fn delete_channel_handler(
     }
 
     sqlx::query("DELETE FROM channels WHERE id = ?").bind(id.to_string()).execute(&state.pool).await?;
-    for path in files {
-        let _ = std::fs::remove_file(path);
-    }
+    crate::cleanup::drain_attachment_queue(&state.pool).await;
     state.sessions.broadcast_all(ServerMessage::ChannelDeleted { channel_id: id }).await;
     crate::audit::record(&state.pool, &auth, "channel_deleted", Some(&channel.name), None).await;
     Ok(StatusCode::NO_CONTENT)

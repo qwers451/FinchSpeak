@@ -8,6 +8,7 @@ import { describeError } from '../i18n/errors';
 import { resetScreenState, setEndedShare, setWatching } from './screenState';
 import { playTone, type Tone } from './tones';
 import { prefs } from './settingsStore';
+import { sessionGuard } from './sessionOwner';
 
 export const [activeVoiceChannel, setActiveVoiceChannel] = createSignal<Channel | null>(null);
 export const [isMuted, setIsMuted] = createSignal<boolean>(false);
@@ -195,16 +196,12 @@ function saveVoice() {
 }
 
 // Serialize complete settings snapshots so a slow acknowledgement cannot lose a later change.
-let settingsWrite: Promise<void> = Promise.resolve();
-function queueSettingsWrite(action: () => Promise<void>): Promise<void> {
+let settingsWrite: Promise<unknown> = Promise.resolve();
+function queueSettingsWrite<T>(action: () => Promise<T>): Promise<T> {
   const pending = settingsWrite.then(action);
   settingsWrite = pending.catch(() => {});
   return pending;
 }
-
-/** False after the push-to-talk key failed to register: the backend is then told push-to-talk is off. */
-let pushToTalkKeyRegistered = true;
-const forBackend = (settings: VoiceSettings): VoiceSettings => ({ ...settings, push_to_talk: settings.push_to_talk && pushToTalkKeyRegistered });
 
 /** Change microphone settings; publish/persist only after backend acknowledgement. */
 export function changeVoiceSettings(change: Partial<VoiceSettings>) {
@@ -215,7 +212,7 @@ export function changeVoiceSettings(change: Partial<VoiceSettings>) {
       return;
     }
     try {
-      await api.setVoiceSettings(forBackend(next));
+      await api.setVoiceSettings(next);
     } catch (err) {
       setAppError(describeError(err));
       return;
@@ -255,11 +252,8 @@ export async function chooseHotkey(action: HotkeyAction, key: string | null) {
     return;
   }
   hotkeySignals[action][1](key);
-  if (action === 'push_to_talk') {
-    const wasRegistered = pushToTalkKeyRegistered;
-    pushToTalkKeyRegistered = true;
-    if (!key && voiceSettings().push_to_talk) await changeVoiceSettings({ push_to_talk: false });
-    else if (key && !wasRegistered && voiceSettings().push_to_talk) await changeVoiceSettings({}); // the working key brings push-to-talk back
+  if (action === 'push_to_talk' && !key && voiceSettings().push_to_talk) {
+    await changeVoiceSettings({ push_to_talk: false });
   }
   saveVoice();
 }
@@ -291,18 +285,25 @@ export function shortcutFromEvent(event: Pick<KeyboardEvent, 'code' | 'ctrlKey' 
 export function restoreVoiceSettings() {
   return queueSettingsWrite(async () => {
     const saved = readSavedVoice();
-    if (!saved) return;
+    if (!saved) return true;
+    // Apply the gate before attempting shortcuts. Failed registration must never enable VAD.
+    const settings = { ...saved.settings, key_down: false };
+    try {
+      await api.setVoiceSettings(settings);
+      setVoiceSettings(settings);
+    } catch (err) {
+      setAppError(describeError(err));
+      return false;
+    }
     const failed = (action: HotkeyAction, key: string) => {
       pushToast({ kind: 'warn', title: t('Could not use {key} for "{action}": another program may be using it.', { key, action: t(HOTKEY_LABELS[action]) }) });
     };
     // Each key on its own: one that is taken must not cost the others or the microphone settings.
     // The signals keep the saved key either way, so saving later does not forget it.
-    pushToTalkKeyRegistered = true;
     if (saved.key) {
       try {
         await api.setPushToTalkKey(saved.key);
       } catch {
-        pushToTalkKeyRegistered = false;
         failed('push_to_talk', saved.key);
       }
     }
@@ -317,14 +318,7 @@ export function restoreVoiceSettings() {
       }
       hotkeySignals[action][1](key);
     }
-    try {
-      // The preference stays as saved; only the backend is told false while the key is not registered.
-      const settings = { ...saved.settings, key_down: false, push_to_talk: saved.settings.push_to_talk && !!saved.key };
-      await api.setVoiceSettings(forBackend(settings));
-      setVoiceSettings(settings);
-    } catch (err) {
-      setAppError(describeError(err));
-    }
+    return true;
   });
 }
 
@@ -339,27 +333,22 @@ export function handlePushToTalk(pressed: boolean) {
   feedback(pressed ? 'ptt-on' : 'ptt-off');
 }
 
-/** The last join we sent: when, and the room we were in before it. */
-let joinRequest: { at: number; previous: Channel | null } = { at: 0, previous: null };
-const JOIN_REFUSAL_WINDOW_MS = 3000;
-
-/**
- * The server refused our join. It never moved us, so only the local view goes back to the room we
- * were in before. Nothing is sent to the server, and a share in the room we stay in is not touched.
- */
-export function undoRefusedJoin(now = Date.now()): void {
-  if (now - joinRequest.at >= JOIN_REFUSAL_WINDOW_MS) return;
-  setActiveVoiceChannel(joinRequest.previous);
-  joinRequest = { at: 0, previous: null };
-}
+let roomRequest = 0;
+export const [joiningVoiceChannelId, setJoiningVoiceChannelId] = createSignal<string | null>(null);
 
 export async function joinVoice(channel: Channel) {
+  const request = ++roomRequest;
+  const owner = sessionGuard();
+  const valid = () => request === roomRequest && owner();
+  setJoiningVoiceChannelId(null);
   await restoreAudioDevices();
-  await restoreVoiceSettings();
+  if (!valid() || !await restoreVoiceSettings() || !valid()) return;
   try {
     const previous = activeVoiceChannel();
-    joinRequest = { at: Date.now(), previous };
+    if (!valid()) return;
+    setJoiningVoiceChannelId(channel.id);
     await api.joinVoiceChannel(channel.id, channel.short_id);
+    if (!valid()) return;
     // The backend ends our share (announced by screen-share-ended) and stops the one we watched;
     // only the watched share is cleared here.
     if (previous && previous.id !== channel.id) {
@@ -369,15 +358,23 @@ export async function joinVoice(channel: Channel) {
     setActiveVoiceChannel(channel);
     feedback('join');
   } catch (err) {
+    if (!valid() || err === 'room refused') return;
     console.error('Failed to join voice channel:', err);
     setAppError(t('Could not join voice: {error}', { error: describeError(err) }));
+  } finally {
+    if (valid()) setJoiningVoiceChannelId(null);
   }
 }
 
 export async function leaveVoice() {
+  const request = ++roomRequest;
+  const owner = sessionGuard();
+  const valid = () => request === roomRequest && owner();
+  setJoiningVoiceChannelId(null);
   const wasInRoom = activeVoiceChannel() !== null;
   try {
     await api.leaveVoiceChannel();
+    if (!valid()) return;
     resetScreenState();
     setActiveVoiceChannel(null);
     setSpeakingPeers(new Set<number>());
@@ -389,30 +386,43 @@ export async function leaveVoice() {
   }
 }
 
+async function applyVoiceState(muted: boolean, deafened: boolean, update: () => void) {
+  const current = sessionGuard();
+  try {
+    await api.setVoiceState(muted, deafened);
+  } catch (error) {
+    if (current()) throw error;
+    return;
+  }
+  if (current()) update();
+}
+
 export async function toggleMute() {
   if (isDeafened()) {
     // Unmuting while deafened also turns the sound back on (Discord behaviour).
-    await api.setVoiceState(false, false);
-    setIsDeafened(false);
-    setIsMuted(false);
-    feedback('undeafen');
-    return;
+    return applyVoiceState(false, false, () => {
+      setIsDeafened(false);
+      setIsMuted(false);
+      feedback('undeafen');
+    });
   }
   const next = !isMuted();
-  await api.setVoiceState(next, isDeafened());
-  setIsMuted(next);
-  feedback(next ? 'mute' : 'unmute');
+  return applyVoiceState(next, isDeafened(), () => {
+    setIsMuted(next);
+    feedback(next ? 'mute' : 'unmute');
+  });
 }
 
 export async function toggleDeafen() {
   const next = !isDeafened();
   const previousMute = isMuted();
   const muted = next ? true : mutedBeforeDeafen;
-  await api.setVoiceState(muted, next);
-  if (next) mutedBeforeDeafen = previousMute;
-  setIsDeafened(next);
-  setIsMuted(muted);
-  feedback(next ? 'deafen' : 'undeafen');
+  return applyVoiceState(muted, next, () => {
+    if (next) mutedBeforeDeafen = previousMute;
+    setIsDeafened(next);
+    setIsMuted(muted);
+    feedback(next ? 'deafen' : 'undeafen');
+  });
 }
 
 export function handleUserSpeaking(peerId: number, speaking: boolean) {

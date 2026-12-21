@@ -31,6 +31,7 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool> {
         .run(&pool)
         .await
         .context("Failed to run database migrations")?;
+    crate::cleanup::init_attachment_queue(&pool).await?;
 
     tracing::info!("SQLite database initialized and migrations applied successfully");
 

@@ -24,8 +24,20 @@ const MAX_RTT_MS: u64 = 10_000;
 
 pub type OnError = Arc<dyn Fn(String) + Send + Sync>;
 type Download = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
-/// Writes the whole track to `dest`. Injected so the transport can be tested without a server.
-type Fetch = Arc<dyn Fn(Uuid, PathBuf) -> Download + Send + Sync>;
+/// Writes the whole track to the staging file owned by the playback job.
+type Fetch = Arc<dyn Fn(Uuid, tokio::fs::File) -> Download + Send + Sync>;
+
+struct PartialTrack(PathBuf);
+
+impl Drop for PartialTrack {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("Could not remove a partial music download: {error}");
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Backend {
@@ -304,22 +316,20 @@ async fn run_track(player: Arc<MusicPlayer>, generation: u64, track: MusicTrack,
     let path = tokio::task::spawn_blocking(move || prepare_cache(&location, &metadata)).await.map_err(|e| e.to_string())??;
     let cached = tokio::fs::metadata(&path).await.is_ok_and(|meta| meta.len() == track.size_bytes);
     if !cached {
-        let partial = path.with_extension(format!("{}.{}.part", track.format, Uuid::new_v4()));
-        let downloaded = (backend.fetch)(track.id, partial.clone()).await;
+        let partial_path = path.with_extension(format!("{}.{}.part", track.format, Uuid::new_v4()));
+        // Create the file and install its cleanup guard before yielding to the downloader.
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial_path)
+            .map_err(|e| e.to_string())?;
+        let partial = PartialTrack(partial_path);
+        (backend.fetch)(track.id, tokio::fs::File::from_std(file)).await?;
         if player.generation.load(Ordering::SeqCst) != generation {
-            let _ = tokio::fs::remove_file(&partial).await;
             return Ok(());
         }
-        if let Err(error) = downloaded {
-            let _ = tokio::fs::remove_file(&partial).await;
-            return Err(error);
-        }
-        let size = tokio::fs::metadata(&partial).await.map_err(|e| e.to_string())?.len();
+        let size = tokio::fs::metadata(&partial.0).await.map_err(|e| e.to_string())?.len();
         if size != track.size_bytes {
-            let _ = tokio::fs::remove_file(&partial).await;
             return Err("Music download has the wrong size".into());
         }
-        tokio::fs::rename(&partial, &path).await.map_err(|e| e.to_string())?;
+        std::fs::rename(&partial.0, &path).map_err(|e| e.to_string())?;
     }
     if player.generation.load(Ordering::SeqCst) != generation {
         return Ok(());
@@ -347,12 +357,37 @@ async fn run_track(player: Arc<MusicPlayer>, generation: u64, track: MusicTrack,
 /// Downloads through the pinned REST client. A failure is reported through `music-error` by the caller;
 /// the rest of the room is unaffected.
 fn api_fetch(api: ApiClient) -> Fetch {
-    Arc::new(move |track_id: Uuid, dest: PathBuf| -> Download {
+    Arc::new(move |track_id: Uuid, file: tokio::fs::File| -> Download {
         let api = api.clone();
         Box::pin(async move {
-            api.download_music_file(track_id, &dest).await.map(|_| ()).map_err(|e| e.to_string())
+            api.download_music_file(track_id, file).await.map(|_| ()).map_err(|e| e.to_string())
         })
     })
+}
+
+/// Run at client startup, before any playback jobs can create staging files in this directory.
+pub(crate) fn remove_abandoned_downloads(root: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let parts: Vec<_> = name.split('.').collect();
+        if let [track, "mp3" | "ogg" | "flac" | "wav", download, "part"]
+            | [track, "mp3" | "ogg" | "flac" | "wav", download, "part", "part"] = parts.as_slice()
+            && Uuid::parse_str(track).is_ok()
+            && Uuid::parse_str(download).is_ok()
+            && entry.file_type()?.is_file()
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!("Could not remove an abandoned music download: {error}");
+        }
+    }
+    Ok(())
 }
 
 fn prepare_cache(root: &Path, track: &MusicTrack) -> Result<PathBuf, String> {
@@ -394,6 +429,7 @@ fn prepare_cache(root: &Path, track: &MusicTrack) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use finch_protocol::models::QueueEntry;
+    use tokio::io::AsyncWriteExt;
 
     const FIXTURE: &[u8] = include_bytes!("../../crates/finch-audio/tests/fixtures/music/test.wav");
 
@@ -438,18 +474,19 @@ mod tests {
 
     /// Writes `bytes` to the partial file after `delay`, the way a slow download would.
     fn slow_fetch(bytes: Vec<u8>, delay: Duration) -> Fetch {
-        Arc::new(move |_: Uuid, dest: PathBuf| -> Download {
+        Arc::new(move |_: Uuid, mut file: tokio::fs::File| -> Download {
             let bytes = bytes.clone();
             Box::pin(async move {
                 tokio::time::sleep(delay).await;
-                tokio::fs::write(dest, bytes).await.map_err(|e| e.to_string())
+                file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                file.flush().await.map_err(|e| e.to_string())
             })
         })
     }
 
     /// A download that never finishes, so the state machine can be inspected while loading.
     fn pending_fetch() -> Fetch {
-        Arc::new(|_: Uuid, _: PathBuf| -> Download { Box::pin(std::future::pending()) })
+        Arc::new(|_: Uuid, _: tokio::fs::File| -> Download { Box::pin(std::future::pending()) })
     }
 
     /// Stereo 48 kHz 16-bit silence, long enough to seek past the two-second fixtures.
@@ -613,6 +650,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fs_026_aborted_downloads_release_their_partial_files() {
+        let player = Arc::new(MusicPlayer::default());
+        let room = Uuid::new_v4();
+        let cache = cache_dir("cancelled");
+        let (ready, mut written) = tokio::sync::mpsc::unbounded_channel();
+        let fetch: Fetch = Arc::new(move |_: Uuid, mut file: tokio::fs::File| -> Download {
+            let ready = ready.clone();
+            Box::pin(async move {
+                file.write_all(b"partial track").await.map_err(|e| e.to_string())?;
+                file.flush().await.map_err(|e| e.to_string())?;
+                ready.send(()).map_err(|e| e.to_string())?;
+                std::future::pending().await
+            })
+        });
+        for _ in 0..10 {
+            player.set_room(Some(room));
+            player.receive_with(
+                room, state(playing(track(4096), 0, 0, false)), 0, 0,
+                backend(cache.clone(), fetch.clone(), noop_error()),
+            );
+            tokio::time::timeout(Duration::from_secs(5), written.recv()).await.unwrap().unwrap();
+            let job = player.job.lock().unwrap().take().unwrap();
+            player.set_room(None);
+            job.abort();
+            assert!(job.await.unwrap_err().is_cancelled());
+        }
+        let leftovers = std::fs::read_dir(&cache).unwrap().count();
+        std::fs::remove_dir_all(&cache).unwrap();
+        assert_eq!(leftovers, 0, "cancelled playback jobs left partial downloads");
+    }
+
+    #[test]
+    fn fs_026_startup_only_sweeps_music_downloads() {
+        let cache = cache_dir("restart");
+        std::fs::create_dir(&cache).unwrap();
+        let prefix = format!("{}.ogg.{}", Uuid::new_v4(), Uuid::new_v4());
+        let abandoned = [cache.join(format!("{prefix}.part")), cache.join(format!("{prefix}.part.part"))];
+        let keep = [cache.join("other.part"), cache.join(format!("{}.ogg", Uuid::new_v4()))];
+        for path in abandoned.iter().chain(&keep) {
+            std::fs::write(path, b"track data").unwrap();
+        }
+        remove_abandoned_downloads(&cache).unwrap();
+        assert!(abandoned.iter().all(|path| !path.exists()));
+        assert!(keep.iter().all(|path| path.is_file()));
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_failed_download_reports_once_and_leaves_the_room_intact() {
         let player = Arc::new(MusicPlayer::default());
         let room = Uuid::new_v4();
@@ -622,7 +707,7 @@ mod tests {
         let on_error: OnError = Arc::new(move |_| {
             errors.fetch_add(1, Ordering::Relaxed);
         });
-        let failing: Fetch = Arc::new(|_: Uuid, _: PathBuf| -> Download { Box::pin(async { Err("network down".to_string()) }) });
+        let failing: Fetch = Arc::new(|_: Uuid, _: tokio::fs::File| -> Download { Box::pin(async { Err("network down".to_string()) }) });
         let cache = cache_dir("failed");
         let wanted = track(4096);
         player.receive_with(room, state(playing(wanted, 0, 0, false)), 0, 0, backend(cache.clone(), failing, on_error));

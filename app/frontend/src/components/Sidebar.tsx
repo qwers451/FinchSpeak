@@ -1,6 +1,7 @@
+import { WinterEntry } from './WinterEntry';
 import { createSignal, For, Show } from 'solid-js';
 import { moveVoice, setAdminOpen } from '../stores/adminStore';
-import { markRead, unread } from '../stores/activityStore';
+import { unread } from '../stores/activityStore';
 import { setProfileOpen } from '../stores/profileStore';
 import { channels, activeChannel, selectChannel, loadChannels } from '../stores/chatStore';
 import {
@@ -125,7 +126,7 @@ export function ChannelDialogs(props: { dialog: ChannelDialog; onClose: () => vo
   );
 }
 
-export function Sidebar() {
+export function Sidebar(props: { onOpenTree?: () => void; onOpenActivity?: () => void }) {
   const [dragged, setDragged] = createSignal<VoiceDrag | null>(null);
   const [dropChannel, setDropChannel] = createSignal<string | null>(null);
   const dragStart = (event: DragEvent, participant: VoiceParticipant) => {
@@ -171,6 +172,12 @@ export function Sidebar() {
       </div>
 
       <nav class="nav">
+          <Show when={props.onOpenTree}>{(open) => <WinterEntry open={open()} />}</Show>
+        <Show when={props.onOpenActivity}>
+          <Button size="sm" variant="ghost" icon="clock" class="member-activity-entry" onClick={props.onOpenActivity}>
+            {t('Server activity')}
+          </Button>
+        </Show>
         <div class="cat">
       <button type="button" class="cat-toggle" aria-expanded={!collapsed().text} onClick={() => toggleCategory('text')}>
             <Icon name={collapsed().text ? 'chev-r' : 'chev-d'} />{t('Text channels')}
@@ -187,8 +194,8 @@ export function Sidebar() {
                 role="button"
                 tabindex="0"
                 aria-current={activeChannel()?.id === channel.id ? 'page' : undefined}
-                onClick={() => { void selectChannel(channel); markRead(channel.id); }}
-                onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void selectChannel(channel); markRead(channel.id); } }}
+                onClick={() => { void selectChannel(channel); }}
+                onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void selectChannel(channel); } }}
               >
                 <Icon name="hash" size="sm" />
                 <span class="trunc" title={channel.name}>{channel.name}</span>

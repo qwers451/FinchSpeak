@@ -1,8 +1,11 @@
 //! Screen sharing control and WebCodecs channel registration.
 
+#[cfg(windows)]
+mod game;
+
 use std::sync::atomic::Ordering;
 
-use finch_client_core::screen::{share_size, AudioPacketSource, ScreenAudioForwarder, FirstFrame, FrameSource, MonitorSource, ScreenSharer, ScreenViewer, ShareConfig, ShareHooks, ShareStats, WindowSource};
+use finch_client_core::screen::{encoded_size_within, AudioPacketSource, ScreenAudioForwarder, FirstFrame, FrameSource, MonitorSource, ScreenSharer, ShareConfig, ShareHooks, ShareStats, WindowSource};
 #[cfg(windows)]
 use finch_client_core::screen::WgcSource;
 use finch_protocol::messages::ClientMessage;
@@ -19,6 +22,14 @@ use crate::state::{AppState, ScreenShareReservation};
 /// 60 FPS only when asked for; every other request (including none) shares at 30.
 fn share_fps(requested: Option<u8>) -> u8 {
     if requested == Some(60) { 60 } else { 30 }
+}
+
+/// Keep arbitrary IPC values out of the encoder. Other callers retain automatic sizing.
+fn share_bitrate(bitrate_kbps: Option<u32>) -> Option<u32> {
+    match bitrate_kbps {
+        Some(rate @ (2_000 | 8_000)) => Some(rate * 1_000),
+        _ => None,
+    }
 }
 
 /// How long a capture session may take to show its first picture before it counts as having none yet.
@@ -88,14 +99,71 @@ fn window_restore_size(_id: u32) -> Option<(u32, u32)> {
     None
 }
 
-/// The frame source for a screen or window and the size of its first picture. On Windows a capture
-/// session is tried first (frames arrive as fast as the screen changes); if it cannot start, or a
-/// screen shows no picture, the older snapshot capture takes over.
+/// Keep a reopened window tied to its initial owner.
+#[cfg(windows)]
+fn owner(id: u32) -> Option<u32> {
+    let mut pid = 0;
+    // SAFETY: this queries the OS without dereferencing the untrusted window handle.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(id as usize as _, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
+#[cfg(windows)]
+fn fullscreen(monitor: bool, id: u32, pid: Option<u32>) -> Option<bool> {
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
+        UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow, IsIconic},
+    };
+    if !monitor && (pid.is_none() || owner(id) != pid) { return None; }
+    // SAFETY: Win32 validates each handle. All outputs live on the stack for the calls.
+    unsafe {
+        let window = GetForegroundWindow();
+        let display = if monitor { id as usize as _ } else { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(display, &mut info) == 0 {
+            return if monitor { None } else { Some(false) };
+        }
+        if window.is_null() || (!monitor && window as usize as u32 != id) || IsIconic(window) != 0 {
+            return Some(false);
+        }
+        let mut bounds = RECT::default();
+        let mut origin = POINT::default();
+        if GetClientRect(window, &mut bounds) == 0 || ClientToScreen(window, &mut origin) == 0 {
+            return Some(false);
+        }
+        let rect = info.rcMonitor;
+        Some(origin.x <= rect.left && origin.y <= rect.top
+            && origin.x.saturating_add(bounds.right) >= rect.right
+            && origin.y.saturating_add(bounds.bottom) >= rect.bottom)
+    }
+}
+
 fn open_source(kind: &str, id: u32, fps: u8) -> Result<(Box<dyn FrameSource>, u32, u32), String> {
+    #[cfg(windows)]
+    {
+        if kind == "game" { return game::open(id, fps); }
+        let monitor = kind == "monitor";
+        let pid = if monitor { None } else { owner(id) };
+        let active = fullscreen(monitor, id, pid).ok_or("The selected source disappeared")?;
+        // Exclusive mode may not yield even a first WGC/snapshot picture. Start
+        // directly from the selected output's dimensions in that case.
+        let (initial, width, height): (Box<dyn FrameSource>, _, _) = if monitor && active {
+            let display = list_monitors().map_err(|e| e.to_string())?.into_iter()
+                .find(|m| m.id == id).ok_or("The selected monitor disappeared")?;
+            (Box::new(MonitorSource(id as usize)), display.width, display.height)
+        } else {
+            open_source_with(kind, id, fps, window_restore_size)?
+        };
+        let source = finch_client_core::screen::RecoveringSource::new(id, fps, monitor, initial,
+            Box::new(move || fullscreen(monitor, id, pid)));
+        Ok((Box::new(source), width, height))
+    }
+    #[cfg(not(windows))]
     open_source_with(kind, id, fps, window_restore_size)
 }
 
-/// [`open_source`] with the restore size of a window supplied by the caller.
+/// Prime graphics capture, falling back to snapshots if unavailable.
 fn open_source_with(kind: &str, id: u32, fps: u8, restore_size: impl Fn(u32) -> Option<(u32, u32)>) -> Result<(Box<dyn FrameSource>, u32, u32), String> {
     if kind != "monitor" && kind != "window" {
         return Err(format!("Unknown screen source kind: {kind}"));
@@ -209,9 +277,10 @@ fn requested_audio_source(scope: Option<&str>, kind: &str, window_pid: Option<u3
 /// Reserve before any await, including membership reads and the first frame.
 async fn prepare_screen_share<T, F: std::future::Future<Output = Result<T, String>>>(
     state: &AppState,
+    attempt_id: u64,
     prepare: impl FnOnce(u64) -> F,
 ) -> Result<(ScreenShareReservation, T), String> {
-    let reservation = state.reserve_screen_share()?;
+    let reservation = state.reserve_screen_attempt(attempt_id)?;
     let prepared = prepare(reservation.generation()).await?;
     state.with_screen_share(reservation.generation(), || Ok(()))?;
     Ok((reservation, prepared))
@@ -262,12 +331,16 @@ async fn finish_screen_share(state: &AppState, generation: Option<u64>, on_stopp
 /// Start sharing a monitor or window. The returned generation also tags its end
 /// event, so a queued event or invoke reply cannot resurrect/hide another share.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Preserve the flat IPC arguments used by existing clients.
 pub async fn start_screen_share(
+    attempt_id: u64,
+    expected_session: Option<u64>,
     kind: String,
     id: u32,
     with_audio: Option<bool>,
     audio_scope: Option<String>,
     fps: Option<u8>,
+    bitrate_kbps: Option<u32>,
     state: State<'_, AppState>,
     app_handle: AppHandle,
 ) -> Result<u64, String> {
@@ -275,10 +348,13 @@ pub async fn start_screen_share(
     let preflight_state = (*state).clone();
     let source_kind = kind.clone();
     let (reservation, (source, width, height, short_id, tx, connection, sender_peer_id, session_generation)) =
-        prepare_screen_share(&state, move |generation| async move {
+        prepare_screen_share(&state, attempt_id, move |generation| async move {
             let (short_id, tx, connection, sender_peer_id, session_generation) = {
                 let _transition = preflight_state.voice_transition.lock().await;
                 preflight_state.with_screen_share(generation, || Ok(()))?;
+                if expected_session.is_some_and(|expected| expected != preflight_state.session_generation.load(Ordering::SeqCst)) {
+                    return Err("screen-share-ended-before-start".into());
+                }
                 let short_id = (*preflight_state.current_voice_channel.read().await)
                     .ok_or_else(|| "Join a voice channel before sharing your screen".to_string())?;
                 let tx = preflight_state.control_tx.read().await.clone().ok_or_else(|| "Not connected via QUIC".to_string())?;
@@ -288,10 +364,12 @@ pub async fn start_screen_share(
             let (source, width, height) = tokio::task::spawn_blocking(move || open_source(&source_kind, id, fps))
                 .await.map_err(|e| e.to_string())?
                 .map_err(|e| format!("Could not capture the screen: {e}"))?;
-            let (width, height) = share_size(width, height, fps);
+            let (max_w, max_h) = ShareConfig { fps, bitrate_bps: share_bitrate(bitrate_kbps) }.size_limit();
+            let (width, height) = encoded_size_within(width, height, max_w, max_h);
             Ok((source, width, height, short_id, tx, connection, sender_peer_id, session_generation))
         }).await?;
     let generation = reservation.generation();
+    let epoch = (generation % u64::from(finch_protocol::media::SCREEN_EPOCH_MASK) + 1) as u8;
     let audio_app_handle = app_handle.clone();
     let stats_app_handle = app_handle.clone();
     let fallback_app_handle = app_handle.clone();
@@ -309,12 +387,21 @@ pub async fn start_screen_share(
     };
     let audio_connection = connection.clone();
     announce_screen_share(&state, generation, short_id, session_generation, &tx,
-        ClientMessage::StartScreenShare { codec: VideoCodec::H264, width, height, fps }, || {
+        ClientMessage::StartScreenShare { epoch, codec: VideoCodec::H264, width, height, fps }, || {
             let hooks = ShareHooks {
+                epoch,
                 on_stats: Some(Box::new(move |stats: ShareStats| {
                     let _ = stats_app_handle.emit("screen-share-stats", serde_json::json!({
                         "generation": generation,
+                        "fresh_frames": stats.fresh_frames,
+                        "attempted_frames": stats.attempted_frames,
+                        "skipped_frames": stats.skipped_frames,
                         "captured_fps": round1(stats.captured_fps),
+                        "encoded_fps": round1(stats.encoded_fps),
+                        "width": stats.width,
+                        "height": stats.height,
+                        "target_bitrate_kbps": stats.target_bitrate_kbps,
+                        "dropped_frames": stats.dropped_frames,
                         "sent_fps": round1(stats.sent_fps),
                         "encode_ms": round1(stats.encode_ms),
                         "bitrate_kbps": stats.bitrate_kbps,
@@ -326,19 +413,20 @@ pub async fn start_screen_share(
                 })),
             };
             let sharer = ScreenSharer::start_with_hooks(connection, runtime, short_id, sender_peer_id,
-                ShareConfig { fps, bitrate_bps: None }, source, hooks, on_end);
+                ShareConfig { fps, bitrate_bps: share_bitrate(bitrate_kbps) }, source, hooks, on_end);
             *state.screen_sharer.lock().map_err(|_| "screen share state poisoned".to_string())? = Some(sharer);
             Ok(())
         }).await?;
 
     if with_audio.unwrap_or(false) {
-        let window_pid = if kind == "window" && audio_scope.as_deref() == Some("window") {
+        let audio_kind = if kind == "game" { "window" } else { kind.as_str() };
+        let window_pid = if audio_kind == "window" && audio_scope.as_deref() == Some("window") {
             tokio::task::spawn_blocking(move || window_process_id(id)).await.unwrap_or(None)
         } else { None };
-        let audio_source = requested_audio_source(audio_scope.as_deref(), &kind, window_pid);
+        let audio_source = requested_audio_source(audio_scope.as_deref(), audio_kind, window_pid);
         let source_app_handle = audio_app_handle.clone();
         let source_state = (*state).clone();
-        let started = ScreenAudioForwarder::start(audio_connection, move || {
+        let started = ScreenAudioForwarder::start_with_epoch(audio_connection, epoch, move || {
             let config = ScreenAudioConfig { source: audio_source?, channel_id: short_id, sender_peer_id, ..ScreenAudioConfig::default() };
             ScreenAudioCapturer::start(config).map_err(|e| e.to_string())
                 .and_then(|capturer| source_state.with_screen_share(generation, || {
@@ -347,7 +435,7 @@ pub async fn start_screen_share(
                         AudioSourceKind::OnlyProcess(_) => "only-process",
                         AudioSourceKind::Device => "device",
                     };
-                    let _ = source_app_handle.emit("screen-audio-source", serde_json::json!({ "source": source }));
+                    let _ = source_app_handle.emit("screen-audio-source", serde_json::json!({ "generation": generation, "source": source }));
                     Ok(Box::new(capturer) as Box<dyn AudioPacketSource>)
                 }))
         });
@@ -357,7 +445,7 @@ pub async fn start_screen_share(
                 Ok(())
             })?,
             Err(e) => state.with_screen_share(generation, || {
-                let _ = audio_app_handle.emit("screen-audio-failed", e);
+                let _ = audio_app_handle.emit("screen-audio-failed", serde_json::json!({ "generation": generation, "reason": e }));
                 Ok(())
             })?,
         }
@@ -367,90 +455,163 @@ pub async fn start_screen_share(
     Ok(reservation.commit())
 }
 
+async fn cancel_attempt(state: &AppState, attempt_id: u64) -> Result<(), String> {
+    if let Some(generation) = state.cancel_screen_attempt(attempt_id)? {
+        finish_screen_share(state, Some(generation), |_| {}).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_screen_share(attempt_id: u64, state: State<'_, AppState>) -> Result<(), String> {
+    cancel_attempt(&state, attempt_id).await
+}
+
 #[tauri::command]
 pub async fn stop_screen_share(state: State<'_, AppState>) -> Result<(), String> {
     if finish_screen_share(&state, None, |_| {}).await { info!("Stopped sharing the screen"); }
     Ok(())
 }
 
-#[tauri::command]
-pub async fn register_video_channel(
-    on_frame: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    *state.video_channel.write().await = Some(on_frame);
-    info!("Registered Tauri IPC channel for WebCodecs video frames");
-    Ok(())
-}
+/// Limits the wait for the full ready/confirmed exchange, including a lost connection.
+const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tauri::command]
 pub async fn subscribe_screen_share(
     target_user_id: String,
     target_peer_id: u32,
+    attempt_id: u64,
+    expected_session: Option<u64>,
+    on_frame: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let target_uuid = Uuid::parse_str(&target_user_id)
-        .map_err(|e| format!("Invalid UUID: {}", e))?;
+    let user_id = Uuid::parse_str(&target_user_id).map_err(|e| format!("Invalid UUID: {e}"))?;
+    watch_screen(&state, user_id, target_peer_id, attempt_id, expected_session, on_frame).await
+}
 
-    let tx_opt = state.control_tx.read().await.clone();
-    let tx = tx_opt.ok_or_else(|| "Not connected via QUIC".to_string())?;
+async fn watch_screen(
+    state: &AppState,
+    user_id: Uuid,
+    peer_id: u32,
+    attempt_id: u64,
+    expected_session: Option<u64>,
+    on_frame: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+) -> Result<(), String> {
+    let reply = {
+        let _transition = state.voice_transition.lock().await;
+        let mut watch = state.screen_watch.lock().await;
+        let generation = state.session_generation.load(Ordering::SeqCst);
+        if expected_session.is_some_and(|expected| expected != generation) || attempt_id <= watch.last_attempt {
+            return Err("screen-watch-cancelled".into());
+        }
+        watch.last_attempt = attempt_id;
+        if !state.screen_peer_supported.load(Ordering::SeqCst) {
+            return Err("screen-peer-unavailable".into());
+        }
+        let tx = state.control_tx.read().await.clone().ok_or("Not connected via QUIC")?;
+        if let Some(previous) = watch.current.take() {
+            state.clear_watch_receiver().await;
+            send_unsubscribe(&tx, previous.peer_id).await?;
+        }
+        let (result, reply) = tokio::sync::oneshot::channel();
+        *state.video_channel.write().await = Some(on_frame);
+        watch.current = Some(crate::state::ScreenWatch {
+            attempt_id, generation, user_id, peer_id, ready: false, result: Some(result),
+        });
+        if tx.try_send(ClientMessage::SubscribeScreenPeer {
+            target_user_id: user_id, target_peer_id: peer_id, attempt_id,
+        }).is_err() {
+            watch.current = None;
+            state.clear_watch_receiver().await;
+            return Err("screen-share-unavailable".into());
+        }
+        reply
+    };
 
-    // A fresh viewer: it starts by asking the sharer for a key frame.
-    *state.screen_viewer.lock().await = ScreenViewer::new();
-    state.viewing_peer.store(target_peer_id, Ordering::SeqCst);
-    *state.viewing_user.write().await = Some(target_uuid);
+    match tokio::time::timeout(SUBSCRIPTION_TIMEOUT, reply).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("screen-share-unavailable".into()),
+        Err(_) => {
+            let _ = unsubscribe_watched_share(state, user_id, peer_id, attempt_id).await;
+            Err("screen-share-unavailable".into())
+        }
+    }
+}
 
-    tx.send(ClientMessage::SubscribeScreenShare {
-        target_user_id: target_uuid,
-    })
-    .await
-    .map_err(|e| format!("Failed to send subscribe request: {}", e))?;
+/// A first IDR can arrive independently of the final result. Install the expected epoch and
+/// enable the registered receiver before the server starts forwarding any media.
+pub(crate) async fn prepare_watched_share(state: &AppState, attempt_id: u64, peer_id: u32, epoch: Option<u8>) {
+    let mut watch = state.screen_watch.lock().await;
+    let generation = state.session_generation.load(Ordering::SeqCst);
+    let Some(target) = watch.current.as_mut().filter(|target| {
+        target.attempt_id == attempt_id && target.peer_id == peer_id && target.generation == generation && !target.ready
+    }) else { return };
+    if let Some(epoch) = epoch
+        && let Some(tx) = state.control_tx.read().await.clone()
+    {
+        state.screen_viewer.lock().await.expect_epoch(epoch);
+        if tx.try_send(ClientMessage::ConfirmScreenSubscription {
+            target_user_id: target.user_id, target_peer_id: peer_id, attempt_id, epoch,
+        }).is_ok() {
+            target.ready = true;
+            state.viewing_peer.store(peer_id, Ordering::SeqCst);
+            return;
+        }
+    }
+    watch.current = None;
+    state.clear_watch_receiver().await;
+}
 
-    info!("Subscribed to screen share of user {}", target_user_id);
-    Ok(())
+pub(crate) async fn confirm_watched_share(state: &AppState, attempt_id: u64, peer_id: u32, accepted: bool) {
+    let mut watch = state.screen_watch.lock().await;
+    let generation = state.session_generation.load(Ordering::SeqCst);
+    let Some(target) = watch.current.as_mut().filter(|target| {
+        target.attempt_id == attempt_id && target.peer_id == peer_id && target.generation == generation && target.ready
+    }) else { return };
+    if accepted {
+        if let Some(result) = target.result.take() { let _ = result.send(()); }
+    } else {
+        watch.current = None;
+        state.clear_watch_receiver().await;
+    }
 }
 
 #[tauri::command]
 pub async fn unsubscribe_screen_share(
     target_user_id: String,
+    target_peer_id: u32,
+    attempt_id: u64,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let target_uuid = Uuid::parse_str(&target_user_id)
-        .map_err(|e| format!("Invalid UUID: {}", e))?;
-    unsubscribe_watched_share(&state, target_uuid).await
+    let user_id = Uuid::parse_str(&target_user_id).map_err(|e| format!("Invalid UUID: {e}"))?;
+    unsubscribe_watched_share(&state, user_id, target_peer_id, attempt_id).await
 }
 
-/// Stop watching first, so a failure to reach the server never leaves a hidden watch behind.
-async fn unsubscribe_watched_share(state: &AppState, target_uuid: Uuid) -> Result<(), String> {
-    state.stop_watching().await;
-
-    // Offline there is nobody to tell: the watch is already gone here.
-    let Some(tx) = state.control_tx.read().await.clone() else { return Ok(()) };
-
-    tx.send(ClientMessage::UnsubscribeScreenShare {
-        target_user_id: target_uuid,
-    })
-    .await
-    .map_err(|e| format!("Failed to send unsubscribe request: {}", e))?;
-
-    info!("Unsubscribed from screen share of user {}", target_uuid);
-    Ok(())
-}
-
-#[cfg(test)]
-mod unsubscribe_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn stopping_while_offline_still_clears_the_watch() {
-        let state = AppState::new();
-        let alice = Uuid::new_v4();
-        *state.viewing_user.write().await = Some(alice);
-        state.viewing_peer.store(5, Ordering::SeqCst);
-        assert!(unsubscribe_watched_share(&state, alice).await.is_ok());
-        assert_eq!(state.viewing_peer.load(Ordering::SeqCst), 0);
-        assert!(state.viewing_user.read().await.is_none());
+/// A cancellation can reach native code before its subscribe command. Also, a delayed unsubscribe
+/// for the same peer must never affect a newer attempt.
+async fn unsubscribe_watched_share(state: &AppState, user_id: Uuid, peer_id: u32, attempt_id: u64) -> Result<(), String> {
+    let mut watch = state.screen_watch.lock().await;
+    watch.last_attempt = watch.last_attempt.max(attempt_id);
+    if !watch.current.as_ref().is_some_and(|target| {
+        target.attempt_id == attempt_id && target.user_id == user_id && target.peer_id == peer_id
+    }) {
+        return Ok(());
     }
+    watch.current = None;
+    state.clear_watch_receiver().await;
+    let Some(tx) = state.control_tx.read().await.clone() else { return Ok(()) };
+    send_unsubscribe(&tx, peer_id).await
+}
+
+async fn send_unsubscribe(tx: &tokio::sync::mpsc::Sender<ClientMessage>, peer_id: u32) -> Result<(), String> {
+    tokio::time::timeout(SUBSCRIPTION_TIMEOUT, tx.send(ClientMessage::UnsubscribeScreenPeer { target_peer_id: peer_id }))
+        .await.map_err(|_| "Could not stop forwarding this screen share".to_string())?
+        .map_err(|_| "Not connected via QUIC".to_string())
+}
+
+#[tauri::command]
+pub fn ack_video_frame(ticket: u32, state: State<'_, AppState>) {
+    if let Ok(mut queue) = state.video_backlog.lock() { queue.ack(ticket); }
 }
 
 #[tauri::command]
@@ -461,12 +622,100 @@ pub async fn request_idr_keyframe(
     let tx_opt = state.control_tx.read().await.clone();
     let tx = tx_opt.ok_or_else(|| "Not connected via QUIC".to_string())?;
 
-    tx.send(ClientMessage::RequestKeyframe { target_peer_id })
+    {
+        let mut viewer = state.screen_viewer.lock().await;
+        if state.viewing_peer.load(Ordering::SeqCst) != target_peer_id { return Ok(()); }
+        viewer.reset_decoder();
+        if !viewer.take_keyframe_request(std::time::Instant::now()) { return Ok(()); }
+    }
+    tx.send(ClientMessage::RequestKeyframe { target_peer_id, loss: false })
         .await
         .map_err(|e| format!("Failed to send keyframe request: {}", e))?;
 
     info!("Requested IDR keyframe from peer {}", target_peer_id);
     Ok(())
+}
+
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use finch_protocol::media::MediaHeader;
+    use tauri::ipc::Channel;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn first_keyframe_can_arrive_before_the_final_confirmation() {
+        let state = AppState::new();
+        let (control, mut sent) = mpsc::channel(8);
+        *state.control_tx.write().await = Some(control);
+        state.screen_peer_supported.store(true, Ordering::SeqCst);
+        let user = Uuid::new_v4();
+        let viewer = state.clone();
+        let watch = tokio::spawn(async move {
+            watch_screen(&viewer, user, 5, 1, Some(0), Channel::new(|_| Ok(()))).await
+        });
+
+        assert!(matches!(sent.recv().await, Some(ClientMessage::SubscribeScreenPeer {
+            target_peer_id: 5, attempt_id: 1, ..
+        })));
+        assert!(state.video_channel.read().await.is_some());
+        assert_eq!(state.viewing_peer.load(Ordering::SeqCst), 0);
+        prepare_watched_share(&state, 1, 5, Some(4)).await;
+        assert!(matches!(sent.recv().await, Some(ClientMessage::ConfirmScreenSubscription {
+            target_peer_id: 5, attempt_id: 1, epoch: 4, ..
+        })));
+        assert_eq!(state.viewing_peer.load(Ordering::SeqCst), 5);
+        assert!(!watch.is_finished());
+
+        let mut header = MediaHeader::new_video_key(1, 5, 0, 1000, 1, false);
+        header.flags |= 3 << 2;
+        let mut receiver = state.screen_viewer.lock().await;
+        let now = std::time::Instant::now();
+        assert!(receiver.on_keyframe(&header, bytes::Bytes::from_static(&[1]), now).is_empty());
+        header.flags = 4 << 2;
+        assert_eq!(receiver.on_keyframe(&header, bytes::Bytes::from_static(&[2]), now).len(), 1);
+        drop(receiver);
+
+        confirm_watched_share(&state, 1, 5, true).await;
+        assert!(watch.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn stopping_a_share_invalidates_the_pending_confirmation() {
+        let state = AppState::new();
+        let (control, mut sent) = mpsc::channel(8);
+        *state.control_tx.write().await = Some(control);
+        state.screen_peer_supported.store(true, Ordering::SeqCst);
+        let user = Uuid::new_v4();
+        let viewer = state.clone();
+        let watch = tokio::spawn(async move {
+            watch_screen(&viewer, user, 5, 1, Some(0), Channel::new(|_| Ok(()))).await
+        });
+        assert!(matches!(sent.recv().await, Some(ClientMessage::SubscribeScreenPeer { .. })));
+        prepare_watched_share(&state, 1, 5, Some(4)).await;
+        assert!(matches!(sent.recv().await, Some(ClientMessage::ConfirmScreenSubscription { .. })));
+        state.stop_watching_peer(5).await;
+        confirm_watched_share(&state, 1, 5, true).await;
+
+        assert!(watch.await.unwrap().is_err());
+        assert_eq!(state.viewing_peer.load(Ordering::SeqCst), 0);
+        assert!(state.video_channel.read().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_delayed_command_from_a_cancelled_attempt_or_prior_session_cannot_subscribe() {
+        let state = AppState::new();
+        let (control, mut sent) = mpsc::channel(8);
+        *state.control_tx.write().await = Some(control);
+        state.screen_peer_supported.store(true, Ordering::SeqCst);
+        let user = Uuid::new_v4();
+        unsubscribe_watched_share(&state, user, 5, 1).await.unwrap();
+        assert!(watch_screen(&state, user, 5, 1, Some(0), Channel::new(|_| Ok(()))).await.is_err());
+        state.session_generation.store(1, Ordering::SeqCst);
+        assert!(watch_screen(&state, user, 5, 2, Some(0), Channel::new(|_| Ok(()))).await.is_err());
+        assert!(sent.try_recv().is_err());
+    }
 }
 
 static THUMBNAILS: std::sync::OnceLock<std::sync::Mutex<ThumbnailCache>> = std::sync::OnceLock::new();
@@ -499,6 +748,14 @@ pub async fn capture_thumbnail(kind: String, id: u32, max_width: Option<u32>) ->
 #[cfg(test)]
 mod share_fps_tests {
     use super::*;
+
+    #[test]
+    fn only_supported_bitrate_presets_override_automatic_selection() {
+        assert_eq!(share_bitrate(None), None);
+        assert_eq!(share_bitrate(Some(2_000)), Some(2_000_000));
+        assert_eq!(share_bitrate(Some(8_000)), Some(8_000_000));
+        assert_eq!(share_bitrate(Some(u32::MAX)), None);
+    }
 
     #[test]
     fn share_fps_table() {
@@ -570,6 +827,21 @@ mod minimized_window_tests {
 #[cfg(test)]
 mod audio_scope_tests {
     use super::*;
+    #[tokio::test]
+    async fn cancel_attempt_blocks_delayed_start_and_spares_next_sender() {
+        let state = AppState::new();
+        cancel_attempt(&state, 1).await.unwrap();
+        assert!(state.reserve_screen_attempt(1).is_err());
+        let old = state.reserve_screen_attempt(2).unwrap();
+        cancel_attempt(&state, 2).await.unwrap();
+        assert!(state.with_screen_share(old.generation(), || Ok(())).is_err());
+        let current = state.reserve_screen_attempt(3).unwrap().commit();
+        drop(old);
+        cancel_attempt(&state, 2).await.unwrap();
+        assert!(state.with_screen_share(current, || Ok(())).is_ok());
+        cancel_attempt(&state, 3).await.unwrap();
+        assert!(state.with_screen_share(current, || Ok(())).is_err());
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stop_during_first_frame_prevents_start_announcement() {
         let state = AppState::new();
@@ -579,13 +851,13 @@ mod audio_scope_tests {
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         let worker_state = state.clone();
         let worker = tokio::spawn(async move {
-            let (reservation, ()) = prepare_screen_share(&worker_state, |_| async move {
+            let (reservation, ()) = prepare_screen_share(&worker_state, 1, |_| async move {
                 let _ = entered_tx.send(());
                 resume_rx.await.map_err(|e| e.to_string())?;
                 Ok(())
             }).await?;
             announce_screen_share(&worker_state, reservation.generation(), 7, 0, &tx,
-                ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 640, height: 480, fps: 30 }, || Ok(())).await
+                ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 640, height: 480, fps: 30 }, || Ok(())).await
         });
         entered_rx.await.unwrap();
         let was_active = state.stop_screen_share();
@@ -601,7 +873,7 @@ mod audio_scope_tests {
     #[tokio::test]
     async fn failed_first_frame_releases_the_start_reservation() {
         let state = AppState::new();
-        let result = prepare_screen_share(&state, |_| async { Err::<(), _>("capture failed".to_string()) }).await;
+        let result = prepare_screen_share(&state, 1, |_| async { Err::<(), _>("capture failed".to_string()) }).await;
         assert!(matches!(result, Err(ref reason) if reason == "capture failed"));
         assert!(state.begin_screen_share().is_ok());
         state.stop_screen_share();
@@ -653,7 +925,7 @@ mod audio_scope_tests {
         let starting_state = state.clone();
         let starting = tokio::spawn(async move {
             announce_screen_share(&starting_state, new, 7, 0, &tx,
-                ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 640, height: 480, fps: 30 }, || {
+                ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 640, height: 480, fps: 30 }, || {
                     assert!(end_published.load(Ordering::SeqCst), "publish the old end before installing new video");
                     Ok(())
                 }).await
@@ -676,7 +948,7 @@ mod audio_scope_tests {
         let worker_state = state.clone();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let worker = tokio::spawn(async move {
-            prepare_screen_share(&worker_state, |_| async move {
+            prepare_screen_share(&worker_state, 1, |_| async move {
                 let _ = entered_tx.send(());
                 std::future::pending::<Result<(), String>>().await
             }).await.is_ok()
@@ -698,10 +970,22 @@ mod audio_scope_tests {
             *state.current_voice_channel.write().await = Some(channel);
             state.session_generation.store(session_generation, Ordering::SeqCst);
             let result = announce_screen_share(&state, reservation.generation(), 7, 0, &tx,
-                ClientMessage::StartScreenShare { codec: VideoCodec::H264, width: 640, height: 480, fps: 30 }, || panic!("stale frame must not install video")).await;
+                ClientMessage::StartScreenShare { epoch: 0, codec: VideoCodec::H264, width: 640, height: 480, fps: 30 }, || panic!("stale frame must not install video")).await;
             assert_eq!(result, Err("screen-share-ended-before-start".to_string()));
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn fs_048_windows_sharing_a_pid_have_the_same_audio_source() {
+        let windows = [(10, 7), (11, 7), (12, 8)];
+        let audio = |id| {
+            let pid = windows.iter().find(|(window, _)| *window == id).map(|(_, pid)| *pid);
+            requested_audio_source(Some("window"), "window", pid)
+        };
+        assert_eq!(audio(10), Ok(AudioSourceKind::OnlyProcess(7)));
+        assert_eq!(audio(10), audio(11));
+        assert_ne!(audio(10), audio(12));
     }
 
     #[test]

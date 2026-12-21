@@ -62,6 +62,13 @@ describe('ViewerMachine', () => {
     expect(machine.tick(now + 300)).toMatchObject({ status: 'live', width: 1280 });
   });
 
+  it('cancels the pending request when recovery precedes the timer', () => {
+    const machine = new ViewerMachine(0);
+    machine.decoderReset(5);
+    machine.frame(1280, 720, 10);
+    expect(machine.tick(100).wantKeyFrame).toBe(false);
+  });
+
   it('says reconnecting while we are offline, then starts over with a key frame', () => {
     const machine = new ViewerMachine(0);
     const { now } = run(machine, 0, 2, 30);

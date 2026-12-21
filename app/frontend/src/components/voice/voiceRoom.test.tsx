@@ -102,7 +102,7 @@ it('a sharer gets a LIVE card with a Watch button, and the button starts watchin
   expect(card.textContent).toContain('Live');
   Array.from(card.querySelectorAll('button')).find((button) => button.textContent?.includes('Watch'))!.click();
   await flush();
-  expect(subscribe).toHaveBeenCalledWith('bob', 2);
+  expect(subscribe).toHaveBeenCalledWith('bob', 2, expect.objectContaining({ attemptId: expect.any(Number) }));
 });
 
 it('a crowded room shows twelve tiles and the rest in a roster, speakers first', () => {

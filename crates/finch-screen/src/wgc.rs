@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
@@ -43,6 +43,7 @@ struct Shared {
     slot: Mutex<Option<RawFrame>>,
     ready: Condvar,
     closed: AtomicBool,
+    limit: std::sync::atomic::AtomicU8,
 }
 
 impl Shared {
@@ -51,6 +52,7 @@ impl Shared {
             slot: Mutex::new(None),
             ready: Condvar::new(),
             closed: AtomicBool::new(false),
+            limit: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -75,14 +77,21 @@ fn lock_slot(shared: &Shared) -> Option<MutexGuard<'_, Option<RawFrame>>> {
 /// Handler run by `windows-capture` on its capture thread.
 struct FrameHandler {
     shared: Arc<Shared>,
+    copy_interval: Option<Duration>,
+    next_copy: Option<Instant>,
+}
+
+struct CaptureFlags {
+    shared: Arc<Shared>,
+    copy_interval: Option<Duration>,
 }
 
 impl GraphicsCaptureApiHandler for FrameHandler {
-    type Flags = Arc<Shared>;
+    type Flags = CaptureFlags;
     type Error = HandlerError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { shared: ctx.flags })
+        Ok(Self { shared: ctx.flags.shared, copy_interval: ctx.flags.copy_interval, next_copy: None })
     }
 
     fn on_frame_arrived(
@@ -90,6 +99,11 @@ impl GraphicsCaptureApiHandler for FrameHandler {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        let limit = self.shared.limit.load(Ordering::Relaxed);
+        if let Some(interval) = (limit > 0).then(|| min_update_interval(limit)).or(self.copy_interval) {
+            let Some(next) = next_copy_at(self.next_copy, Instant::now(), interval) else { return Ok(()) };
+            self.next_copy = Some(next);
+        }
         let width = frame.width();
         let height = frame.height();
         let expected = (width as usize) * (height as usize) * 4;
@@ -140,24 +154,49 @@ pub fn min_update_interval(max_fps: u8) -> Duration {
     Duration::from_micros(1_000_000 / u64::from(fps))
 }
 
+fn update_intervals(fps: u8, os_supports_interval: bool) -> (MinimumUpdateIntervalSettings, Option<Duration>) {
+    let interval = min_update_interval(fps);
+    if os_supports_interval {
+        (MinimumUpdateIntervalSettings::Custom(interval), None)
+    } else {
+        (MinimumUpdateIntervalSettings::Default, Some(interval))
+    }
+}
+
+fn next_copy_at(previous: Option<Instant>, now: Instant, interval: Duration) -> Option<Instant> {
+    let due = previous.unwrap_or(now);
+    if now < due {
+        return None;
+    }
+    let next = due + interval;
+    Some(if next > now { next } else { now + interval })
+}
+
 impl WgcCapture {
+    /// Apply a lower rate before GPU readback, including on Windows builds with OS pacing.
+    pub fn limit_fps(&self, fps: u8) {
+        self.shared.limit.store(fps, Ordering::Relaxed);
+    }
     /// Start capturing at most `max_fps` frames per second. Errors (unsupported Windows, target not found, session refused) are returned, never panicked.
     pub fn start(target: WgcTarget, max_fps: u8) -> Result<Self, ScreenCaptureError> {
         let shared = Arc::new(Shared::new());
+        // Older versions support capture but reject a custom MinUpdateInterval.
+        // Pace copies ourselves there, before the GPU read-back.
+        let intervals = update_intervals(max_fps, GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false));
 
         let control = match target {
             WgcTarget::Monitor(id) => {
                 let handle = find_monitor_handle(id)?;
                 start_with_border_retry(|border| {
                     let monitor = Monitor::from_raw_hmonitor(handle);
-                    FrameHandler::start_free_threaded(settings(monitor, border, shared.clone(), max_fps))
+                    FrameHandler::start_free_threaded(settings(monitor, border, shared.clone(), intervals))
                 })?
             }
             WgcTarget::Window(id) => {
                 let handle = find_window_handle(id)?;
                 start_with_border_retry(|border| {
                     let window = Window::from_raw_hwnd(handle);
-                    FrameHandler::start_free_threaded(settings(window, border, shared.clone(), max_fps))
+                    FrameHandler::start_free_threaded(settings(window, border, shared.clone(), intervals))
                 })?
             }
         };
@@ -230,8 +269,8 @@ fn settings<T>(
     item: T,
     border: DrawBorderSettings,
     shared: Arc<Shared>,
-    max_fps: u8,
-) -> Settings<Arc<Shared>, T>
+    intervals: (MinimumUpdateIntervalSettings, Option<Duration>),
+) -> Settings<CaptureFlags, T>
 where
     T: windows_capture::settings::TryIntoCaptureItemWithType,
 {
@@ -240,10 +279,10 @@ where
         CursorCaptureSettings::WithCursor,
         border,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(min_update_interval(max_fps)),
+        intervals.0,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        shared,
+        CaptureFlags { shared, copy_interval: intervals.1 },
     )
 }
 
@@ -314,6 +353,25 @@ mod tests {
         assert_eq!(min_update_interval(30), Duration::from_micros(33_333));
         assert_eq!(min_update_interval(60), Duration::from_micros(16_666));
         assert_eq!(min_update_interval(0), Duration::from_micros(33_333));
+    }
+
+    #[test]
+    fn older_windows_keeps_wgc_with_software_pacing() {
+        let interval = Duration::from_micros(16_666);
+        assert_eq!(update_intervals(60, true), (MinimumUpdateIntervalSettings::Custom(interval), None));
+        assert_eq!(update_intervals(60, false), (MinimumUpdateIntervalSettings::Default, Some(interval)));
+    }
+
+    #[test]
+    fn software_pacing_keeps_its_cadence_after_a_late_callback() {
+        let interval = Duration::from_millis(16);
+        let first = Instant::now();
+        let second = first + interval;
+        assert_eq!(next_copy_at(None, first, interval), Some(second));
+        assert_eq!(next_copy_at(Some(second), first + Duration::from_millis(10), interval), None);
+        assert_eq!(next_copy_at(Some(second), first + Duration::from_millis(19), interval), Some(second + interval));
+        let resumed = first + Duration::from_secs(2);
+        assert_eq!(next_copy_at(Some(second), resumed, interval), Some(resumed + interval));
     }
 
     #[test]

@@ -1,0 +1,92 @@
+.overlay .modal:has(> .winter-tree) {
+  padding: 0;
+  scrollbar-gutter: auto;
+  background: #102238;
+  color: #fff3d8;
+  border-color: #37516b;
+}
+.modal:has(> .winter-tree) .modal-heading {
+  margin: 0;
+  padding: 18px 22px 0;
+  border: none;
+  align-items: center;
+}
+.modal:has(> .winter-tree) .modal-heading :is(.modal-title, .btn) { color: #fff3d8; }
+.winter-tree { text-align: center; padding-bottom: 20px; }
+.winter-tree button {
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-radius: 12px;
+  padding: 0;
+  font: inherit;
+}
+.winter-tree button:focus-visible { outline: 2px solid white; outline-offset: 2px; }
+.winter-tree button:disabled { cursor: wait; opacity: .7; }
+.winter-scene {
+  position: relative;
+  aspect-ratio: 480 / 366;
+  outline: none;
+  background: radial-gradient(circle at 17% 15%, #d89c5230, transparent 17%),
+    radial-gradient(ellipse at 50% 70%, #448489, transparent 65%),
+    linear-gradient(#102238, #244361 54%, #638495);
+}
+.winter-landscape { width: 100%; display: block; }
+.winter-lights { filter: drop-shadow(0 0 5px #ffae46); }
+.winter-tree .winter-toy {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 10.5%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+}
+.winter-toy svg { width: 75%; filter: drop-shadow(1px 3px 2px #071b28a8); }
+.winter-caption, .winter-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 4px 12px;
+  min-height: 44px;
+  font-size: 14px;
+}
+.winter-caption { background: #192f48; }
+.winter-caption span { flex: 1; overflow-wrap: anywhere; }
+.winter-caption small, .winter-tree p { color: #c9d8e6; }
+.winter-caption button { width: 38px; height: 36px; }
+.winter-caption button:hover { background: #ffffff19; }
+.winter-error { color: #ffc1af; }
+.winter-error button { text-decoration: underline; padding: 8px; }
+.winter-tree p { margin: 16px 18px 0; font-size: 14px; line-height: 1.45; }
+.winter-tray {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: clamp(3px, 1vw, 8px);
+  width: min(390px, 94%);
+  margin: 12px auto 16px;
+}
+.winter-tray button { aspect-ratio: 1; border: 2px solid transparent; }
+.winter-tray svg { width: 74%; }
+.winter-tray [aria-pressed=true] { border-color: #ffcc77; background: #ffcc771a; }
+.winter-tree .winter-hang {
+  width: min(390px, 90%);
+  min-height: 44px;
+  background: #ffcc77;
+  color: #102238;
+  font-weight: 650;
+}
+@media (max-height: 660px) {
+  .winter-tree { padding-bottom: 12px; }
+  .winter-tree p { margin-top: 8px; }
+  .winter-tray { margin-block: 6px 10px; }
+}
+.winter-hang:hover { background: #ffda9d; }
+:is(.winter-tray, .winter-scene) button:is(:hover, :focus-visible) svg { transform: scale(1.1); }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion=true]) :is(.winter-tray, .winter-scene) button svg {
+    transition: transform 160ms ease-out;
+  }
+}

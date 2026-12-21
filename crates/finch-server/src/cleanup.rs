@@ -9,23 +9,59 @@ use tokio::task::JoinHandle;
 pub const ORPHAN_AGE_SECS: i64 = 24 * 3600;
 const EVERY: Duration = Duration::from_secs(3600);
 
+/// Keep this auxiliary queue outside the SQLx migration ledger so a 1.8.2 server
+/// can reopen the database. SQLite fires the trigger for cascades too, and rolls
+/// back the queued paths together with the parent DELETE.
+pub(crate) async fn init_attachment_queue(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS pending_attachment_deletes (path TEXT PRIMARY KEY NOT NULL);
+         CREATE TRIGGER IF NOT EXISTS queue_attachment_delete AFTER DELETE ON attachments
+         BEGIN
+           INSERT OR IGNORE INTO pending_attachment_deletes(path) VALUES (OLD.storage_path);
+           INSERT OR IGNORE INTO pending_attachment_deletes(path) VALUES (OLD.thumb_path);
+         END;",
+    ).execute(pool).await?;
+    Ok(())
+}
+
+/// Only committed rows are visible here. A missing file also counts as success,
+/// including a crash between removing the file and acknowledging the queue item.
+pub(crate) async fn drain_attachment_queue(pool: &SqlitePool) {
+    if let Err(error) = remove_pending_files(pool).await {
+        tracing::warn!("Attachment cleanup will retry: {error}");
+    }
+}
+
+async fn remove_pending_files(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM pending_attachment_deletes")
+        .fetch_all(pool).await?;
+    for path in paths {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!("Attachment removal will retry: {error}");
+                continue;
+            }
+        }
+        sqlx::query("DELETE FROM pending_attachment_deletes WHERE path = ?")
+            .bind(path).execute(pool).await?;
+    }
+    Ok(())
+}
+
 /// Remove unattached uploads older than `ORPHAN_AGE_SECS` (rows and files). Returns how many.
 pub async fn remove_orphans(pool: &SqlitePool, now: i64) -> Result<usize, sqlx::Error> {
     // Claim expired uploads in one SQLite statement. Only rows actually deleted authorize
     // disk removal; a concurrent message linking an upload must keep its file intact.
-    let rows = sqlx::query_as::<_, (String, Option<String>)>(
-        "DELETE FROM attachments WHERE message_id IS NULL AND created_at < ? RETURNING storage_path, thumb_path",
+    let deleted = sqlx::query(
+        "DELETE FROM attachments WHERE message_id IS NULL AND created_at < ?",
     )
     .bind(now - ORPHAN_AGE_SECS)
-    .fetch_all(pool)
+    .execute(pool)
     .await?;
-    for (path, thumb) in &rows {
-        let _ = std::fs::remove_file(path);
-        if let Some(thumb) = thumb {
-            let _ = std::fs::remove_file(thumb);
-        }
-    }
-    Ok(rows.len())
+    drain_attachment_queue(pool).await;
+    Ok(deleted.rows_affected() as usize)
 }
 
 /// Run `remove_orphans` now and then every hour, until the task is aborted.
@@ -59,6 +95,24 @@ pub fn spawn_with_music(pool: SqlitePool, music: Option<std::sync::Arc<crate::mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fs_028_cleanup_retries_after_a_temporary_disk_error() -> anyhow::Result<()> {
+        let pool = crate::db::init_db("sqlite::memory:").await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("locked.thumb");
+        std::fs::create_dir(&path)?;
+        sqlx::query("INSERT INTO pending_attachment_deletes(path) VALUES (?)")
+            .bind(path.to_string_lossy()).execute(&pool).await?;
+        remove_orphans(&pool, 0).await?;
+        std::fs::remove_dir(&path)?;
+        std::fs::write(&path, b"preview")?;
+        remove_orphans(&pool, 0).await?;
+        assert!(!path.exists());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_attachment_deletes").fetch_one(&pool).await?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_file_that_was_not_deleted_from_the_database_stays_on_disk() -> anyhow::Result<()> {

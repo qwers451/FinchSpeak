@@ -12,76 +12,31 @@ on:
     paths: ['.github/workflows/release.yml']
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
+  linux:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/server-linux.yml
+
+  windows-tests:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13.3'
-      - uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-      - uses: actions/cache@v4
-        with:
-          path: target/native-cache
-          key: native-release-v2-${{ runner.os }}-${{ env.VCToolsVersion }}-${{ hashFiles('native/webrtc/dependencies.lock.json', 'scripts/prepare-webrtc.ps1', 'native/webrtc/meson.build') }}
-      - name: Prepare and verify original C++ audio
-        shell: pwsh
-        run: |
-          ./scripts/prepare-webrtc.ps1 -Configuration Release
-          "FINCH_WEBRTC_ROOT=$env:FINCH_WEBRTC_ROOT" >> $env:GITHUB_ENV
-          ./native/webrtc/probe/prepare-tests.ps1
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: app/frontend/package-lock.json
-
-      - name: The tag must match the version in the code
-        shell: pwsh
-        run: |
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart('v') } else { (Get-Content app/tauri.conf.json | ConvertFrom-Json).version }
-          "FINCH_RELEASE_TAG=v$tag" >> $env:GITHUB_ENV
-          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          $tauri = (Get-Content app/tauri.conf.json | ConvertFrom-Json).version
-          if ($tag -ne $cargo -or $tag -ne $tauri) { throw "Tag $tag, Cargo.toml $cargo, tauri.conf.json $tauri must be the same" }
-
-      - name: Frontend dependencies
-        working-directory: app/frontend
-        run: npm ci
+      - uses: ./.github/actions/windows-prep
 
       - name: Frontend tests
         working-directory: app/frontend
         run: npm test
-
-      - name: Frontend type check and build
-        working-directory: app/frontend
-        run: npm run build
-
-      # The NASM that comes with Strawberry Perl on the runner silently fails for OpenH264, which
-      # then falls back to plain C (several times slower). Install a known NASM first on PATH.
-      - uses: ilammy/setup-nasm@v1
-      - name: Check NASM for the screen encoder
-        shell: pwsh
-        run: |
-          (Get-Command nasm).Source
-          nasm -v
-          "global probe`nsection .text`nprobe: ret" | Set-Content -Encoding ascii "$env:RUNNER_TEMP/probe.asm"
-          nasm -f win64 "$env:RUNNER_TEMP/probe.asm" -o "$env:RUNNER_TEMP/probe.obj"
-          if ($LASTEXITCODE -ne 0) { throw "NASM cannot assemble a win64 object" }
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -91,6 +46,19 @@ jobs:
           RUST_BACKTRACE: 1
         # Keep wall-clock media checks independent of CPU-heavy signal metrics.
         run: cargo test --workspace --locked -- --test-threads=1
+
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      checksum-hash: ${{ steps.stage.outputs.checksum-hash }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/windows-prep
 
       - name: Installer
         working-directory: app
@@ -128,7 +96,7 @@ jobs:
           ./scripts/test-release-package.ps1
           ./scripts/test-server-launcher.ps1 -Archive dist/FinchSpeak-windows.zip
 
-      - name: Sign the installer and write latest.json
+      - name: Sign the installer
         shell: pwsh
         working-directory: app
         env:
@@ -136,13 +104,20 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw "The secret TAURI_SIGNING_PRIVATE_KEY is not set: updates cannot be signed" }
-          $version = $env:FINCH_RELEASE_TAG.TrimStart('v')
+          $version = $env:FINCH_RELEASE_TAG.Substring(1)
           $installer = Get-Item "../target/release/bundle/nsis/FinchSpeak_${version}_x64-setup.exe"
-          ./frontend/node_modules/.bin/tauri signer sign $installer.FullName
+          ./frontend/node_modules/.bin/tauri signer sign $installer.FullName *> $null
+          if ($LASTEXITCODE -ne 0) { throw 'Installer signing failed' }
+
+      - name: Write and verify the updater metadata
+        shell: pwsh
+        working-directory: app
+        run: |
+          $version = $env:FINCH_RELEASE_TAG.Substring(1)
+          $installer = Get-Item "../target/release/bundle/nsis/FinchSpeak_${version}_x64-setup.exe"
+          node ../scripts/make-latest-json.mjs $installer.FullName $env:FINCH_RELEASE_TAG $env:GITHUB_REPOSITORY ../dist/latest.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node ../scripts/make-latest-json.mjs $installer.FullName "$env:FINCH_RELEASE_TAG" "${{ github.repository }}" ../dist/latest.json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo run --release -p finch-app --features tauri/custom-protocol --example verify-release -- $installer.FullName ../dist/latest.json
+          cargo run --release --locked -p finch-app --features tauri/custom-protocol --example verify-release -- $installer.FullName ../dist/latest.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($file in @($installer.FullName, "$($installer.FullName).sig", "../dist/latest.json")) {
             $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -155,26 +130,97 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/test-client-runtime.ps1 -Executable target/release/finch-app.exe
-          ./scripts/test-client-install.ps1 -PreviousVersion 1.4.1
+          $version = $env:FINCH_RELEASE_TAG.Substring(1)
+          $installer = "target/release/bundle/nsis/FinchSpeak_${version}_x64-setup.exe"
+          ./scripts/test-client-install.ps1 -Installer $installer -PreviousVersion 1.4.1 -OutputDirectory "$env:RUNNER_TEMP/install-qa-141" -VerifyProfileUpgrade
+          ./scripts/test-client-install.ps1 -Installer $installer -PreviousVersion 1.8.4 -OutputDirectory "$env:RUNNER_TEMP/install-qa-184" -VerifyProfileUpgrade
+
+      - name: Stage the tested release candidate
+        id: stage
+        shell: pwsh
+        run: |
+          $version = $env:FINCH_RELEASE_TAG.Substring(1)
+          $installer = "target/release/bundle/nsis/FinchSpeak_${version}_x64-setup.exe"
+          $candidate = Join-Path $env:RUNNER_TEMP 'release-candidate'
+          $public = Join-Path $candidate 'public'
+          $qa = Join-Path $candidate 'qa'
+          New-Item -ItemType Directory -Path $public, $qa | Out-Null
+          Copy-Item -LiteralPath $installer, "$installer.sig", 'dist/FinchSpeak-server-windows.zip', 'dist/FinchSpeak-windows.zip', 'dist/latest.json', 'dist/SHA256SUMS.txt' -Destination $public
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/install-qa-141/report.json" -Destination "$qa/upgrade-from-1.4.1.json"
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/install-qa-184/report.json" -Destination "$qa/upgrade-from-1.8.4.json"
+          Copy-Item -LiteralPath 'target/native/Release/provenance.json' -Destination "$qa/native-audio-provenance.json"
+          $source = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Set-Content -LiteralPath "$candidate/source-commit.txt" -Value $source -Encoding ascii
+          $digest = node scripts/verify-release-candidate.mjs seal-windows $candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "checksum-hash=$digest" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@v4
+        id: upload
         with:
-          name: release-candidate
-          path: |
-            dist/*.zip
-            dist/*.txt
-            dist/*.json
-            target/release/bundle/nsis/*
-            target/install-qa/report.json
-            target/native/Release/provenance.json
+          name: release-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-candidate/
+          if-no-files-found: error
 
-      - name: Publish
-        if: github.ref_type == 'tag'
-        shell: pwsh
+  publish:
+    needs: [release, linux, windows-tests]
+    if: success() && github.ref_type == 'tag'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Require immutable artifact IDs from both build jobs
+        shell: bash
+        env:
+          WINDOWS_ARTIFACT_ID: ${{ needs.release.outputs.artifact-id }}
+          LINUX_ARTIFACT_ID: ${{ needs.linux.outputs.artifact-id }}
+        run: |
+          [[ "$WINDOWS_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$LINUX_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.release.outputs.artifact-id }}
+          path: ${{ runner.temp }}/verified-windows
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact-id }}
+          path: ${{ runner.temp }}/verified-linux
+          merge-multiple: true
+      - name: Verify the downloaded candidates and the release tag
+        id: verify
+        shell: bash
+        env:
+          WINDOWS_RESULT: ${{ needs.release.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          WINDOWS_CHECKSUM_HASH: ${{ needs.release.outputs.checksum-hash }}
+          LINUX_CHECKSUM_HASH: ${{ needs.linux.outputs.checksum-hash }}
+          LINUX_IMAGE_ID: ${{ needs.linux.outputs.image-id }}
+        run: |
+          set -euo pipefail
+          version="$(node scripts/verify-release-candidate.mjs publish "$RUNNER_TEMP/verified-windows" "$RUNNER_TEMP/verified-linux")"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -s "docs/RELEASE-NOTES-$version.md"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Publish verified Windows assets
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.verify.outputs.version }}
         run: |
-          $version = $env:FINCH_RELEASE_TAG.TrimStart('v')
-          $installer = Get-Item "target/release/bundle/nsis/FinchSpeak_${version}_x64-setup.exe"
-          gh release create "${{ github.ref_name }}" --title "FinchSpeak ${{ github.ref_name }}" --notes-file "docs/RELEASE-NOTES-$version.md" `
-            $installer.FullName "$($installer.FullName).sig" dist/FinchSpeak-server-windows.zip dist/FinchSpeak-windows.zip dist/latest.json dist/SHA256SUMS.txt
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          public="$RUNNER_TEMP/verified-windows/public"
+          installer="$public/FinchSpeak_${VERSION}_x64-setup.exe"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "FinchSpeak $GITHUB_REF_NAME" \
+            --notes-file "docs/RELEASE-NOTES-$VERSION.md" \
+            "$installer" "$installer.sig" "$public/FinchSpeak-server-windows.zip" \
+            "$public/FinchSpeak-windows.zip" "$public/latest.json" "$public/SHA256SUMS.txt"

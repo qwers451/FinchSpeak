@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../../services/api';
 import { setCurrentUser } from '../../stores/authStore';
 import { DEFAULT_PREFS, setPrefs } from '../../stores/settingsStore';
-import { activeChannel, revealTarget, setActiveChannel, setChannels, setMessages } from '../../stores/chatStore';
+import { activeChannel, revealMessage, revealTarget, setActiveChannel, setChannels, setMessages } from '../../stores/chatStore';
 import { clearToasts } from '../../ui';
 import { highlight, SearchBox, searchTerms } from './SearchBox';
 import { RichText } from './RichText';
@@ -60,6 +60,29 @@ it('searches after a short pause, shows the hits with the words marked, and clea
   expect(input.value).toBe('');
 });
 
+it('FS-013/014 drops prior results immediately on new input, refusal and room changes', async () => {
+  vi.useFakeTimers();
+  const search = vi.spyOn(api, 'searchMessages').mockResolvedValue([hit('a', 'prior hit')]);
+  const host = mount(() => <SearchBox />);
+  const input = host.querySelector('input')!;
+  const enter = (value: string) => {
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  enter('prior');
+  await vi.advanceTimersByTimeAsync(300);
+  expect(host.textContent).toContain('prior hit');
+  search.mockRejectedValueOnce('offline');
+  enter('other');
+  expect(host.textContent).not.toContain('prior hit');
+  await vi.advanceTimersByTimeAsync(300);
+  expect(host.textContent).not.toContain('prior hit');
+  enter('prior');
+  await vi.advanceTimersByTimeAsync(300);
+  setActiveChannel({ ...channel, id: 'c2' });
+  expect(host.textContent).not.toContain('prior hit');
+});
+
 it('says when nothing was found, and can narrow to this channel', async () => {
   vi.useFakeTimers();
   const search = vi.spyOn(api, 'searchMessages').mockResolvedValue([]);
@@ -72,6 +95,22 @@ it('says when nothing was found, and can narrow to this channel', async () => {
   Array.from(host.querySelectorAll('button')).find((b) => b.textContent === 'Only this channel')!.click();
   await vi.advanceTimersByTimeAsync(10);
   expect(search).toHaveBeenLastCalledWith('zzz', 'c1');
+});
+
+it('FS-015 a late result cannot request another page in the next room', async () => {
+  const other = { ...channel, id: 'c2' };
+  setChannels([channel, other]);
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  const fetch = vi.spyOn(api, 'fetchChannelMessages').mockImplementation(async id => {
+    if (id === channel.id) await delayed;
+    return { channel_id: id, messages: [hit('visible', 'text', id)].map(h => ({ id: h.message_id, ...h, attachments: [] })), has_more: true };
+  });
+  const pending = revealMessage('c1', 'old');
+  setActiveChannel(other);
+  release();
+  expect(await pending).toBe(false);
+  expect(fetch).toHaveBeenCalledOnce();
 });
 
 it('opening a result loads history until the message is there and marks it to scroll to', async () => {

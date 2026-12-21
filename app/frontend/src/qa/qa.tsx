@@ -1,3 +1,5 @@
+import '../styles/winter.css';
+import { WinterTree } from '../components/WinterTree';
 import { render } from 'solid-js/web';
 import { api } from '../services/api';
 import { setCurrentUser } from '../stores/authStore';
@@ -52,6 +54,13 @@ function setup(screen: string) {
   }
 
   const lib = screen === 'music-lib50' ? 50 : screen === 'music-empty' ? 0 : 6;
+  const ornaments = fx.users.slice(1).map((u, i) => ({
+    user_id: u.id, display_name: u.display_name, day: 20800 - i, style: ['mint', 'bell', 'star', 'berry', 'ice', 'gold'][i % 6],
+  }));
+  qaApi.winterTree = async () => ({ season: 2027, today: 20800, ornaments });
+  qaApi.decorateTree = async (style: string) => ({ season: 2027, today: 20800, ornaments: [
+    { user_id: fx.ME, display_name: fx.users[0].display_name, day: 20800, style }, ...ornaments,
+  ] });
   qaApi.musicLibrary = async () => fx.library(lib);
   qaApi.soundboard = async () => fx.sounds;
   qaApi.musicUpload = (file: File) => (file.name.startsWith('fail')
@@ -86,6 +95,7 @@ function setup(screen: string) {
 
 /** After the first paint: starts uploads and opens menus, which need real DOM nodes. */
 function afterPaint(screen: string) {
+  if (screen.startsWith('voice-postcard')) document.querySelector<HTMLButtonElement>('.postcard-entry')?.click();
   const pick = (name: string) => {
     const input = document.querySelector<HTMLInputElement>('.music-file-input');
     if (!input) return;
@@ -124,6 +134,7 @@ function QaShell(props: { screen: string }) {
           <MembersPanel />
         </div>
       </Show>
+      <Show when={props.screen === 'winter-tree'}><WinterTree onClose={() => history.back()} /></Show>
       <AdminModal />
       <SettingsModal />
       <RoomToolWindows />

@@ -19,6 +19,14 @@ describe('parseVideoChunk', () => {
     expect(Array.from(chunk!.data)).toEqual([0x41, 0x9a]);
   });
 
+  it('FS-038 validates the versioned IPC header and retains source time', () => {
+    const bytes = new Uint8Array([0x81, 1, 7,0,0,0, 0x34,0x12,0,0, 42]);
+    expect(parseVideoChunk(bytes)).toMatchObject({ isKey: true, ticket: 7, timestamp: 0x1234, data: new Uint8Array([42]) });
+    expect(parseVideoChunk(bytes.subarray(0, 10))).toBeNull();
+    bytes[1] = 2;
+    expect(parseVideoChunk(bytes)).toBeNull();
+  });
+
   it('accepts a plain number array', () => {
     const chunk = parseVideoChunk([1, 7, 8]);
     expect(chunk).not.toBeNull();

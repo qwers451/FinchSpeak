@@ -1611,6 +1611,28 @@ mod tests {
     }
 
     #[test]
+    fn fs_001_restored_ptt_blocks_packets_until_key_down() -> anyhow::Result<()> {
+        let settings = crate::state::VoiceSettings::default();
+        let mut dto = settings.snapshot();
+        dto.push_to_talk = true;
+        settings.apply(&dto);
+        let mut capture = VoiceCapture::new(VoiceCaptureConfig { voice_enhancement: false, ..Default::default() })?;
+        let mut clock = 0;
+        for pressed in [false, true, false] {
+            settings.set_key_down(pressed);
+            let mut packets = 0;
+            for _ in 0..50 {
+                let mut tone = std::array::from_fn(|i| (i as f32 * std::f32::consts::TAU / 48.0).sin() * 0.4);
+                capture.set_transmit_gate(settings.privacy_snapshot().1);
+                packets += capture.process(&mut tone, 1, clock)?.packets.len();
+                clock += 20;
+            }
+            assert_eq!(packets > 0, pressed);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn monitor_feedback_preserves_full_capture_speech_like_no_monitor() -> anyhow::Result<()> {
         let speech = finch_testbed::audio::load_speech_48k("speech_1")?;
         let far_end = finch_testbed::audio::load_speech_48k("speech_2")?;

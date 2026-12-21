@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use finch_protocol::activities::RingStatus;
 use finch_protocol::messages::ServerMessage;
-use finch_protocol::CLIENT_LEVEL_1_8;
+use finch_protocol::CLIENT_LEVEL_1_9;
 use uuid::Uuid;
 
 use crate::error::ServerError;
@@ -125,7 +125,7 @@ impl SessionManager {
         }
         self.send_control_to_peer(peer_id, &changed(RingStatus::Ringing));
         for (peer, level) in peers {
-            let call = if level >= CLIENT_LEVEL_1_8 {
+            let call = if level >= CLIENT_LEVEL_1_9 {
                 ServerMessage::IncomingRing {
                     ring_id: id,
                     from_user_id: caller,

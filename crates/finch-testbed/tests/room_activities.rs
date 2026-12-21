@@ -5,7 +5,7 @@ use finch_protocol::activities::{
     ActivityCommand, ActivityKind, ChessColor, ChessEnd, MelodyPhase, MelodyState, RoomActivity, RoomActivityState,
 };
 use finch_protocol::messages::MusicCommand;
-use finch_protocol::{ClientMessage, ServerMessage, CLIENT_LEVEL_1_8};
+use finch_protocol::{ClientMessage, ServerMessage, CLIENT_LEVEL_1_9};
 use finch_testbed::client::TestClient;
 use finch_testbed::server::TestServer;
 use uuid::Uuid;
@@ -175,12 +175,12 @@ async fn guess_the_melody_plays_a_round_and_pauses_the_room_music() -> anyhow::R
 }
 
 #[tokio::test]
-async fn a_1_8_server_announces_calls_and_activities() -> anyhow::Result<()> {
+async fn a_1_9_server_announces_calls_and_activities() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let alice = TestClient::register(&server, "alice").await?;
     let features = alice.api.server_state().await?.features;
     assert!(features.contains(&"ring".to_string()) && features.contains(&"room-activities".to_string()));
     let message = ServerMessage::RoomActivityChanged { channel_id: Uuid::nil(), state: None, server_ms: 0 };
-    assert_eq!(message.minimum_client_level(), CLIENT_LEVEL_1_8);
+    assert_eq!(message.minimum_client_level(), CLIENT_LEVEL_1_9);
     Ok(())
 }

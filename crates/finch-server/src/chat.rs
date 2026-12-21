@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use crate::error::ServerError;
+use finch_protocol::messages::ServerMessage;
 use finch_protocol::models::{AttachmentInfo, ChannelUnread, ReplyRef};
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -56,22 +58,107 @@ pub fn mentioned_logins(content: &str) -> Vec<String> {
     found
 }
 
+pub(crate) struct PendingMessage {
+    pub channel_id: Uuid,
+    pub author_id: Uuid,
+    pub content: String,
+    pub attachments: Vec<Uuid>,
+    pub client_msg_id: Option<Uuid>,
+    pub reply_to: Option<Uuid>,
+}
+
+pub(crate) enum Delivery {
+    Broadcast(ServerMessage),
+    Replay(ServerMessage),
+}
+
+impl PendingMessage {
+    pub(crate) async fn save(self, pool: &SqlitePool, username: &str) -> Result<Delivery, ServerError> {
+        let Self { author_id, channel_id, content, attachments, client_msg_id, reply_to } = self;
+        // Reserve the writer before checking this author's idempotency key. A second
+        // connection either sees the committed message or can claim the upload itself.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let previous = if let Some(key) = client_msg_id {
+            sqlx::query_as::<_, (String, String, String, i64, Option<String>)>(
+                "SELECT id, channel_id, content, created_at, reply_ref FROM messages WHERE author_id = ? AND client_msg_id = ?",
+            ).bind(author_id.to_string()).bind(key.to_string()).fetch_optional(&mut *tx).await?
+        } else {
+            None
+        };
+        let replay = previous.is_some();
+        let (message_id, content, timestamp, reply_to) = if let Some((id, channel, text, time, reply)) = previous {
+            if channel != channel_id.to_string() {
+                return Err(ServerError::BadRequest("Message id belongs to another channel".into()));
+            }
+            let parse = |value: &str| Uuid::parse_str(value).map_err(|e| ServerError::Internal(e.to_string()));
+            (parse(&id)?, text, time, reply.as_deref().map(parse).transpose()?)
+        } else {
+            let channel: Option<String> = sqlx::query_scalar("SELECT channel_type FROM channels WHERE id = ?")
+                .bind(channel_id.to_string()).fetch_optional(&mut *tx).await?;
+            if channel.as_deref() != Some("text") {
+                return Err(ServerError::BadRequest("Unknown text channel".into()));
+            }
+            if let Some(original) = reply_to {
+                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE id = ? AND channel_id = ?)")
+                    .bind(original.to_string()).bind(channel_id.to_string()).fetch_one(&mut *tx).await?;
+                if !exists {
+                    return Err(ServerError::BadRequest("The message you reply to no longer exists".into()));
+                }
+            }
+            let id = Uuid::now_v7();
+            let now = crate::api::invites::now_secs();
+            sqlx::query(
+                "INSERT INTO messages (id, channel_id, author_id, content, created_at, client_msg_id, reply_ref) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ).bind(id.to_string()).bind(channel_id.to_string()).bind(author_id.to_string()).bind(&content)
+                .bind(now).bind(client_msg_id.map(|key| key.to_string())).bind(reply_to.map(|key| key.to_string()))
+                .execute(&mut *tx).await?;
+            let mut seen = std::collections::HashSet::new();
+            for file in attachments {
+                if !seen.insert(file) { continue; }
+                let linked = sqlx::query(
+                    "UPDATE attachments SET message_id = ? WHERE id = ? AND uploader_id = ? AND message_id IS NULL",
+                ).bind(id.to_string()).bind(file.to_string()).bind(author_id.to_string()).execute(&mut *tx).await?;
+                if linked.rows_affected() != 1 {
+                    return Err(ServerError::BadRequest("Attachment unavailable".into()));
+                }
+            }
+            for user in resolve_mentions(&mut tx, &content).await? {
+                sqlx::query("INSERT INTO message_mentions (message_id, user_id) VALUES (?, ?)")
+                    .bind(id.to_string()).bind(user.to_string()).execute(&mut *tx).await?;
+            }
+            (id, content, now, reply_to)
+        };
+        let ids = [message_id.to_string()];
+        let attachments = attachments_for(&mut *tx, &ids).await?.remove(&ids[0]).unwrap_or_default();
+        let mentions = mentions_for(&mut *tx, &ids).await?.remove(&ids[0]).unwrap_or_default();
+        tx.commit().await?;
+        let quote = match reply_to {
+            Some(original) => Some(reply_ref(pool, original).await),
+            None => None,
+        };
+        let event = ServerMessage::NewMessage {
+            message_id, channel_id, author_id, author_name: username.to_string(),
+            content, attachments, timestamp, client_msg_id, reply_to: quote, mentions,
+        };
+        Ok(if replay { Delivery::Replay(event) } else { Delivery::Broadcast(event) })
+    }
+}
+
 /// Ids of the existing users `content` mentions.
-pub async fn resolve_mentions(pool: &SqlitePool, content: &str) -> Vec<Uuid> {
+async fn resolve_mentions(conn: &mut sqlx::SqliteConnection, content: &str) -> Result<Vec<Uuid>, sqlx::Error> {
     let mut ids = Vec::new();
     for login in mentioned_logins(content) {
         let row: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE username = ? COLLATE NOCASE")
             .bind(&login)
-            .fetch_optional(pool)
-            .await
-            .unwrap_or(None);
+            .fetch_optional(&mut *conn)
+            .await?;
         if let Some(id) = row.and_then(|id| Uuid::parse_str(&id).ok())
             && !ids.contains(&id)
         {
             ids.push(id);
         }
     }
-    ids
+    Ok(ids)
 }
 
 /// The quote shown above a reply to `reference`; `deleted` once the original is gone.
@@ -129,7 +216,7 @@ pub fn attachment_info(row: AttachmentRow) -> Option<(String, AttachmentInfo)> {
 }
 
 /// Attachments of the given messages, grouped by message id, in upload order.
-pub async fn attachments_for(pool: &SqlitePool, message_ids: &[String]) -> Result<HashMap<String, Vec<AttachmentInfo>>, sqlx::Error> {
+pub async fn attachments_for<'a>(pool: impl sqlx::SqliteExecutor<'a>, message_ids: &[String]) -> Result<HashMap<String, Vec<AttachmentInfo>>, sqlx::Error> {
     let mut grouped: HashMap<String, Vec<AttachmentInfo>> = HashMap::new();
     if message_ids.is_empty() {
         return Ok(grouped);
@@ -151,7 +238,7 @@ pub async fn attachments_for(pool: &SqlitePool, message_ids: &[String]) -> Resul
 }
 
 /// Mentioned users of the given messages, grouped by message id.
-pub async fn mentions_for(pool: &SqlitePool, message_ids: &[String]) -> Result<HashMap<String, Vec<Uuid>>, sqlx::Error> {
+pub async fn mentions_for<'a>(pool: impl sqlx::SqliteExecutor<'a>, message_ids: &[String]) -> Result<HashMap<String, Vec<Uuid>>, sqlx::Error> {
     let mut grouped: HashMap<String, Vec<Uuid>> = HashMap::new();
     if message_ids.is_empty() {
         return Ok(grouped);
@@ -286,6 +373,55 @@ pub async fn make_thumbnail_from_file_gated(path: std::path::PathBuf) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fs_027_failed_link_rolls_back_and_concurrent_claims_have_one_winner() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chat.db").to_string_lossy().replace('\\', "/");
+        let pool = crate::db::init_db(&format!("sqlite://{path}")).await?;
+        let channel: String = sqlx::query_scalar("SELECT id FROM channels WHERE channel_type = 'text'").fetch_one(&pool).await?;
+        let channel_id = Uuid::parse_str(&channel)?;
+        let author_id = Uuid::new_v4();
+        let file = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES (?, 'alice', 'A', 'x', 0)")
+            .bind(author_id.to_string()).execute(&pool).await?;
+        sqlx::query("INSERT INTO attachments (id, uploader_id, filename, content_type, size_bytes, storage_path, created_at)
+                     VALUES (?, ?, 'one.txt', 'text/plain', 1, 'one', 0)")
+            .bind(file.to_string()).bind(author_id.to_string()).execute(&pool).await?;
+        let send = || PendingMessage {
+            channel_id, author_id, content: String::new(), attachments: vec![file],
+            client_msg_id: Some(Uuid::new_v4()), reply_to: None,
+        };
+        sqlx::query("CREATE TRIGGER fail_link BEFORE UPDATE ON attachments BEGIN SELECT RAISE(ABORT, 'link failed'); END")
+            .execute(&pool).await?;
+        assert!(matches!(send().save(&pool, "alice").await, Err(ServerError::Database(_))));
+        sqlx::query("DROP TRIGGER fail_link").execute(&pool).await?;
+        let (first, second) = tokio::join!(send().save(&pool, "alice"), send().save(&pool, "alice"));
+        let outcomes = [first, second];
+        assert_eq!(outcomes.iter().filter(|r| matches!(r, Ok(Delivery::Broadcast(_)))).count(), 1);
+        assert_eq!(outcomes.iter().filter(|r| matches!(r, Err(ServerError::BadRequest(_)))).count(), 1);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages").fetch_one(&pool).await?;
+        assert_eq!(rows, 1);
+        let linked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE message_id IS NOT NULL").fetch_one(&pool).await?;
+        assert_eq!(linked, 1);
+
+        let expired_file = Uuid::new_v4();
+        sqlx::query("INSERT INTO attachments (id, uploader_id, filename, content_type, size_bytes, storage_path, created_at)
+                     VALUES (?, ?, 'expired.txt', 'text/plain', 1, ?, 0)")
+            .bind(expired_file.to_string())
+            .bind(author_id.to_string())
+            .bind(dir.path().join("expired").to_string_lossy())
+            .execute(&pool)
+            .await?;
+        assert_eq!(crate::cleanup::remove_orphans(&pool, crate::cleanup::ORPHAN_AGE_SECS + 1).await?, 1);
+        let mut expired_message = send();
+        expired_message.attachments = vec![expired_file];
+        assert!(matches!(expired_message.save(&pool, "alice").await, Err(ServerError::BadRequest(_))));
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages").fetch_one(&pool).await?;
+        assert_eq!(rows, 1, "an expired upload must not leave a message");
+        pool.close().await;
+        Ok(())
+    }
 
     #[test]
     fn mentions_need_a_word_boundary_and_drop_sentence_punctuation() {

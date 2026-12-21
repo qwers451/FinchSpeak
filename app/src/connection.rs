@@ -11,7 +11,6 @@ use finch_client_core::error::ClientError;
 use finch_client_core::session::{
     connect, reconnect_with_progress, Backoff, ConnectParams, Session, SessionEvent,
 };
-use finch_client_core::screen::ScreenViewer;
 use finch_protocol::activities::{RoomActivity, RoomActivityState};
 use finch_protocol::media::{MediaHeader, MediaType, MEDIA_HEADER_SIZE};
 use finch_protocol::messages::{ClientMessage, ServerMessage};
@@ -73,6 +72,7 @@ async fn supersede_session(state: &AppState) -> u64 {
     state.stop_screen_share();
     state.stop_watching().await;
     *state.current_voice_channel.write().await = None;
+    *state.voice_uuid.write().await = None;
     *state.mixer.lock().await = finch_audio::AudioMixer::new();
     generation
 }
@@ -113,7 +113,7 @@ pub async fn start_quic_session(
     *state.last_connect.write().await = Some(params);
     let connection = session.connection.clone();
     activate_session(&session, &state, &app_handle).await;
-    tokio::spawn(screen_viewer_ticker(state.clone(), generation));
+    tokio::spawn(screen_viewer_ticker(state.clone(), generation, app_handle.clone()));
     tokio::spawn(run_session(events, state, app_handle, generation));
     Ok(connection)
 }
@@ -162,12 +162,18 @@ async fn activate_session(session: &Session, state: &AppState, app_handle: &taur
     state
         .session_peer_id
         .store(session.session_peer_id, Ordering::SeqCst);
+    state.screen_peer_supported.store(
+        session.initial_state.features.iter().any(|feature| feature == "screen-peer"),
+        Ordering::SeqCst,
+    );
+    *state.voice_ack.write().await = Some(session.voice_ack.clone());
     *state.control_tx.write().await = Some(session.control_tx.clone());
     *state.quic_connection.write().await = Some(session.connection.clone());
     let _ = app_handle.emit(
         "authenticated",
         serde_json::json!({
             "session_generation": generation,
+            "voice_uuid": *state.voice_uuid.read().await,
             "session_peer_id": session.session_peer_id,
             "user_id": session.user_id,
             "channels": session.channels,
@@ -180,9 +186,12 @@ async fn activate_session(session: &Session, state: &AppState, app_handle: &taur
 async fn stop_share_on_connection_loss(state: &AppState, generation: u64) -> bool {
     let _transition = state.voice_transition.lock().await;
     if state.session_generation.load(Ordering::SeqCst) != generation { return false; }
+    *state.quic_connection.write().await = None;
+    *state.control_tx.write().await = None;
     state.music.suspend();
     state.melody.suspend();
     state.stop_screen_share();
+    state.stop_watching().await;
     true
 }
 
@@ -218,11 +227,11 @@ async fn forward_events(
     while let Some(event) = events.recv().await {
         if state.session_generation.load(Ordering::SeqCst) != generation { return None; }
         match event {
-            SessionEvent::Control(ServerMessage::KeyframeRequested) => {
+            SessionEvent::Control(reason @ (ServerMessage::KeyframeRequested | ServerMessage::ScreenLoss)) => {
                 // A viewer needs a new key frame of the screen we are sharing.
                 if let Ok(slot) = state.screen_sharer.lock() {
                     if let Some(sharer) = slot.as_ref() {
-                        sharer.request_keyframe();
+                        sharer.request_refresh(matches!(reason, ServerMessage::ScreenLoss));
                     }
                 }
             }
@@ -243,14 +252,16 @@ async fn forward_events(
             SessionEvent::Control(msg) => handle_control(state, msg, |msg| emit_control(msg, app_handle)).await,
             SessionEvent::Datagram(bytes) => route_datagram(bytes, state, app_handle).await,
             SessionEvent::UniStreamStarted { header } => {
+                let _watch = state.screen_watch.lock().await;
                 if header.media_type == MediaType::VideoKey && is_watching(state, &header) {
-                    state.screen_viewer.lock().await.keyframe_stream_started(Instant::now());
+                    state.screen_viewer.lock().await.keyframe_stream_started(&header, Instant::now());
                 }
             }
             SessionEvent::UniStream { header, payload } => {
+                let _watch = state.screen_watch.lock().await;
                 if header.media_type == MediaType::VideoKey && is_watching(state, &header) {
-                    let frame = state.screen_viewer.lock().await.on_keyframe(&header, payload, Instant::now());
-                    send_video(state, true, frame.data).await;
+                    let frames = state.screen_viewer.lock().await.on_keyframe(&header, payload, Instant::now());
+                    send_video(state, &header, frames).await;
                 }
             }
             SessionEvent::ConnectionLost(reason) => return Some(reason),
@@ -314,12 +325,12 @@ async fn reconnect(
                 session.connection.close(0u32.into(), b"session replaced");
                 return None;
             }
+            // Keep rejoin and publication of the new sender atomic. An explicit
+            // leave must either prevent the join or send LeaveVoice on this session.
+            let transition = state.voice_transition.lock().await;
+            restore_voice_membership(state, &session, generation, &transition).await;
+            if state.session_generation.load(Ordering::SeqCst) != generation { return None; }
             activate_session(&session, state, app_handle).await;
-            if restore_voice_membership(state, &session, generation).await {
-                // Same control stream, so this is processed after the rejoin above.
-                *state.screen_viewer.lock().await = ScreenViewer::new();
-                resubscribe(state).await;
-            }
             let _ = app_handle.emit("reconnected", ());
             Some(events)
         }
@@ -331,14 +342,29 @@ async fn reconnect(
     }
 }
 
-async fn restore_voice_membership(state: &AppState, session: &Session, generation: u64) -> bool {
-    let _transition = state.voice_transition.lock().await;
+async fn restore_voice_membership(
+    state: &AppState, session: &Session, generation: u64,
+    _transition: &tokio::sync::MutexGuard<'_, ()>,
+) -> bool {
     if state.session_generation.load(Ordering::SeqCst) != generation { return false; }
-    let channel = (*state.current_voice_channel.read().await).and_then(|short_id|
-        session.channels.iter().find(|channel| channel.short_id == short_id).map(|channel| channel.id));
-    let Some(channel_id) = channel else { return false; };
-    if session.control_tx.send(ClientMessage::JoinVoice { channel_id }).await.is_err() { return false; }
-    state.set_music_room(Some(channel_id));
+    let Some(short) = *state.current_voice_channel.read().await else { return false; };
+    let expected = *state.voice_uuid.read().await;
+    let room = session.initial_state.channels.iter().find(|room|
+        Some(room.id) == expected && room.short_id == short &&
+        room.channel_type == finch_protocol::models::ChannelType::Voice);
+    let confirmed = match room {
+        Some(room) => session.voice_ack.join(&session.control_tx, &session.connection, room.id).await.is_ok(),
+        None => false,
+    };
+    if !confirmed {
+        state.audio_engine.lock().await.stop();
+        state.stop_watching().await;
+        state.set_music_room(None);
+        *state.current_voice_channel.write().await = None;
+        *state.voice_uuid.write().await = None;
+        return false;
+    }
+    state.set_music_room(expected);
     let _ = session.control_tx.send(ClientMessage::UpdateVoiceState {
         muted: state.is_muted.load(Ordering::SeqCst),
         deafened: state.is_deafened.load(Ordering::SeqCst),
@@ -540,6 +566,9 @@ fn emit_control(msg: ServerMessage, app_handle: &tauri::AppHandle) {
         ServerMessage::UserTyping { channel_id, user_id, username } => {
             let _ = app_handle.emit("user-typing", serde_json::json!({ "channel_id": channel_id, "user_id": user_id, "username": username }));
         }
+        ServerMessage::RoleChanged { user_id, role } => {
+            let _ = app_handle.emit("role-changed", serde_json::json!({ "user_id": user_id, "role": role }));
+        }
         ServerMessage::UserProfileChanged { user_id, display_name } => {
             let _ = app_handle.emit("user-profile-changed", serde_json::json!({ "user_id": user_id, "display_name": display_name }));
         }
@@ -549,7 +578,7 @@ fn emit_control(msg: ServerMessage, app_handle: &tauri::AppHandle) {
         ServerMessage::ChannelDeleted { channel_id } => {
             let _ = app_handle.emit("channel-deleted", serde_json::json!({ "channel_id": channel_id }));
         }
-        ServerMessage::KeyframeRequested => {
+        ServerMessage::KeyframeRequested | ServerMessage::ScreenLoss => {
             let _ = app_handle.emit("keyframe-requested", ());
         }
         ServerMessage::Pong { timestamp } => {
@@ -581,6 +610,18 @@ async fn route_voice_audio(state: &AppState, header: &MediaHeader, payload: Byte
     state.mixer.lock().await.on_audio_packet(header, payload, Instant::now())
 }
 
+/// Insert only sound from the active watch. Serialize with watch resets so a packet from the
+/// previous share cannot recreate a mixer stream just after it was retired.
+async fn route_screen_audio(state: &AppState, header: &MediaHeader, payload: Bytes) {
+    let _watch = state.screen_watch.lock().await;
+    if is_watching(state, header)
+        && !state.is_deafened.load(Ordering::Relaxed)
+        && state.screen_viewer.lock().await.accepts_epoch(header)
+    {
+        state.mixer.lock().await.on_screen_audio_packet(header, payload, Instant::now());
+    }
+}
+
 /// Route an incoming media datagram (Audio → mixer, VideoDelta → screen viewer).
 async fn route_datagram(bytes: Bytes, state: &AppState, app_handle: &tauri::AppHandle) {
     if bytes.len() < MEDIA_HEADER_SIZE {
@@ -604,15 +645,12 @@ async fn route_datagram(bytes: Bytes, state: &AppState, app_handle: &tauri::AppH
                 );
             }
         }
-        MediaType::ScreenAudio if is_watching(state, &header) => {
-            if !state.is_deafened.load(Ordering::Relaxed) {
-                state.mixer.lock().await.on_screen_audio_packet(&header, payload, Instant::now());
-            }
-        }
-        MediaType::VideoDelta if is_watching(state, &header) => {
-            let frame = state.screen_viewer.lock().await.on_delta_fragment(&header, payload, Instant::now());
-            if let Some(frame) = frame {
-                send_video(state, false, frame.data).await;
+        MediaType::ScreenAudio => route_screen_audio(state, &header, payload).await,
+        MediaType::VideoDelta => {
+            let _watch = state.screen_watch.lock().await;
+            if is_watching(state, &header) {
+                let frames = state.screen_viewer.lock().await.on_delta_fragment(&header, payload, Instant::now());
+                send_video(state, &header, frames).await;
             }
         }
         _ => {}
@@ -625,6 +663,14 @@ async fn handle_control(state: &AppState, msg: ServerMessage, emit: impl FnOnce(
         state.game_activity.lock().await.set_status(*user_id, *status).await;
     }
     match &msg {
+        ServerMessage::ScreenSubscriptionResult { attempt_id, target_peer_id, epoch } => {
+            crate::commands::screen::prepare_watched_share(state, *attempt_id, *target_peer_id, *epoch).await;
+            return;
+        }
+        ServerMessage::ScreenSubscriptionConfirmed { attempt_id, target_peer_id, accepted } => {
+            crate::commands::screen::confirm_watched_share(state, *attempt_id, *target_peer_id, *accepted).await;
+            return;
+        }
         ServerMessage::Pong { timestamp } => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64);
             state.ping_rtt_ms.store(now.saturating_sub(*timestamp), Ordering::Relaxed);
@@ -648,31 +694,14 @@ async fn handle_control(state: &AppState, msg: ServerMessage, emit: impl FnOnce(
     emit(msg);
 }
 
-/// Watching ends when the share we watch ends: the sharer stopping, or the same share starting
-/// again under a new peer id. Nothing follows a new share; the user has to press "Watch" again.
+/// Another connection owned by the same person is a separate share.
 async fn track_watched_share(state: &AppState, msg: &ServerMessage) {
     match msg {
-        ServerMessage::ScreenShareStopped { peer_id, .. } => {
+        ServerMessage::ScreenShareStopped { peer_id, .. } | ServerMessage::UserLeftVoice { peer_id, .. } => {
             state.mixer.lock().await.retire_stream(finch_audio::screen_audio_key(*peer_id));
-            if state.viewing_peer.load(Ordering::SeqCst) == *peer_id {
-                state.stop_watching().await;
-            }
-        }
-        ServerMessage::ScreenShareStarted { user_id, peer_id, .. } => {
-            let watched = *state.viewing_user.read().await == Some(*user_id);
-            if watched && state.viewing_peer.load(Ordering::SeqCst) != *peer_id {
-                state.stop_watching().await;
-            }
+            state.stop_watching_peer(*peer_id).await;
         }
         _ => {}
-    }
-}
-
-/// Ask the server for the share we are watching again (after a reconnect or a restarted share).
-async fn resubscribe(state: &AppState) {
-    let Some(user_id) = *state.viewing_user.read().await else { return };
-    if let Some(tx) = state.control_tx.read().await.clone() {
-        let _ = tx.send(ClientMessage::SubscribeScreenShare { target_user_id: user_id }).await;
     }
 }
 
@@ -682,23 +711,87 @@ fn is_watching(state: &AppState, header: &MediaHeader) -> bool {
     peer != 0 && header.sender_peer_id == peer
 }
 
-/// One raw binary IPC message: byte 0 is the flags (bit 0 = key frame), the rest is the access unit.
-fn video_message(is_key: bool, data: &[u8]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(data.len() + 1);
-    message.push(u8::from(is_key));
+/// Only acknowledge after the WebView has consumed the Tauri message. Account
+/// for IPC independently from WebCodecs and reserve one slot for recovery.
+#[derive(Default)]
+pub(crate) struct VideoBacklog {
+    channel: Option<u32>,
+    ticket: u32,
+    waiting: std::collections::VecDeque<(u32, Instant)>,
+    needs_key: bool,
+}
+
+impl VideoBacklog {
+    pub(crate) fn ack(&mut self, ticket: u32) {
+        // Tauri delivers each channel in order. A later callback also proves that
+        // earlier frames arrived, even when their acknowledgement IPC was lost.
+        if let Some(index) = self.waiting.iter().position(|(id, _)| *id == ticket) {
+            self.waiting.drain(..=index);
+        }
+    }
+
+    fn failed_send(&mut self, ticket: u32) {
+        // A failed send proves nothing about the frames still in flight.
+        self.waiting.retain(|(id, _)| *id != ticket);
+        self.needs_key = true;
+    }
+
+    fn reserve(&mut self, channel: u32, key: bool, now: Instant) -> Option<u32> {
+        if self.channel != Some(channel) {
+            self.channel = Some(channel);
+            self.waiting.clear();
+            self.needs_key = true;
+        }
+        let stale = self.waiting.front().is_some_and(|(_, at)| now.duration_since(*at) >= Duration::from_millis(180));
+        if self.waiting.len() >= 7 || (!key && (self.needs_key || self.waiting.len() >= 6 || stale)) {
+            self.needs_key = true;
+            return None;
+        }
+        self.needs_key = false;
+        self.ticket = self.ticket.wrapping_add(1);
+        self.waiting.push_back((self.ticket, now));
+        Some(self.ticket)
+    }
+}
+
+fn video_message(is_key: bool, ticket: u32, timestamp: u32, data: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(data.len() + 10);
+    message.extend_from_slice(&[0x80 | u8::from(is_key), 1]);
+    message.extend_from_slice(&ticket.to_le_bytes());
+    message.extend_from_slice(&timestamp.to_le_bytes());
     message.extend_from_slice(data);
     message
 }
 
-async fn send_video(state: &AppState, is_key: bool, data: Bytes) {
-    if let Some(channel) = &*state.video_channel.read().await {
-        let _ = channel.send(tauri::ipc::InvokeResponseBody::Raw(video_message(is_key, &data)));
+async fn send_video(state: &AppState, header: &MediaHeader, frames: Vec<finch_screen::AssembledFrame>) {
+    if frames.is_empty() {
+        return;
+    }
+    if let Some(channel) = &*state.video_channel.read().await
+        && is_watching(state, header)
+    {
+        for frame in frames {
+            let ticket = state.video_backlog.lock().ok()
+                .and_then(|mut q| q.reserve(channel.id(), frame.is_keyframe, Instant::now()));
+            let Some(ticket) = ticket else {
+                state.screen_viewer.lock().await.reset_decoder();
+                continue;
+            };
+            let raw = video_message(frame.is_keyframe, ticket, frame.timestamp, &frame.data);
+            if channel.send(tauri::ipc::InvokeResponseBody::Raw(raw)).is_err() {
+                if let Ok(mut q) = state.video_backlog.lock() { q.failed_send(ticket); }
+                state.screen_viewer.lock().await.reset_decoder();
+                break;
+            }
+        }
     }
 }
 
 /// While watching a screen share: drop incomplete frames and ask the sharer for a key frame
 /// whenever the picture cannot be decoded (a new viewer, a lost packet).
-async fn screen_viewer_ticker(state: AppState, generation: u64) {
+async fn screen_viewer_ticker(state: AppState, generation: u64, app_handle: tauri::AppHandle) {
+    let mut stats_since = Instant::now();
+    let mut stats_peer = 0;
     let mut interval = tokio::time::interval(Duration::from_millis(50));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -707,19 +800,38 @@ async fn screen_viewer_ticker(state: AppState, generation: u64) {
             return;
         }
         let peer = state.viewing_peer.load(Ordering::SeqCst);
+        let now = Instant::now();
+        if stats_peer != peer {
+            stats_peer = peer;
+            stats_since = now;
+        }
         if peer == 0 {
             continue;
         }
-        let now = Instant::now();
-        let ask = {
+        let elapsed = now.duration_since(stats_since);
+        let (ask, loss, stats) = {
             let mut viewer = state.screen_viewer.lock().await;
+            if state.viewing_peer.load(Ordering::SeqCst) != peer {
+                continue;
+            }
             viewer.tick(now);
-            viewer.take_keyframe_request(now)
+            (viewer.take_keyframe_request(now), viewer.has_network_gap(), (elapsed >= Duration::from_secs(2)).then(|| viewer.take_stats()))
         };
+        if let Some(stats) = stats {
+            stats_since = now;
+            let seconds = elapsed.as_secs_f32();
+            let _ = app_handle.emit("screen-viewer-stats", serde_json::json!({
+                "peer_id": peer,
+                "received_fps": (stats.frames as f32 * 10.0 / seconds).round() / 10.0,
+                "bitrate_kbps": (stats.bytes as f32 * 8.0 / seconds / 1000.0).round() as u32,
+                "dropped_frames": stats.dropped_frames,
+                "keyframe_requests": stats.keyframe_requests,
+            }));
+        }
         if ask {
             let tx = state.control_tx.read().await.clone();
             if let Some(tx) = tx {
-                let _ = tx.send(ClientMessage::RequestKeyframe { target_peer_id: peer }).await;
+                let _ = tx.send(ClientMessage::RequestKeyframe { target_peer_id: peer, loss }).await;
             }
         }
     }
@@ -759,10 +871,48 @@ mod tests {
 
     #[test]
     fn video_message_flags_and_payload() {
-        assert_eq!(video_message(true, &[0xAA, 0x00, 0xFF]), vec![1, 0xAA, 0x00, 0xFF]);
-        assert_eq!(video_message(false, &[0x01, 0x02]), vec![0, 0x01, 0x02]);
-        assert_eq!(video_message(true, &[]), vec![1]);
-        assert_eq!(video_message(false, &[]), vec![0]);
+        assert_eq!(video_message(true, 7, 0x1234, &[42]), [129,1,7,0,0,0,52,18,0,0,42]);
+    }
+
+    #[test]
+    fn demo_regression_missing_webview_ack_does_not_permanently_starve_deltas() {
+        let now = Instant::now();
+        let mut q = VideoBacklog::default();
+        let old = q.reserve(1, true, now).unwrap();
+        let later = now + Duration::from_millis(250);
+        assert!(q.reserve(1, false, later).is_none());
+        let recovery = q.reserve(1, true, later).unwrap();
+        q.ack(recovery);
+        assert!(q.reserve(1, false, later).is_some());
+        q.ack(old);
+        assert_eq!(q.waiting.len(), 1);
+    }
+
+    #[test]
+    fn demo_regression_failed_ipc_is_not_a_delivery_ack() {
+        let now = Instant::now();
+        let mut q = VideoBacklog::default();
+        let first = q.reserve(1, true, now).unwrap();
+        let next = q.reserve(1, false, now).unwrap();
+        q.failed_send(next);
+        assert_eq!(q.waiting.front().unwrap().0, first);
+        assert!(q.reserve(1, false, now).is_none());
+    }
+
+    #[test]
+    fn bounded_ipc_preserves_a_recovery_slot_and_rejects_late_acks() {
+        let now = Instant::now();
+        let mut q = VideoBacklog::default();
+        for n in 0..6 { assert!(q.reserve(1, n == 0, now).is_some()); }
+        for _ in 0..65 { assert!(q.reserve(1, false, now).is_none()); }
+        assert!(q.reserve(1, true, now).is_some());
+        assert_eq!(q.waiting.len(), 7);
+        let id = q.reserve(2, true, now).unwrap();
+        q.ack(1);
+        assert!(q.reserve(2, false, now + Duration::from_millis(181)).is_none());
+        q.ack(id);
+        assert!(q.reserve(2, false, now).is_none());
+        assert!(q.reserve(2, true, now).is_some());
     }
 
     #[test]
@@ -822,6 +972,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reused_short_id_cannot_restore_another_voice_room() -> anyhow::Result<()> {
+        let server = TestServer::start().await?;
+        let client = TestClient::register(&server, "reusedroom").await?;
+        let mut session = client.session.clone();
+        let (tx, mut rx) = mpsc::channel(8);
+        session.control_tx = tx;
+        let state = AppState::new();
+        *state.current_voice_channel.write().await = Some(client.channel(finch_protocol::models::ChannelType::Voice).1);
+        *state.voice_uuid.write().await = Some(uuid::Uuid::nil());
+        let transition = state.voice_transition.lock().await;
+        assert!(!restore_voice_membership(&state, &session, 0, &transition).await);
+        assert!(state.current_voice_channel.read().await.is_none());
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pending_leave_prevents_reconnect_from_restoring_stale_membership() -> anyhow::Result<()> {
         let server = TestServer::start().await?;
         let client = TestClient::register(&server, "rejoinrace").await?;
@@ -830,12 +997,17 @@ mod tests {
         session.control_tx = tx;
         let state = AppState::new();
         *state.current_voice_channel.write().await = Some(client.channel(finch_protocol::models::ChannelType::Voice).1);
+        *state.voice_uuid.write().await = Some(client.channel(finch_protocol::models::ChannelType::Voice).0);
         let transition = state.voice_transition.lock().await;
         let cloned = state.clone();
-        let restoring = tokio::spawn(async move { restore_voice_membership(&cloned, &session, 0).await });
+        let restoring = tokio::spawn(async move {
+            let transition = cloned.voice_transition.lock().await;
+            restore_voice_membership(&cloned, &session, 0, &transition).await
+        });
         assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv()).await.is_err(),
             "automatic rejoin must wait until the explicit leave has completed");
         *state.current_voice_channel.write().await = None;
+        *state.voice_uuid.write().await = None;
         drop(transition);
         assert!(!restoring.await?);
         assert!(rx.try_recv().is_err());
@@ -915,7 +1087,6 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         *state.control_tx.write().await = Some(tx);
         let alice = uuid::Uuid::new_v4();
-        *state.viewing_user.write().await = Some(alice);
         state.viewing_peer.store(5, Ordering::SeqCst);
         let alice_sound = MediaHeader::new_audio(1, 5, 0, 0, false, false);
         assert!(is_watching(&state, &alice_sound), "alice's sound is accepted while watched");
@@ -924,7 +1095,6 @@ mod tests {
         handle_control(&state, ServerMessage::ScreenShareStopped { peer_id: 5, reason: ShareEndReason::Stopped }, |m| emitted.push(m)).await;
         assert_eq!(emitted.len(), 1, "the UI still learns that the share stopped");
         assert_eq!(state.viewing_peer.load(Ordering::SeqCst), 0);
-        assert!(state.viewing_user.read().await.is_none());
         assert!(!is_watching(&state, &alice_sound), "no sound of the stopped share is accepted");
 
         // Alice starts sharing again as peer 7: nobody subscribes, the watch stays off.
@@ -932,7 +1102,6 @@ mod tests {
             user_id: alice, peer_id: 7, codec: VideoCodec::H264, width: 64, height: 64, fps: 30,
         }, |m| emitted.push(m)).await;
         assert_eq!(state.viewing_peer.load(Ordering::SeqCst), 0);
-        assert!(state.viewing_user.read().await.is_none());
         assert!(!is_watching(&state, &MediaHeader::new_audio(1, 7, 0, 0, false, false)));
         assert!(rx.try_recv().is_err(), "a new share is only watched after a click");
     }
@@ -940,35 +1109,44 @@ mod tests {
     #[tokio::test]
     async fn aud018_another_sharers_stop_leaves_the_watch_alone() {
         let state = AppState::new();
-        let carol = uuid::Uuid::new_v4();
-        *state.viewing_user.write().await = Some(carol);
         state.viewing_peer.store(9, Ordering::SeqCst);
         handle_control(&state, ServerMessage::ScreenShareStopped { peer_id: 5, reason: ShareEndReason::Stopped }, |_| {}).await;
         assert_eq!(state.viewing_peer.load(Ordering::SeqCst), 9);
-        assert_eq!(*state.viewing_user.read().await, Some(carol));
         assert!(is_watching(&state, &MediaHeader::new_audio(1, 9, 0, 0, false, false)));
     }
 
     #[tokio::test]
-    async fn aud018_a_restarted_share_under_a_new_peer_ends_the_watch() {
+    async fn screen_audio_from_a_previous_epoch_cannot_recreate_the_mixer_stream() {
+        let state = AppState::new();
+        let mut encoder = finch_audio::OpusVoiceEncoder::new(64).unwrap();
+        let payload = encoder.encode(&[0.1; finch_audio::FRAME_SIZE_48K]).unwrap();
+        let mut header = MediaHeader::new_audio(1, 7, 0, 0, false, false);
+        header.media_type = MediaType::ScreenAudio;
+        let stream = finch_audio::screen_audio_key(7);
+        state.screen_viewer.lock().await.expect_epoch(0);
+        state.viewing_peer.store(7, Ordering::SeqCst);
+        route_screen_audio(&state, &header, payload.clone()).await;
+        assert!(state.mixer.lock().await.loss_rate(stream).is_some(), "legacy screen audio is accepted");
+
+        state.stop_watching().await;
+        state.screen_viewer.lock().await.expect_epoch(3);
+        state.viewing_peer.store(7, Ordering::SeqCst);
+        route_screen_audio(&state, &header, payload.clone()).await;
+        assert!(state.mixer.lock().await.loss_rate(stream).is_none());
+        header.set_screen_epoch(3);
+        route_screen_audio(&state, &header, payload).await;
+        assert!(state.mixer.lock().await.loss_rate(stream).is_some(), "current screen audio is accepted");
+    }
+
+    #[tokio::test]
+    async fn a_second_share_of_the_same_account_keeps_the_selected_peer() {
         let state = AppState::new();
         let alice = uuid::Uuid::new_v4();
-        *state.viewing_user.write().await = Some(alice);
         state.viewing_peer.store(5, Ordering::SeqCst);
         handle_control(&state, ServerMessage::ScreenShareStarted {
             user_id: alice, peer_id: 7, codec: VideoCodec::H264, width: 64, height: 64, fps: 30,
         }, |_| {}).await;
-        assert_eq!(state.viewing_peer.load(Ordering::SeqCst), 0);
-        assert!(state.viewing_user.read().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn aud018_subscribing_again_without_a_watched_share_does_nothing() {
-        let state = AppState::new();
-        let (tx, mut rx) = mpsc::channel(8);
-        *state.control_tx.write().await = Some(tx);
-        resubscribe(&state).await;
-        assert!(rx.try_recv().is_err());
+        assert_eq!(state.viewing_peer.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]

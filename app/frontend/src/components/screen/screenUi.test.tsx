@@ -10,7 +10,8 @@ import { setCurrentUser } from '../../stores/authStore';
 import { setScreenAudioSource, endedShare, setEndedShare, setIsSharing, setScreenSources, setSharingInfo, setShareStats, setWatching } from '../../stores/screenState';
 import { formatBitrate } from '../../i18n';
 import { resetSessionState, setConnectionStatus, setKnownUsers } from '../../stores/sessionStore';
-import { setVoiceParticipants } from '../../stores/voiceStore';
+import { setPingRtt, setVoiceParticipants } from '../../stores/voiceStore';
+import { screenHandlers, watchShare } from '../../stores/screenStore';
 import { setVolumes } from '../../stores/volumeStore';
 import { DEFAULT_PREFS, setPrefs } from '../../stores/settingsStore';
 import { clearToasts } from '../../ui';
@@ -69,7 +70,89 @@ afterEach(() => {
 
 // ---- picker (E1/E2)
 
-it('lists screens with name, size and a Main badge, selects the main one, and shows live previews', async () => {
+it('requires explicit display consent per game window and resets it on a tab change', async () => {
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Windows NT 10.0');
+  const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(1);
+  mount(() => <SharePickerModal open onClose={() => {}} />);
+  await flush();
+  const pick = () => {
+    button('Windows').click();
+    document.querySelector<HTMLElement>('[role="option"]')!.click();
+  };
+  pick();
+  const game = () => document.querySelector<HTMLButtonElement>('[aria-label="Fullscreen game"]')!;
+  expect(game().getAttribute('aria-checked')).toBe('false');
+  game().click();
+  expect(document.body.textContent).toContain('including notifications');
+  expect(document.body.textContent).toContain('Shared audio stays on');
+  button('Screens').click();
+  pick();
+  expect(game().getAttribute('aria-checked')).toBe('false');
+  game().click();
+  button('Start sharing').click();
+  await flush();
+  expect(start.mock.calls[0].slice(0, 2)).toEqual(['game', 9]);
+});
+
+it('FS-040 requires a choice on the visible tab, even when returning to Screens', async () => {
+  const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(1);
+  mount(() => <SharePickerModal open onClose={() => {}} />);
+  await flush();
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
+  button('Windows').click();
+  button('Start sharing').click();
+  expect(start).not.toHaveBeenCalled();
+  button('Screens').click();
+  expect(button('Start sharing').disabled).toBe(true);
+});
+
+it.each(['empty', 'error'])('FS-042 invalidates the window on %s refresh', async (result) => {
+  const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(1);
+  mount(() => <SharePickerModal open onClose={() => {}} />);
+  await flush();
+  button('Windows').click();
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
+  expect(button('Start sharing').disabled).toBe(false);
+  if (result === 'empty') vi.mocked(api.listScreenSources).mockResolvedValueOnce({ ...sources, windows: [] });
+  else vi.mocked(api.listScreenSources).mockRejectedValueOnce('failed');
+  button('Refresh').click();
+  await flush();
+  button('Start sharing').click();
+  expect(start).not.toHaveBeenCalled();
+  expect(button('Start sharing').disabled).toBe(true);
+});
+
+it('FS-041 Cancel discards the delayed reply and closes only once', async () => {
+  const cancel = vi.spyOn(api, 'cancelScreenShare').mockResolvedValue();
+  let resolve!: (generation: number) => void;
+  const start = vi.spyOn(api, 'startScreenShare').mockImplementation(() => new Promise<number>(done => { resolve = done; }));
+  const close = vi.fn();
+  mount(() => <><SharePickerModal open onClose={close} /><SharerPill /></>);
+  await flush();
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
+  button('Start sharing').click();
+  expect(start).toHaveBeenCalledOnce();
+  button('Cancel').click();
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(start.mock.calls[0][6]);
+  resolve(27);
+  await flush();
+  expect(document.querySelector('.sharer-pill')).toBeNull();
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it('FS-043 the pill switches to video only on audio failure', async () => {
+  vi.spyOn(api, 'processLoopbackSupported').mockResolvedValue(true);
+  vi.spyOn(api, 'startScreenShare').mockResolvedValue(27);
+  mount(() => <><SharePickerModal open onClose={() => {}} /><SharerPill /></>);
+  await flush();
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
+  button('Start sharing').click();
+  await flush();
+  screenHandlers['screen-audio-failed']({ generation: 27, reason: 'failed' });
+  expect(document.querySelector('.sharer-pill')?.textContent).toContain('Without sound');
+});
+
+it('lists screens with name, size and a Main badge, requires explicit selection, and shows live previews', async () => {
   mount(() => <SharePickerModal open onClose={() => {}} />);
   await flush();
   await flush();
@@ -77,7 +160,7 @@ it('lists screens with name, size and a Main badge, selects the main one, and sh
   expect(tiles.map((tile) => tile.querySelector('strong')?.textContent)).toEqual(['DISPLAY1', 'DISPLAY2']);
   expect(tiles[0].textContent).toContain('2560 × 1440');
   expect(tiles[0].textContent).toContain('Main');
-  expect(tiles[0].getAttribute('aria-selected')).toBe('true');
+  expect(tiles[0].getAttribute('aria-selected')).toBe('false');
   expect(tiles[1].getAttribute('aria-selected')).toBe('false');
   await new Promise((resolve) => setTimeout(resolve, 400));
   expect(api.captureThumbnail).toHaveBeenCalledWith('monitor', 1, 320);
@@ -99,7 +182,7 @@ it('the Windows tab lists windows with their app, and starting shares exactly th
   button('Start sharing').click();
   await flush();
   await flush();
-  expect(start).toHaveBeenCalledWith('window', 9, false, 'system', 30);
+  expect(start).toHaveBeenCalledWith('window', 9, false, 'system', 30, undefined, expect.any(Number), null);
   expect(closed).toHaveBeenCalled();
 });
 
@@ -114,10 +197,11 @@ it('unsupported Windows warns that viewers hear themselves, and sound is passed 
   await flush();
   expect(localStorage.getItem('finchspeak.shareAudio')).toBe('1');
   expect(document.body.textContent).toContain('This version of Windows cannot leave FinchSpeak out of the sound: people in the room will hear themselves with a delay. Update to Windows 10 2004 or newer.');
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
   button('Start sharing').click();
   await flush();
   await flush();
-  expect(start).toHaveBeenCalledWith('monitor', 1, true, 'system', 30);
+  expect(start).toHaveBeenCalledWith('monitor', 1, true, 'system', 30, undefined, expect.any(Number), null);
 });
 
 it('a capture that fails stays in the dialog with the reason, and Cancel does not share anything', async () => {
@@ -125,6 +209,7 @@ it('a capture that fails stays in the dialog with the reason, and Cancel does no
   const closed = vi.fn();
   mount(() => <SharePickerModal open onClose={closed} />);
   await flush();
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
   button('Start sharing').click();
   await flush();
   await flush();
@@ -166,7 +251,7 @@ it('a minimized window is listed with a Minimized placeholder instead of a pictu
   await flush();
   await flush();
   expect(api.captureThumbnail).not.toHaveBeenCalledWith('window', 12, 320);
-  expect(start).toHaveBeenCalledWith('window', 12, false, 'system', 30);
+  expect(start).toHaveBeenCalledWith('window', 12, false, 'system', 30, undefined, expect.any(Number), null);
 });
 
 const fpsButton = (value: string) =>
@@ -176,30 +261,31 @@ it('shares at 30 FPS by default, and a chosen 60 is sent and remembered', async 
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue();
   mount(() => <SharePickerModal open onClose={() => {}} />);
   await flush();
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
   button('Start sharing').click();
   await flush();
   await flush();
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30, undefined, expect.any(Number), null);
   fpsButton('60').click();
   await flush();
   button('Start sharing').click();
   await flush();
   await flush();
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60, undefined, expect.any(Number), null);
   expect(localStorage.getItem('finchspeak.shareFps')).toBe('60');
 });
 
-it('a saved 60 is preselected, and the 1080p note is shown only for 60', async () => {
+it('a saved 60 is preselected, and the bitrate note is shown only for 60', async () => {
   localStorage.setItem('finchspeak.shareFps', '60');
   mount(() => <SharePickerModal open onClose={() => {}} />);
   await flush();
   expect(fpsButton('60').getAttribute('aria-pressed')).toBe('true');
   expect(fpsButton('30').getAttribute('aria-pressed')).toBe('false');
-  expect(document.body.textContent).toContain('The picture is limited to 1080p.');
+  expect(document.body.textContent).toContain('Up to 720p on Automatic');
   fpsButton('30').click();
   await flush();
   expect(fpsButton('30').getAttribute('aria-pressed')).toBe('true');
-  expect(document.body.textContent).not.toContain('The picture is limited to 1080p.');
+  expect(document.body.textContent).not.toContain('Up to 720p on Automatic');
 });
 
 it('the sharer plate shows the set frame rate, then the measured rate and bitrate', async () => {
@@ -227,6 +313,206 @@ it('while you share, a plate says what and offers to stop', async () => {
 
 // ---- viewer (E3/E4)
 
+it('passes the selected video bitrate to the encoder independently of frame rate', async () => {
+  const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue();
+  mount(() => <SharePickerModal open onClose={() => {}} />);
+  await flush();
+  const low = button(formatBitrate(2000));
+  expect(low).toBeDefined();
+  low.click();
+  fpsButton('60').click();
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
+  button('Start sharing').click();
+  await flush();
+  expect(start).toHaveBeenCalledWith('monitor', 1, false, 'system', 60, 2000, expect.any(Number), null);
+});
+
+it('separates measured capture, encoding and delivery in sender diagnostics', () => {
+  setSharingInfo({ label: 'DISPLAY1', audio: false, fps: 60 });
+  setShareStats({ captured_fps: 60, encoded_fps: 56, sent_fps: 54, encode_ms: 8, bitrate_kbps: 4700, target_fps: 60,
+    attempted_frames: 120, fresh_frames: 119, skipped_frames: 7, width: 1280, height: 720, target_bitrate_kbps: 5000, dropped_frames: 4 });
+  const host = mount(() => <SharerPill />);
+  const toggle = host.querySelector('summary');
+  expect(toggle).not.toBeNull();
+  toggle!.click();
+  for (const value of ['60 fps', '56 fps', '54 fps', 'Encoder skips', '8 ms', '1280 × 720', formatBitrate(5000)]) {
+    expect(host.querySelector('details')?.textContent).toContain(value);
+  }
+});
+
+it('reports only the current peer’s incoming video, separate from display fps and server RTT', () => {
+  vi.stubGlobal('VideoDecoder', undefined);
+  setWatching({ user_id: 'carol', peer_id: 5 });
+  setPingRtt(42);
+  const host = mount(() => <ViewerPanel />);
+  const toggle = host.querySelector<HTMLButtonElement>('[aria-label="Stream diagnostics"]');
+  expect(toggle).not.toBeNull();
+  toggle!.click();
+  const report = { peer_id: 5, received_fps: 24, dropped_frames: 2, keyframe_requests: 1, bitrate_kbps: 3100 };
+  screenHandlers['screen-viewer-stats'](report);
+  screenHandlers['screen-viewer-stats']({ ...report, peer_id: 6, received_fps: 11 });
+  for (const value of ['24 fps', '0 fps', '42 ms', formatBitrate(3100)]) expect(host.textContent).toContain(value);
+  expect(host.textContent).not.toContain('11 fps');
+  setWatching({ user_id: 'bob', peer_id: 6 });
+  expect(host.textContent).not.toContain('24 fps');
+});
+
+it('keeps the active decoder and subscription when the same share is selected again', () => {
+  vi.stubGlobal('VideoDecoder', undefined);
+  const unsubscribe = vi.spyOn(api, 'unsubscribeScreenShare').mockResolvedValue();
+  setWatching({ user_id: 'carol', peer_id: 5 });
+  const host = mount(() => <ViewerPanel />);
+  const canvas = host.querySelector('canvas');
+  setWatching({ user_id: 'carol', peer_id: 5 });
+  expect(host.querySelector('canvas')).toBe(canvas);
+  expect(unsubscribe).not.toHaveBeenCalled();
+});
+
+it('FS-037 subscribes with a ready receiver and decodes an immediate first IDR', async () => {
+  let ready!: () => void;
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+  const decode = vi.fn();
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('EncodedVideoChunk', class {});
+  vi.stubGlobal('VideoDecoder', class {
+    static isConfigSupported = () => new Promise(done => { ready = () => done({ supported: true }); });
+    state = 'configured';
+    decodeQueueSize = 65;
+    configure() {}
+    close() {}
+    decode = decode;
+  });
+  mount(() => <ViewerPanel />);
+  const subscribed = watchShare('carol', 5);
+  await flush();
+  expect(core.invoke).not.toHaveBeenCalledWith('subscribe_screen_share', expect.anything());
+  type SubscribeArgs = { onFrame: { onmessage(data: ArrayBuffer): void } };
+  const dispatch = core.invoke as unknown as ReturnType<typeof vi.fn<(name: string, args: SubscribeArgs) => Promise<void>>>;
+  dispatch.mockImplementationOnce(async (name, args) => {
+    expect(name).toBe('subscribe_screen_share');
+    args.onFrame.onmessage(new Uint8Array([1, 42]).buffer);
+  });
+  ready();
+  await subscribed;
+  expect(decode).toHaveBeenCalledOnce();
+  expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
+});
+
+it.each([3, 8])('presents the latest three pictures of a %i-frame burst and resumes after idle', async count => {
+  vi.useFakeTimers();
+  const painted: number[] = [];
+  const drawImage = (frame: VideoFrame) => painted.push(frame.timestamp);
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+  vi.stubGlobal('EncodedVideoChunk', class {});
+  vi.stubGlobal('VideoDecoder', class {
+    static isConfigSupported = async () => ({ supported: true });
+    state = 'configured';
+    decodeQueueSize = 0;
+    delivered = 0;
+    constructor(private init: VideoDecoderInit) {}
+    configure() {}
+    close() {}
+    decode() {
+      const timestamp = ++this.delivered * 16667;
+      this.init.output({ displayWidth: 1280, displayHeight: 720, timestamp, close() {} } as VideoFrame);
+    }
+  });
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  mount(() => <ViewerPanel />);
+  await watchShare('carol', 5);
+  await vi.advanceTimersByTimeAsync(0);
+  const [, args] = core.invoke.mock.calls[0] as unknown as [string, { onFrame: { onmessage(data: ArrayBuffer): void } }];
+  for (let i = 0; i < count; i++) args.onFrame.onmessage(new Uint8Array([Number(i === 0), 42]).buffer);
+  await vi.advanceTimersByTimeAsync(18);
+  expect(painted).toEqual([(count - 2) * 16667]);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(painted).toEqual([count - 2, count - 1, count].map(n => n * 16667));
+  await vi.advanceTimersByTimeAsync(2100);
+  expect(document.body.textContent).toContain('Catching up');
+  expect(document.body.textContent).not.toContain('packets were lost');
+  args.onFrame.onmessage(new Uint8Array([0, 42]).buffer);
+  await vi.advanceTimersByTimeAsync(550);
+  expect(painted.at(-1)).toBe((count + 1) * 16667);
+  expect(document.body.textContent).not.toContain('Catching up');
+});
+
+it('decodes an entire recovery burst but paints only its newest picture on the next refresh', async () => {
+  vi.useFakeTimers();
+  const painted: number[] = [];
+  let closed = 0;
+  const drawImage = (picture: VideoFrame) => painted.push(picture.timestamp);
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+  vi.stubGlobal('EncodedVideoChunk', class {});
+  vi.stubGlobal('VideoDecoder', class {
+    static isConfigSupported = async () => ({ supported: true });
+    state = 'configured';
+    decodeQueueSize = 0;
+    delivered = 0;
+    constructor(private init: VideoDecoderInit) {}
+    configure() {}
+    close() {}
+    decode() {
+      const timestamp = ++this.delivered;
+      this.init.output({ displayWidth: 1280, displayHeight: 720, timestamp, close() { closed++; } } as VideoFrame);
+    }
+  });
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  mount(() => <ViewerPanel />);
+  await watchShare('carol', 5);
+  await vi.advanceTimersByTimeAsync(0);
+  const [, args] = core.invoke.mock.calls[0] as unknown as [string, { onFrame: { onmessage(data: ArrayBuffer): void } }];
+  for (let i = 0; i < 65; i++) args.onFrame.onmessage(new Uint8Array([Number(i === 0), 42]).buffer);
+  await vi.advanceTimersByTimeAsync(40);
+  expect(painted).toEqual([65]);
+  expect(closed).toBe(65);
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  document.dispatchEvent(new Event('visibilitychange'));
+  await vi.advanceTimersByTimeAsync(10_000);
+  hidden.mockRestore();
+  expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
+  document.dispatchEvent(new Event('visibilitychange'));
+  expect(core.invoke).toHaveBeenCalledWith('request_idr_keyframe', { targetPeerId: 5 });
+});
+
+it('marks a live picture as interrupted on frame loss, then clears the warning on recovery', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: () => {} } as unknown as CanvasRenderingContext2D);
+  vi.stubGlobal('VideoDecoder', class {
+    static isConfigSupported = async () => ({ supported: true });
+    constructor(init: VideoDecoderInit) {
+      init.output({ displayWidth: 1280, displayHeight: 720, close() {} } as VideoFrame);
+    }
+    configure() {}
+    close() {}
+  });
+  setWatching({ user_id: 'carol', peer_id: 5 });
+  const host = mount(() => <ViewerPanel />);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(host.textContent).toContain('Stable video');
+  const report = { peer_id: 5, received_fps: 24, dropped_frames: 2, keyframe_requests: 1, bitrate_kbps: 3100 };
+  screenHandlers['screen-viewer-stats'](report);
+  expect(host.textContent).toContain('Video interruptions');
+  screenHandlers['screen-viewer-stats']({ ...report, dropped_frames: 0, keyframe_requests: 0 });
+  expect(host.textContent).toContain('Stable video');
+});
+
+it('offers a floating view and reversible fullscreen even without native APIs', async () => {
+  vi.stubGlobal('VideoDecoder', undefined);
+  setWatching({ user_id: 'carol', peer_id: 5 });
+  const host = mount(() => <ViewerPanel />);
+  const pip = host.querySelector<HTMLButtonElement>('[aria-label="Picture in picture"]');
+  expect(pip).not.toBeNull();
+  pip!.click();
+  await flush();
+  expect(pip!.getAttribute('aria-pressed')).toBe('true');
+  host.querySelector<HTMLButtonElement>('[aria-label="Full screen"]')!.click();
+  await flush();
+  expect(host.querySelector('.viewer.is-fullscreen')).not.toBeNull();
+  expect(pip!.getAttribute('aria-pressed')).toBe('false');
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+  expect(host.querySelector('.viewer.is-fullscreen')).toBeNull();
+});
+
 it('without H.264 support the viewer says why, offers the details, and never shows a black box', async () => {
   vi.stubGlobal('VideoDecoder', undefined);
   setWatching({ user_id: 'carol', peer_id: 5 });
@@ -252,7 +538,7 @@ it('a viewer that waits for its first picture says so and asks the sharer for a 
   expect(host.textContent).toContain('Carol');
   await new Promise((resolve) => setTimeout(resolve, 1600));
   expect(core.invoke).toHaveBeenCalledWith('request_idr_keyframe', { targetPeerId: 5 });
-  expect(core.invoke).toHaveBeenCalledWith('register_video_channel', expect.anything());
+  expect(core.invoke).not.toHaveBeenCalledWith('subscribe_screen_share', expect.anything());
 });
 
 it('Stop watching leaves the share', async () => {
@@ -263,7 +549,7 @@ it('Stop watching leaves the share', async () => {
   await flush();
   button('Stop watching').click();
   await flush();
-  expect(unsubscribe).toHaveBeenCalledWith('carol');
+  expect(unsubscribe).toHaveBeenCalledWith('carol', 5, expect.any(Number));
 });
 
 it('an ended share says why for each reason, and Back to the room closes it', () => {
@@ -309,9 +595,10 @@ it('process loopback shares sound by default without an amber warning', async ()
   expect(document.body.textContent).toContain('Everything your computer plays goes out with the picture, except voices from FinchSpeak.');
   expect(document.querySelector('.auth-banner.amber')).toBeNull();
   fpsButton('60').click();
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
   button('Start sharing').click();
   await flush();
-  expect(start).toHaveBeenCalledWith('monitor', 1, true, 'system', 60);
+  expect(start).toHaveBeenCalledWith('monitor', 1, true, 'system', 60, undefined, expect.any(Number), null);
 });
 
 it('stores an explicit choice to turn off the default audio', async () => {
@@ -349,6 +636,7 @@ it('ignores a loopback check from an earlier opening', async () => {
   button('Cancel').click();
   setOpen(true);
   await flush();
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
   expect(button('Start sharing').disabled).toBe(false);
   resolveFirstCheck(true);
   await flush();
@@ -365,24 +653,28 @@ it('warns about runtime device fallback while the share is active', () => {
   expect(document.querySelector('.auth-banner.amber')).toBeNull();
 });
 
-it('offers window sound only for a supported window and sends the selected scope', async () => {
+it('FS-048 explains process-tree audio in English and Russian before sharing', async () => {
   vi.spyOn(api, 'processLoopbackSupported').mockResolvedValue(true);
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue();
   mount(() => <SharePickerModal open onClose={() => {}} />);
   await flush();
-  expect(button('Only this window')).toBeUndefined();
+  expect(button('Application audio')).toBeUndefined();
   button('Windows').click();
   await flush();
   (document.querySelector('[role="option"]') as HTMLElement).click();
   await flush();
   expect(button('Whole computer').getAttribute('aria-pressed')).toBe('true');
-  button('Only this window').click();
+  button('Application audio').click();
   await flush();
-  expect(button('Only this window').getAttribute('aria-pressed')).toBe('true');
+  expect(button('Application audio').getAttribute('aria-pressed')).toBe('true');
+  expect(document.body.textContent).toContain('Audio from the application and its child processes. Other windows and tabs may be heard.');
+  setPrefs({ ...DEFAULT_PREFS, appearance: { ...DEFAULT_PREFS.appearance, language: 'ru' } });
+  expect(document.body.textContent).toContain('Звук приложения и его дочерних процессов. Могут быть слышны другие окна и вкладки.');
+  setPrefs({ ...DEFAULT_PREFS, appearance: { ...DEFAULT_PREFS.appearance, language: 'en' } });
   expect(document.body.textContent).not.toContain('Everything your computer plays goes out with the picture');
   button('Start sharing').click();
   await flush();
-  expect(start).toHaveBeenCalledWith('window', 9, true, 'window', 30);
+  expect(start).toHaveBeenCalledWith('window', 9, true, 'window', 30, undefined, expect.any(Number), null);
 });
 
 it('does not offer window scope on unsupported Windows', async () => {
@@ -394,5 +686,5 @@ it('does not offer window scope on unsupported Windows', async () => {
   await flush();
   (document.querySelector('[role="option"]') as HTMLElement).click();
   await flush();
-  expect(button('Only this window')).toBeUndefined();
+  expect(button('Application audio')).toBeUndefined();
 });

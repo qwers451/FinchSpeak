@@ -136,6 +136,8 @@ pub enum ClientMessage {
 
     /// Start screen sharing in the current voice channel.
     StartScreenShare {
+        #[serde(default)]
+        epoch: u8,
         codec: VideoCodec,
         width: u32,
         height: u32,
@@ -157,6 +159,8 @@ pub enum ClientMessage {
 
     /// Request an IDR keyframe from a streamer when delta frames are lost.
     RequestKeyframe {
+        #[serde(default)]
+        loss: bool,
         target_peer_id: u32,
     },
 
@@ -164,6 +168,11 @@ pub enum ClientMessage {
     Ping {
         timestamp: u64,
     },
+
+    /// Only after negotiation of the screen-peer feature.
+    SubscribeScreenPeer { target_user_id: Uuid, target_peer_id: u32, attempt_id: u64 },
+    UnsubscribeScreenPeer { target_peer_id: u32 },
+    ConfirmScreenSubscription { target_user_id: Uuid, target_peer_id: u32, attempt_id: u64, epoch: u8 },
 }
 
 // ─── Server → Client ────────────────────────────────────────────────────────
@@ -398,15 +407,23 @@ pub enum ServerMessage {
     Pong {
         timestamp: u64,
     },
+    ScreenLoss,
+    RoleChanged { user_id: Uuid, role: String },
+    ScreenSubscriptionResult { attempt_id: u64, target_peer_id: u32, epoch: Option<u8> },
+    ScreenSubscriptionConfirmed { attempt_id: u64, target_peer_id: u32, accepted: bool },
 }
 
 impl ServerMessage {
     /// Control variants introduced after legacy clients must be filtered before delivery.
     pub fn minimum_client_level(&self) -> u16 {
         match self {
+            Self::ScreenLoss
+            | Self::RoleChanged { .. }
+            | Self::ScreenSubscriptionResult { .. }
+            | Self::ScreenSubscriptionConfirmed { .. } => crate::CLIENT_LEVEL_1_8_3,
             Self::ActivityChanged { .. } | Self::MusicState { .. } => crate::CLIENT_LEVEL_1_5,
             Self::FlockCall { .. } | Self::SoundPlayed { .. } => crate::CLIENT_LEVEL_1_7,
-            Self::IncomingRing { .. } | Self::RingChanged { .. } | Self::RoomActivityChanged { .. } => crate::CLIENT_LEVEL_1_8,
+            Self::IncomingRing { .. } | Self::RingChanged { .. } | Self::RoomActivityChanged { .. } => crate::CLIENT_LEVEL_1_9,
             _ => 0,
         }
     }
@@ -418,7 +435,7 @@ mod tests {
 
     #[test]
     fn test_client_message_roundtrip() {
-        let msg = ClientMessage::StartScreenShare {
+        let msg = ClientMessage::StartScreenShare { epoch: 0,
             codec: VideoCodec::H264,
             width: 1920,
             height: 1080,

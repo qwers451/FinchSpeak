@@ -72,4 +72,9 @@ describe('blocks', () => {
     const blocks = parseMarkdown(long);
     expect(JSON.stringify(blocks).length).toBeGreaterThanOrEqual(20_000);
   });
+
+  it('keeps an emoji intact at the boundary between formatted and plain text', () => {
+    const formatted = 'a'.repeat(7_999);
+    expect(parseMarkdown(formatted + '😀x').at(-1)).toEqual({ type: 'paragraph', children: [text('😀x')] });
+  });
 });

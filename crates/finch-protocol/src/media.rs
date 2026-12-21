@@ -29,6 +29,10 @@ pub const FLAG_SILENCE: u8 = 0x01;
 /// Bit 1 of `flags`: indicates end-to-end encryption (E2EE) on the payload.
 pub const FLAG_E2EE: u8 = 0x02;
 
+/// Screen media uses bits 2–7 for the share epoch. Epoch zero is used by legacy senders.
+pub const SCREEN_EPOCH_MASK: u8 = 0x3f;
+const SCREEN_EPOCH_SHIFT: u32 = 2;
+
 /// Type of media carried in a datagram or stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -75,7 +79,7 @@ pub struct MediaHeader {
     pub fragment_index: u8,
     /// Total number of fragments in this frame (offset 18). For audio: 1.
     pub total_fragments: u8,
-    /// Flags bitmask (offset 19). Bit 0: silence, Bit 1: E2EE.
+    /// Flags bitmask (offset 19). Bit 0: silence, bit 1: E2EE, bits 2–7: screen share epoch.
     pub flags: u8,
 }
 
@@ -175,6 +179,17 @@ impl MediaHeader {
     /// Check if this packet payload is encrypted (E2EE).
     pub fn is_e2ee(&self) -> bool {
         (self.flags & FLAG_E2EE) != 0
+    }
+
+    /// The share epoch carried by screen video and audio.
+    pub fn screen_epoch(&self) -> u8 {
+        self.flags >> SCREEN_EPOCH_SHIFT
+    }
+
+    /// Set the screen share epoch while preserving the other media flags.
+    pub fn set_screen_epoch(&mut self, epoch: u8) {
+        self.flags = (self.flags & !(SCREEN_EPOCH_MASK << SCREEN_EPOCH_SHIFT))
+            | ((epoch & SCREEN_EPOCH_MASK) << SCREEN_EPOCH_SHIFT);
     }
 
     /// Serialize this 20-byte header into a fixed-size byte array.

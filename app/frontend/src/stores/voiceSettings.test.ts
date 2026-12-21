@@ -5,7 +5,7 @@ import { clearToasts, toasts } from '../ui';
 import {
   changeVoiceSettings, chooseHotkey, choosePushToTalkKey, deafenKey, DEFAULT_VOICE_SETTINGS, handleHotkey, isDeafened, isMuted, muteKey,
   overlayKey, pushToTalkKey, restoreVoiceSettings, setActiveVoiceChannel, setDeafenKey, setIsDeafened, setIsMuted, setMuteKey, setOverlayKey, setPushToTalkKey, setVoiceSettings,
-  shortcutFromEvent, hotkeyErrorText, voiceSettings,
+  shortcutFromEvent, hotkeyErrorText, voiceSettings, joinVoice,
 } from './voiceStore';
 import { DEFAULT_PREFS, setPrefs } from './settingsStore';
 
@@ -249,23 +249,38 @@ it('backend key errors are shown in Russian', () => {
   }
 });
 
-it('a failed push-to-talk key is pushed as off but the preference stays stored', async () => {
+it('FS-001 refuses to join when the engine cannot apply the saved PTT gate', async () => {
+  localStorage.setItem('finchspeak.voiceSettings', JSON.stringify({ settings: { push_to_talk: true }, key: 'F8' }));
+  vi.spyOn(api, 'setPushToTalkKey').mockRejectedValue('taken');
+  vi.spyOn(api, 'setVoiceSettings').mockRejectedValue('settings unavailable');
+  const join = vi.spyOn(api, 'joinVoiceChannel').mockResolvedValue();
+  await joinVoice(room);
+  expect(join).not.toHaveBeenCalled();
+  expect(appError()).toContain('settings unavailable');
+});
+
+it('FS-001 a busy F8 keeps the microphone gated until another PTT key is held', async () => {
   const stored = JSON.stringify({
     settings: { input_gain: 1, vad_threshold_db: -45, push_to_talk: true, monitor: false, voice_enhancement: true },
     key: 'F8', muteKey: null, deafenKey: null,
   });
   localStorage.setItem('finchspeak.voiceSettings', stored);
-  vi.spyOn(api, 'setPushToTalkKey').mockRejectedValue('taken');
+  const bind = vi.spyOn(api, 'setPushToTalkKey').mockRejectedValue('taken');
   const send = vi.spyOn(api, 'setVoiceSettings').mockResolvedValue();
-  await restoreVoiceSettings();
-  expect(send).toHaveBeenCalledWith(expect.objectContaining({ push_to_talk: false }));
+  const join = vi.spyOn(api, 'joinVoiceChannel').mockResolvedValue();
+  await joinVoice(room);
+  expect(send).toHaveBeenCalledBefore(bind);
+  expect(bind).toHaveBeenCalledWith('F8');
+  expect(join).toHaveBeenCalledWith(room.id, room.short_id);
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ push_to_talk: true, key_down: false }));
   expect(toasts()).toHaveLength(1);
   expect(pushToTalkKey()).toBe('F8');
   await changeVoiceSettings({ monitor: true });
-  expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ push_to_talk: false, monitor: true }));
+  expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ push_to_talk: true, key_down: false, monitor: true }));
   expect(JSON.parse(localStorage.getItem('finchspeak.voiceSettings')!)).toMatchObject({ key: 'F8', settings: { push_to_talk: true } });
-  // a successful rebind brings push-to-talk back on the backend
-  vi.spyOn(api, 'setPushToTalkKey').mockResolvedValue();
+  bind.mockResolvedValue();
   await choosePushToTalkKey('F7');
+  expect(bind).toHaveBeenLastCalledWith('F7');
+  expect(pushToTalkKey()).toBe('F7');
   expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ push_to_talk: true }));
 });

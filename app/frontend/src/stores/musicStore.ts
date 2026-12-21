@@ -2,7 +2,8 @@ import { createEffect, createRoot, createSignal, on } from 'solid-js';
 import { api } from '../services/api';
 import { describeError } from '../i18n/errors';
 import type { MusicCommand, MusicEvents, MusicRoomState } from '../types';
-import { activeVoiceChannel } from './voiceStore';
+import { activeVoiceChannel, joiningVoiceChannelId } from './voiceStore';
+import { sessionGuard } from './sessionOwner';
 import { serverFeatures } from './sessionStore';
 import { setAppError } from './notificationStore';
 import { DEFAULT_MUSIC_VOLUME, musicVolumeValue, rememberMusicVolume } from './volumeStore';
@@ -16,12 +17,25 @@ const [snapshot, setSnapshot] = createSignal<Snapshot | null>(null);
 const [clock, setClock] = createSignal(Date.now());
 let timer: ReturnType<typeof setInterval> | undefined;
 let volumeBeforeMute: number | null = null;
+let volumeQueue = Promise.resolve();
 
 /** Whether the room music panel is open (the room tools block and the room header open it). */
 export const [musicPanelOpen, setMusicPanelOpen] = createSignal(false);
 
-// Leaving the room (or the session ending) closes the player window.
-createRoot(() => createEffect(on(activeVoiceChannel, (room) => { if (!room) setMusicPanelOpen(false); }, { defer: true })));
+createRoot(() => {
+  createEffect(on(
+    () => [activeVoiceChannel()?.id, joiningVoiceChannelId()] as const,
+    ([room, joining]) => {
+      const current = snapshot();
+      if (current && current.channelId !== room && current.channelId !== joining) resetMusic();
+      if (!room) setMusicPanelOpen(false);
+    },
+    { defer: true },
+  ));
+  createEffect(on(musicAvailable, (available) => {
+    if (!available) resetMusic();
+  }, { defer: true }));
+});
 
 const clampUnit = (value: number) => (Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : DEFAULT_MUSIC_VOLUME);
 
@@ -37,7 +51,9 @@ function stopClock() {
 }
 
 /** Whether the server offers the room music player at all. Without it there is no button and no panel. */
-export const musicAvailable = (): boolean => serverFeatures().includes('music');
+export function musicAvailable(): boolean {
+  return serverFeatures().includes('music');
+}
 
 /** The music state of the voice room I am in (null when I am in no room or nothing was received for it). */
 export function musicState(): MusicRoomState | null {
@@ -64,6 +80,8 @@ export function musicPosition(): number {
 }
 
 export function applyMusicState(payload: MusicEvents['music-state']) {
+  const channel = payload.channel_id;
+  if (!musicAvailable() || (channel !== activeVoiceChannel()?.id && channel !== joiningVoiceChannelId())) return;
   const previous = snapshot();
   const now = Date.now();
   const roomChanged = previous?.channelId !== payload.channel_id;
@@ -72,7 +90,7 @@ export function applyMusicState(payload: MusicEvents['music-state']) {
   if (payload.state.playing) startClock();
   else stopClock();
   // The player keeps its own gain; give it my remembered volume when a room's music starts for me.
-  if (roomChanged) void api.musicSetVolume(musicVolumeValue()).catch(() => {});
+  if (roomChanged) void queueVolume((current) => api.musicSetVolume(current));
 }
 
 export function applyMusicError(payload: MusicEvents['music-error']) {
@@ -97,24 +115,39 @@ export async function sendMusicCommand(command: MusicCommand): Promise<void> {
 /** My room music volume, 0..1, remembered between launches. */
 export const musicVolume = (): number => musicVolumeValue();
 
-/** Sets and remembers my room music volume and passes it to the player. */
-export async function setMusicVolume(value: number): Promise<void> {
+/** Applies volume changes in order, persisting each one after the player accepts it. */
+function queueVolume(change: (previous: number) => Promise<(() => void) | void>): Promise<void> {
+  const currentSession = sessionGuard();
+  volumeQueue = volumeQueue.then(async () => {
+    if (!currentSession()) return;
+    try {
+      const commit = await change(musicVolume());
+      if (currentSession()) commit?.();
+    } catch (error) {
+      if (currentSession()) setAppError(describeError(error));
+    }
+  });
+  return volumeQueue;
+}
+
+export function setMusicVolume(value: number): Promise<void> {
   const volume = clampUnit(value);
-  rememberMusicVolume(volume);
-  await api.musicSetVolume(volume);
+  return queueVolume(async () => {
+    await api.musicSetVolume(volume);
+    return () => rememberMusicVolume(volume);
+  });
 }
 
 /** "Turn music off for me": 0 while remembering the previous volume; a second press restores it. */
-export async function toggleMusicMute(): Promise<void> {
-  const current = musicVolume();
-  if (current > 0) {
-    volumeBeforeMute = current;
-    await setMusicVolume(0);
-    return;
-  }
-  const restore = volumeBeforeMute !== null && volumeBeforeMute > 0 ? volumeBeforeMute : DEFAULT_MUSIC_VOLUME;
-  volumeBeforeMute = null;
-  await setMusicVolume(restore);
+export function toggleMusicMute(): Promise<void> {
+  return queueVolume(async (current) => {
+    const volume = current > 0 ? 0 : volumeBeforeMute ?? DEFAULT_MUSIC_VOLUME;
+    await api.musicSetVolume(volume);
+    return () => {
+      volumeBeforeMute = current > 0 ? current : null;
+      rememberMusicVolume(volume);
+    };
+  });
 }
 
 /** Forget the room's music (the user left it or the session ended). */

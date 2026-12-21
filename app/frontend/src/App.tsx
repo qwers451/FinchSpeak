@@ -1,8 +1,11 @@
+import './styles/winter.css';
+import { isSharing, watching } from './stores/screenState';
+import { myGameRunning } from './stores/overlayStore';
 import { FinchBird } from './ui/FinchBird';
 import { createEffect, createMemo, createSignal, onMount, onCleanup, Show } from 'solid-js';
 import { currentUser, setCurrentUser, resumeLastSession, resuming } from './stores/authStore';
 import { activeChannel, loadChannels } from './stores/chatStore';
-import { setAppError } from './stores/sessionStore';
+import { serverFeatures, setAppError, setServerFeatures } from './stores/sessionStore';
 import { subscribeSessionEvents } from './services/sessionEvents';
 import { receiveInviteLink } from './stores/inviteLink';
 import { api } from './services/api';
@@ -11,8 +14,10 @@ import { TreeView } from './components/tree/TreeView';
 import { nestView } from './stores/nestView';
 import { prefs } from './stores/settingsStore';
 import { startDesktopSync } from './stores/desktop';
-import { restoreAudioDevices, restoreVoiceSettings } from './stores/voiceStore';
+import { activeVoiceChannel, joinVoice, restoreAudioDevices, restoreVoiceSettings } from './stores/voiceStore';
 import { MembersPanel } from './components/MembersPanel';
+import { WinterTree } from './components/WinterTree';
+import { MemberActivity } from './components/MemberActivity';
 import { ChatArea } from './components/ChatArea';
 import { VoicePanel } from './components/VoicePanel';
 import { AuthModal } from './components/AuthModal';
@@ -38,6 +43,24 @@ export function App() {
   let unlisten: UnlistenFn | undefined;
   let disposed = false;
   const [eventsReady, setEventsReady] = createSignal(false);
+  const [treeOpen, setTreeOpen] = createSignal(false);
+  const treeAvailable = () => serverFeatures().includes('winter_tree');
+  const openTree = () => setTreeOpen(true);
+  const [activityOpen, setActivityOpen] = createSignal(false);
+  const activityAvailable = () => serverFeatures().includes('member_activity');
+  const openActivity = () => setActivityOpen(true);
+  const userId = createMemo(() => currentUser()?.id);
+
+  createEffect(() => {
+    setActivityOpen(false);
+    setTreeOpen(false);
+    if (!userId()) return;
+    let active = true;
+    onCleanup(() => { active = false; });
+    void api.browserFeatures().then((features) => {
+      if (active && features) setServerFeatures(features);
+    }).catch(() => {});
+  });
 
   onMount(async () => {
     onCleanup(startGameActivitySync());
@@ -85,14 +108,19 @@ export function App() {
   return (
     <div class="shell">
       <IconSprite />
+      <Show when={prefs().appearance.theme === 'winter' && prefs().appearance.snow && !prefs().appearance.reduceMotion && !isSharing() && !watching() && !myGameRunning()}>
+        <div class="winter-snow" aria-hidden="true">
+          {Array.from({ length: 22 }, (_, i) => <i style={{ left: (i * 37 % 100) + '%', 'animation-delay': -(i * 7 % 17) + 's', 'animation-duration': (12 + i % 8) + 's' }} />)}
+        </div>
+      </Show>
       <Titlebar />
       <ConnectionBanner />
       <Show when={eventsReady() && !resuming()} fallback={<Splash />}>
         <Show when={!sessionEnded()} fallback={<SessionEndedScreen />}>
         <Show when={currentUser()} fallback={<AuthModal />}>
-          <Show when={!nestView()} fallback={<TreeView />}>
+          <Show when={!nestView()} fallback={<TreeView onOpenTree={treeAvailable() ? openTree : undefined} onOpenActivity={activityAvailable() ? openActivity : undefined} />}>
           <div class="app-layout">
-            <Sidebar />
+            <Sidebar onOpenTree={treeAvailable() ? openTree : undefined} onOpenActivity={activityAvailable() ? openActivity : undefined} />
             <Show when={activeChannel()} fallback={
               <div class="splash" style={{ background: 'var(--bg-app)' }}>
                 <FinchBird size={260} />
@@ -100,13 +128,22 @@ export function App() {
                 <p class="t2">{t('Pick a channel on the left to start chatting or talking.')}</p>
               </div>
             }>
-              <Show when={activeChannel()?.channel_type === 'text'} fallback={<VoicePanel />}>
+              <Show when={activeChannel()?.channel_type === 'text'} fallback={
+                <Show when={activeVoiceChannel()?.id === activeChannel()?.id} fallback={
+                  <main class="main voice-room">
+                    <h3 class="room-title">{activeChannel()?.name}</h3>
+                    <button class="btn primary" onClick={() => { const room = activeChannel(); if (room) void joinVoice(room); }}>{t('Join voice room')}</button>
+                  </main>
+                }><VoicePanel /></Show>
+              }>
                 <ChatArea />
               </Show>
             </Show>
             <Show when={prefs().appearance.showMembers}><MembersPanel /></Show>
           </div>
           </Show>
+          <Show when={treeOpen() && treeAvailable()}><WinterTree onClose={() => setTreeOpen(false)} /></Show>
+          <Show when={activityOpen() && activityAvailable()}><MemberActivity onClose={() => setActivityOpen(false)} /></Show>
         </Show>
         </Show>
       </Show>

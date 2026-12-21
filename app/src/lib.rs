@@ -4,6 +4,8 @@
 pub mod audio_engine;
 pub mod audio_diagnostics;
 mod capture_privacy;
+#[cfg(windows)]
+mod encoder_setup;
 pub mod updater;
 pub mod commands;
 mod tray;
@@ -154,6 +156,15 @@ pub fn run() {
             tracing::info!("Tauri setup initialized");
             load_known_servers(app)?;
             #[cfg(windows)]
+            if let Ok(cache) = app.path().app_cache_dir() {
+                encoder_setup::start(cache);
+            }
+            if let Ok(cache) = app.path().app_cache_dir()
+                && let Err(error) = music::remove_abandoned_downloads(&cache.join("music"))
+            {
+                tracing::warn!("Could not scan for abandoned music downloads: {error}");
+            }
+            #[cfg(windows)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 // Registers finchspeak:// for this user so that links open FinchSpeak (installer-independent).
@@ -269,6 +280,10 @@ pub fn run() {
             commands::chat::send_text_message,
             commands::chat::upload_file,
             commands::chat::download_file,
+            commands::chat::download_file_with_progress,
+            commands::chat::member_activity,
+            commands::chat::winter_tree,
+            commands::chat::decorate_tree,
             commands::chat::edit_message,
             commands::chat::delete_message,
             commands::chat::set_reaction,
@@ -317,13 +332,14 @@ pub fn run() {
             commands::admin::delete_channel,
             commands::admin::reorder_channels,
             // Screen
-            commands::screen::register_video_channel,
             commands::screen::subscribe_screen_share,
             commands::screen::unsubscribe_screen_share,
+            commands::screen::ack_video_frame,
             commands::screen::request_idr_keyframe,
             commands::screen::list_screen_sources,
             commands::screen::process_loopback_supported,
             commands::screen::start_screen_share,
+            commands::screen::cancel_screen_share,
             commands::screen::stop_screen_share,
         ])
         .build(tauri::generate_context!())

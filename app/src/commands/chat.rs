@@ -1,9 +1,10 @@
 //! Text messaging and channel commands.
 
-use finch_client_core::api::ApiClient;
+use finch_client_core::api::{ApiClient, UserDto};
+use std::sync::atomic::Ordering;
 pub use finch_client_core::api::{ChannelInfoDto, MessagesHistoryDto};
 use finch_protocol::messages::ClientMessage;
-use finch_protocol::models::{AttachmentInfo, UserStatus};
+use finch_protocol::models::{AttachmentInfo, MemberActivitySummary, UserStatus, WinterTreeState};
 use tauri::State;
 use tracing::info;
 use uuid::Uuid;
@@ -58,15 +59,18 @@ pub async fn fetch_channel_messages(
     channel_id: String,
     before: Option<i64>,
     before_id: Option<String>,
+    attachments_only: Option<bool>,
     limit: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<MessagesHistoryDto, String> {
     let ch_uuid = Uuid::parse_str(&channel_id)
         .map_err(|e| format!("Invalid channel UUID: {}", e))?;
     let api = api_client(&state).await?;
-    let result = match before_id {
-        Some(id) => api.fetch_messages_page(ch_uuid, Some(parse_id(&id)?), limit.unwrap_or(50)).await,
-        None => api.fetch_messages(ch_uuid, before, limit.unwrap_or(50)).await,
+    let result = if before_id.is_some() || attachments_only == Some(true) {
+        let cursor = before_id.as_deref().map(parse_id).transpose()?;
+        api.fetch_history_page(ch_uuid, cursor, limit.unwrap_or(50), attachments_only.unwrap_or(false)).await
+    } else {
+        api.fetch_messages(ch_uuid, before, limit.unwrap_or(50)).await
     };
     result.map_err(|e| format!("Failed to fetch messages: {}", e))
 }
@@ -177,17 +181,44 @@ pub async fn download_thumb(id: String, state: State<'_, AppState>) -> Result<ta
 
 #[tauri::command]
 pub async fn download_file(id: String, state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
-    let id = Uuid::parse_str(&id).map_err(|e| format!("Invalid file id: {}", e))?;
-    let bytes = api_client(&state)
-        .await?
-        .download_file(id)
+    let id = parse_id(&id)?;
+    let bytes = api_client(&state).await?.download_file(id).await.map_err(|e| format!("Download failed: {e}"))?;
+    Ok(tauri::ipc::Response::new(bytes.to_vec()))
+}
+
+#[tauri::command]
+pub async fn download_file_with_progress(
+    id: String,
+    on_progress: tauri::ipc::Channel<(usize, Option<u64>)>,
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let id = parse_id(&id)?;
+    let bytes = api_client(&state).await?
+        .download_file_with_progress(id, |received, total| {
+            let _ = on_progress.send((received, total));
+        })
         .await
-        .map_err(|e| format!("Download failed: {}", e))?;
+        .map_err(|e| format!("Download failed: {e}"))?;
     Ok(tauri::ipc::Response::new(bytes.to_vec()))
 }
 
 fn parse_id(id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(id).map_err(|e| format!("Invalid id: {}", e))
+}
+
+#[tauri::command]
+pub async fn winter_tree(state: State<'_, AppState>) -> Result<WinterTreeState, String> {
+    api_client(&state).await?.winter_tree().await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn decorate_tree(style: String, state: State<'_, AppState>) -> Result<WinterTreeState, String> {
+    api_client(&state).await?.decorate_tree(&style).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn member_activity(period: String, state: State<'_, AppState>) -> Result<Vec<MemberActivitySummary>, String> {
+    api_client(&state).await?.member_activity(&period).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -216,10 +247,56 @@ pub async fn send_typing(channel_id: String, state: State<'_, AppState>) -> Resu
     tx.send(ClientMessage::Typing { channel_id }).await.map_err(|e| e.to_string())
 }
 
+struct ProfileOwner {
+    id: String,
+    generation: u64,
+}
+
+impl ProfileOwner {
+    async fn capture(state: &AppState) -> Result<(Self, ApiClient), String> {
+        let generation = state.session_generation.load(Ordering::SeqCst);
+        let id = state.current_user.read().await.as_ref()
+            .map(|me| me.id.clone()).ok_or("Not authenticated")?;
+        let api = api_client(state).await?;
+        if generation != state.session_generation.load(Ordering::SeqCst) {
+            return Err("Session changed".into());
+        }
+        Ok((Self { id, generation }, api))
+    }
+
+    async fn apply(&self, state: &AppState, update: impl FnOnce(&mut UserDto)) {
+        if let Some(me) = state.current_user.write().await.as_mut()
+            && me.id == self.id && state.session_generation.load(Ordering::SeqCst) == self.generation {
+            update(me);
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stale_profile_writes_cannot_cross_accounts_or_logins() {
+    let state = AppState::new();
+    *state.current_user.write().await = Some(UserDto {
+        id: "bob".into(), username: "bob".into(), display_name: "Bob".into(),
+        role: "member".into(), avatar_url: None,
+    });
+    state.session_generation.store(2, Ordering::SeqCst);
+    for (id, generation) in [("alice", 2), ("bob", 1)] {
+        let owner = ProfileOwner { id: id.into(), generation };
+        owner.apply(&state, |user| user.display_name = "stale".into()).await;
+        assert_eq!(state.current_user.read().await.as_ref().unwrap().display_name, "Bob");
+    }
+    let current = ProfileOwner { id: "bob".into(), generation: 2 };
+    current.apply(&state, |user| user.display_name = "new".into()).await;
+    assert_eq!(state.current_user.read().await.as_ref().unwrap().display_name, "new");
+}
+
 #[tauri::command]
-pub async fn update_profile(display_name: String, state: State<'_, AppState>) -> Result<finch_client_core::api::UserDto, String> {
-    let user = api_client(&state).await?.update_profile(&display_name).await.map_err(|e| e.to_string())?;
-    *state.current_user.write().await = Some(user.clone());
+pub async fn update_profile(display_name: String, state: State<'_, AppState>) -> Result<UserDto, String> {
+    let (owner, api) = ProfileOwner::capture(&state).await?;
+    let user = api.update_profile(&display_name).await.map_err(|e| e.to_string())?;
+    if user.id != owner.id { return Err("Session changed".into()); }
+    owner.apply(&state, |me| me.display_name.clone_from(&user.display_name)).await;
     Ok(user)
 }
 
@@ -234,20 +311,19 @@ pub async fn change_password(current_password: String, new_password: String, sta
 
 #[tauri::command]
 pub async fn upload_avatar(data: Vec<u8>, content_type: String, state: State<'_, AppState>) -> Result<finch_client_core::api::UserDto, String> {
-    let user = api_client(&state).await?.upload_avatar(data, &content_type).await.map_err(|e| e.to_string())?;
+    let (owner, api) = ProfileOwner::capture(&state).await?;
+    let user = api.upload_avatar(data, &content_type).await.map_err(|e| e.to_string())?;
+    if user.id != owner.id { return Err("Session changed".into()); }
     // Keep the signed-in user the app remembers in step with the server.
-    if let Some(me) = state.current_user.write().await.as_mut() {
-        me.avatar_url = user.avatar_url.clone();
-    }
+    owner.apply(&state, |me| me.avatar_url.clone_from(&user.avatar_url)).await;
     Ok(user)
 }
 
 #[tauri::command]
 pub async fn remove_avatar(state: State<'_, AppState>) -> Result<(), String> {
-    api_client(&state).await?.delete_avatar().await.map_err(|e| e.to_string())?;
-    if let Some(me) = state.current_user.write().await.as_mut() {
-        me.avatar_url = None;
-    }
+    let (owner, api) = ProfileOwner::capture(&state).await?;
+    api.delete_avatar().await.map_err(|e| e.to_string())?;
+    owner.apply(&state, |me| me.avatar_url = None).await;
     Ok(())
 }
 

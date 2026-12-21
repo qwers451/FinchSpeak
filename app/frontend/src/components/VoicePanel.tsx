@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
-import { endedShare, watching } from '../stores/screenStore';
+import { endedShare } from '../stores/screenStore';
+import { viewerTarget as watching } from '../stores/screenState';
 import { localPeerId, onlineUsers, serverFeatures } from '../stores/sessionStore';
 import { activeVoiceChannel, pingRtt, speakingPeers, voiceParticipants } from '../stores/voiceStore';
 import { Avatar, Button, Icon } from '../ui';
@@ -15,6 +16,7 @@ import { musicAvailable, musicPosition, musicState, setMusicPanelOpen } from '..
 import { SharePickerModal } from './screen/SharePickerModal';
 import { SharerPill } from './screen/SharerPill';
 import { EndedPanel, ViewerPanel } from './screen/ViewerPanel';
+import { Postcard } from './voice/Postcard';
 import { Dock } from './voice/Dock';
 import { LiveCard } from './voice/LiveCard';
 import { isMeParticipant, ParticipantTile, RowActions } from './voice/ParticipantTile';
@@ -69,6 +71,7 @@ export function VoicePanel() {
         <Show when={ringAvailable()}>
           <Button size="sm" variant="ghost" iconOnly icon="bell" label={t('Call someone')} title={t('Call someone')} disabled={absent().length === 0} onClick={(event) => openRingMenu(event.currentTarget)} />
         </Show>
+        <Postcard />
         <Show when={serverFeatures().includes('flock')}>
           <Button size="sm" variant="ghost" icon="vol" disabled={otherRooms().length === 0} onClick={(event) => openFlockMenu(event.currentTarget)}>
             {t('Call everyone along')}

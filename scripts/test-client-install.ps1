@@ -1,4 +1,4 @@
-param([string]$Installer='', [string]$OutputDirectory='target/install-qa', [string]$PreviousVersion='1.1.0')
+param([string]$Installer='', [string]$OutputDirectory='target/install-qa', [string]$PreviousVersion='1.1.0', [switch]$VerifyProfileUpgrade)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $version=(Get-Content "$root/app/tauri.conf.json" | ConvertFrom-Json).version
@@ -16,6 +16,8 @@ if(Get-Process finch-app -ErrorAction SilentlyContinue){throw 'Existing FinchSpe
 New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
 $work=(Resolve-Path -LiteralPath $OutputDirectory).Path
 $install=Join-Path $work ('install-'+[guid]::NewGuid().ToString('N'))
+$upgradeProfile=Join-Path $work ('upgrade-profile-'+[guid]::NewGuid().ToString('N'))
+$profileStorage='NOT RUN'
 $profile=Join-Path $work 'isolated-profile'
 New-Item -ItemType Directory -Force $profile | Out-Null
 $marker=Join-Path $profile 'preserve-marker.txt'
@@ -29,7 +31,7 @@ function Uninstall {
  $file=Join-Path $install 'uninstall.exe'
  if(Test-Path $file){$p=Start-Process -FilePath $file -ArgumentList @('/S',"_?=$install") -WindowStyle Hidden -PassThru -Wait;if($p.ExitCode){throw 'Uninstall failed'}}
 }
-function Smoke {
+function Smoke([string]$dataDir=$profile) {
  & "$PSScriptRoot/test-client-runtime.ps1" -Executable "$install/finch-app.exe"
  $savedPath=$env:PATH;$savedProfile=$env:FINCHSPEAK_PROFILE_DIR;$savedWebview=$env:WEBVIEW2_USER_DATA_FOLDER
  $p=$null
@@ -60,13 +62,32 @@ try {
  if((Get-FileHash $oldInstaller).Hash -ne $expected){throw 'Published old installer checksum mismatch'}
  Install $oldInstaller
  if((Get-Item "$install/finch-app.exe").VersionInfo.ProductVersion -ne $PreviousVersion){throw 'Old install version mismatch'}
+ if($VerifyProfileUpgrade){
+  # Use the same isolated directories for both launches, without requiring a CDP endpoint.
+  $web=Join-Path $upgradeProfile 'webview'
+  New-Item -ItemType Directory -Force $web | Out-Null
+  $known=Join-Path $upgradeProfile 'known_servers.txt'
+  $prefs=Join-Path $web 'upgrade-fixture.json'
+  $pin=('a1:' * 31)+'a1'
+  "old-install-fixture.invalid $pin" | Set-Content $known -Encoding ascii
+  '{"input":"QA microphone","hotkey":"Ctrl+F8","queue":["QA"]}' | Set-Content $prefs -Encoding ascii
+  $knownHash=(Get-FileHash $known).Hash
+  $prefsHash=(Get-FileHash $prefs).Hash
+  Smoke $upgradeProfile
+  if((Get-FileHash $known).Hash -ne $knownHash -or (Get-FileHash $prefs).Hash -ne $prefsHash){throw 'Old launch changed profile fixtures'}
+ }
  Install $Installer
- Smoke
+ if($VerifyProfileUpgrade){
+  Smoke $upgradeProfile
+  if((Get-FileHash $known).Hash -ne $knownHash -or (Get-FileHash $prefs).Hash -ne $prefsHash){throw 'Upgrade changed profile fixtures'}
+  $profileStorage='FILES_ONLY'
+  Write-Output 'Verified profile files. WebView preference migration was not exercised.'
+ }else{Smoke}
  if((Get-FileHash "$install/finch-app.exe").Hash -ne $freshHash -or (Get-FileHash "$install/finch_webrtc.dll").Hash -ne $freshDllHash){throw 'Upgrade differs from fresh installation'}
  if((Get-Content $marker -Raw).Trim() -ne 'isolated upgrade data'){throw 'Upgrade changed isolated profile data'}
  Uninstall
  if(Test-Path "$install/finch-app.exe"){throw 'Uninstall left application binary'}
  if(!(Test-Path $marker)){throw 'Uninstall removed isolated profile data'}
- [pscustomobject]@{fresh_install='PASS';previous_version=$PreviousVersion;upgrade='PASS';native_runtime='PASS';installed_exe_sha256=$freshHash;installed_dll_sha256=$freshDllHash;isolated_marker_preserved='PASS';uninstall='PASS';auto_update_ui='NOT RUN: installer path tested, not the old client confirmation UI'} | ConvertTo-Json | Set-Content "$work/report.json" -Encoding utf8
+ [pscustomobject]@{fresh_install='PASS';previous_version=$PreviousVersion;upgrade='PASS';native_runtime='PASS';installed_exe_sha256=$freshHash;installed_dll_sha256=$freshDllHash;isolated_marker_preserved='PASS';profile_storage=$profileStorage;uninstall='PASS';auto_update_ui='NOT RUN: direct installer test'} | ConvertTo-Json | Set-Content "$work/report.json" -Encoding utf8
  Write-Output "PASS fresh installation,$PreviousVersion upgrade,installed runtime,resource hashes,data marker preservation,uninstall"
 }finally{Uninstall}

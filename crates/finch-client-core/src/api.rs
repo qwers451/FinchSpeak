@@ -1,12 +1,12 @@
 //! REST API client for authentication, channels, message history and files.
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use finch_protocol::models::{AttachmentInfo, HistoryMessage, MusicTrack, ServerState, SoundInfo};
+use finch_protocol::models::{AttachmentInfo, HistoryMessage, MemberActivitySummary, MusicTrack, ServerState, SoundInfo, WinterTreeState};
 use reqwest::multipart::{Form, Part};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -412,6 +412,14 @@ impl ApiClient {
     }
 
     /// Moderator: `"kick"` out of the voice room, `"mute"` or `"unmute"` in it.
+    pub async fn moderate_voice_peer(&self, user_id: Uuid, peer_id: u32, action: &str) -> Result<(), ClientError> {
+        let req = self
+            .authorized(self.http.post(self.url(&format!("/api/admin/users/{user_id}/voice"))))
+            .json(&serde_json::json!({ "action": action, "peer_id": peer_id }));
+        check_status(self.send(req).await?).await?;
+        Ok(())
+    }
+
     pub async fn moderate_voice(&self, user_id: Uuid, action: &str) -> Result<(), ClientError> {
         let req = self
             .authorized(self.http.post(self.url(&format!("/api/admin/users/{user_id}/voice"))))
@@ -600,7 +608,20 @@ impl ApiClient {
         before_id: Option<Uuid>,
         limit: u32,
     ) -> Result<MessagesHistoryDto, ClientError> {
+        self.fetch_history_page(channel_id, before_id, limit, false).await
+    }
+
+    pub async fn fetch_history_page(
+        &self,
+        channel_id: Uuid,
+        before_id: Option<Uuid>,
+        limit: u32,
+        attachments_only: bool,
+    ) -> Result<MessagesHistoryDto, ClientError> {
         let mut path = format!("/api/channels/{channel_id}/messages?limit={limit}");
+        if attachments_only {
+            path.push_str("&attachments_only=true");
+        }
         if let Some(id) = before_id {
             path.push_str(&format!("&before_id={id}"));
         }
@@ -719,9 +740,49 @@ impl ApiClient {
     }
 
     pub async fn download_file(&self, id: Uuid) -> Result<Bytes, ClientError> {
+        Ok(self.file_response(id).await?.bytes().await?)
+    }
+
+    pub async fn download_file_with_progress(
+        &self,
+        id: Uuid,
+        mut progress: impl FnMut(usize, Option<u64>) + Send,
+    ) -> Result<Bytes, ClientError> {
+        let mut response = self.file_response(id).await?;
+        let total = response.content_length();
+        let mut bytes = bytes::BytesMut::new();
+        let mut last_update = std::time::Instant::now();
+        progress(0, total);
+        while let Some(chunk) = response.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+            if last_update.elapsed() >= std::time::Duration::from_millis(100) {
+                progress(bytes.len(), total);
+                last_update = std::time::Instant::now();
+            }
+        }
+        progress(bytes.len(), total);
+        Ok(bytes.freeze())
+    }
+
+    async fn file_response(&self, id: Uuid) -> Result<reqwest::Response, ClientError> {
         let req = self.authorized(self.http.get(self.url(&format!("/api/files/{id}"))));
-        let resp = check_status(self.send(req).await?).await?;
-        Ok(resp.bytes().await?)
+        check_status(self.send(req).await?).await
+    }
+
+    pub async fn winter_tree(&self) -> Result<WinterTreeState, ClientError> {
+        let req = self.authorized(self.http.get(self.url("/api/winter-tree")));
+        parse_json(self.send(req).await?).await
+    }
+
+    pub async fn decorate_tree(&self, style: &str) -> Result<WinterTreeState, ClientError> {
+        let req = self.authorized(self.http.post(self.url("/api/winter-tree")))
+            .json(&serde_json::json!({ "style": style }));
+        parse_json(self.send(req).await?).await
+    }
+
+    pub async fn member_activity(&self, period: &str) -> Result<Vec<MemberActivitySummary>, ClientError> {
+        let req = self.authorized(self.http.get(self.url("/api/activity"))).query(&[("period", period)]);
+        parse_json(self.send(req).await?).await
     }
 
     /// The soundboard: every sound on the board.
@@ -801,25 +862,19 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Streams a track into `dest` through `dest.part` and renames it when complete. Returns the bytes written.
-    pub async fn download_music_file(&self, track_id: Uuid, dest: &Path) -> Result<u64, ClientError> {
+    /// Streams a track to the caller's staging file and returns the bytes written.
+    pub async fn download_music_file(&self, track_id: Uuid, mut file: tokio::fs::File) -> Result<u64, ClientError> {
         let req = self
             .authorized(self.http.get(self.url(&format!("/api/music/tracks/{track_id}/file"))))
             .timeout(MUSIC_TRANSFER_TIMEOUT);
         let mut resp = check_status(self.send(req).await?).await?;
-        let mut part_name = dest.as_os_str().to_owned();
-        part_name.push(".part");
-        let part = PathBuf::from(part_name);
-        let written = match write_stream(&mut resp, &part).await {
-            Ok(written) => written,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(error);
-            }
-        };
-        tokio::fs::rename(&part, dest)
-            .await
-            .map_err(|e| ClientError::Network(format!("Could not save music file: {e}")))?;
+        let io_error = |e: std::io::Error| ClientError::Network(format!("Could not save music file: {e}"));
+        let mut written = 0u64;
+        while let Some(chunk) = resp.chunk().await? {
+            file.write_all(&chunk).await.map_err(io_error)?;
+            written = written.saturating_add(chunk.len() as u64);
+        }
+        file.flush().await.map_err(io_error)?;
         Ok(written)
     }
 
@@ -853,18 +908,6 @@ async fn parse_json<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, C
     Ok(resp.json().await?)
 }
 
-/// Copies the body chunk by chunk into `part`. The file is closed before this returns.
-async fn write_stream(resp: &mut reqwest::Response, part: &Path) -> Result<u64, ClientError> {
-    let io_error = |e: std::io::Error| ClientError::Network(format!("Could not save music file: {e}"));
-    let mut file = tokio::fs::File::create(part).await.map_err(io_error)?;
-    let mut written = 0u64;
-    while let Some(chunk) = resp.chunk().await? {
-        file.write_all(&chunk).await.map_err(io_error)?;
-        written = written.saturating_add(chunk.len() as u64);
-    }
-    file.flush().await.map_err(io_error)?;
-    Ok(written)
-}
 
 /// QUIC address of a server: the host of its REST URL and the port the server announced,
 /// falling back to [`resolve_quic_addr`]'s guess for servers that do not announce one.

@@ -3,6 +3,12 @@ export type Role = 'admin' | 'moderator' | 'member';
 /** One signed-in device of the current user. */
 export type DeviceSession = { id: string; device_name: string | null; created_at: number; last_seen_at: number; current: boolean };
 
+export interface WinterTreeState {
+  season: number;
+  today: number;
+  ornaments: { user_id: string; display_name: string; day: number; style: string }[];
+}
+
 export interface User {
   id: string;
   username: string;
@@ -102,8 +108,8 @@ export interface Message {
   reply_to?: ReplyRef | null;
   /** Ids of the users the text mentions. */
   mentions?: string[];
-  /** Not stored by the server yet: `sending`, or `failed` with the reason in `failure`. */
-  state?: 'sending' | 'failed';
+  /** Omitted once confirmed. Unknown means the acknowledgement was lost, so retry keeps the original id. */
+  state?: 'sending' | 'failed' | 'unknown';
   failure?: string;
 }
 
@@ -150,6 +156,8 @@ export interface WindowSource {
   height: number;
   is_minimized?: boolean;
 }
+
+export type ShareBitrate = 2000 | 8000;
 
 export interface ScreenSources {
   monitors: MonitorSource[];
@@ -343,6 +351,7 @@ export interface RoomActivityEvent { channel_id: string; state: RoomActivityStat
 
 export interface SessionEvents {
   authenticated: {
+    voice_uuid?: string | null;
     session_generation?: number;
     session_peer_id: number;
     user_id: string;
@@ -382,6 +391,7 @@ export interface SessionEvents {
   'message-deleted': { message_id: string; channel_id: string };
   'reaction-changed': { message_id: string; channel_id: string; user_id: string; emoji: string; added: boolean };
   'user-typing': { channel_id: string; user_id: string; username: string };
+  'role-changed': { user_id: string; role: Role };
   'user-profile-changed': { user_id: string; display_name: string };
   'channel-updated': { channel: Channel };
   'channel-deleted': { channel_id: string };
@@ -391,10 +401,15 @@ export interface SessionEvents {
   /** Our own share ended by itself (capture failed, window closed). */
   'screen-share-ended': string | { generation: number; reason: string };
   /** The sound of the shared screen could not be captured; the picture still goes out. */
-  'screen-audio-failed': string;
-  'screen-audio-source': { source: 'all-except-self' | 'only-process' | 'device' };
+  'screen-audio-failed': { generation: number; reason: string };
+  'screen-audio-source': { generation: number; source: 'all-except-self' | 'only-process' | 'device' };
   /** Our own share's measured frame rate and bitrate, about once every two seconds. */
-  'screen-share-stats': { generation: number; captured_fps: number; sent_fps: number; encode_ms: number; bitrate_kbps: number; target_fps: number };
+  'screen-share-stats': {
+    generation: number; captured_fps: number; sent_fps: number; encode_ms: number; bitrate_kbps: number; target_fps: number;
+    fresh_frames?: number; attempted_frames?: number; skipped_frames?: number;
+    encoded_fps?: number; width?: number; height?: number; target_bitrate_kbps?: number; dropped_frames?: number;
+  };
+  'screen-viewer-stats': { peer_id: number; received_fps: number; dropped_frames: number; keyframe_requests: number; bitrate_kbps: number };
   /** The computer could not keep up with 60 FPS; the share went on at 30. */
   'screen-share-fps-fallback': { generation: number; fps: number };
   'presence-update': { user_id: string; status: UserStatus; status_text?: string | null };
@@ -488,4 +503,16 @@ export type MusicCommand =
 export interface MusicEvents {
   'music-state': { channel_id: string; state: MusicRoomState; server_ms: number };
   'music-error': { message: string };
+}
+
+export type ActivityPeriod = '7' | '30' | 'all' | 'year';
+
+export interface MemberActivitySummary {
+  recap?: { year: number; companion: string | null; favorite_channel: string | null; busiest_day: string | null };
+  user_id: string;
+  username: string;
+  display_name: string;
+  online_seconds: number;
+  voice_seconds: number;
+  message_count: number;
 }

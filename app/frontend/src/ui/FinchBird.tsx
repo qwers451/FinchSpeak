@@ -61,6 +61,11 @@ export function FinchBird(props: Props) {
           </g>
         </g>
       </g>
+      <g class="winter-hat" transform="rotate(-12 575 310)">
+        <path fill="#c63737" d="M325 347Q420 15 765 142L934 262Q755 206 773 361Z" />
+        <path fill="none" stroke="#fff5df" stroke-width="85" stroke-linecap="round" d="M316 360Q518 288 779 364" />
+        <circle cx="934" cy="262" r="63" fill="#fff5df" />
+      </g>
     </svg>
   );
 }

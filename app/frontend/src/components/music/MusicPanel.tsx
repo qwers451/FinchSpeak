@@ -141,7 +141,10 @@ export function MusicPanel(props: { onClose: () => void; modal?: boolean }) {
               </div>
               <div class="row g8 music-volume">
                 <RoomIcon name="volume" size="sm" class="t3" title={t('My music volume')} /><span class="t2 fs12">{t('My music volume')}</span>
-                <Slider value={Math.round(musicVolume() * 100)} min={0} max={100} cool label={t('My music volume')} onChange={(value) => void setMusicVolume(value / 100)} />
+                <Slider value={Math.round(musicVolume() * 100)} min={0} max={100} cool label={t('My music volume')} onChange={async (value, input) => {
+                  await setMusicVolume(value / 100);
+                  input.value = String(Math.round(musicVolume() * 100));
+                }} />
               </div>
             </section>
           )}

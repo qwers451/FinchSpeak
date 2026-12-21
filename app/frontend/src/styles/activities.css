@@ -86,3 +86,6 @@
 @media (max-width: 720px) {
   .chess, .wheel { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* The room header: the music chip gives way before the room name does. */
+.mhead > h3.room-title { min-width: 110px; }

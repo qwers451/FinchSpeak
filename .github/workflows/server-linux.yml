@@ -2,8 +2,14 @@ name: Server Linux
 
 on:
   pull_request:
-  push:
-    tags: ['v*']
+  workflow_call:
+    outputs:
+      artifact-id:
+        value: ${{ jobs.server-linux.outputs.artifact-id }}
+      checksum-hash:
+        value: ${{ jobs.server-linux.outputs.checksum-hash }}
+      image-id:
+        value: ${{ jobs.server-linux.outputs.image-id }}
   workflow_dispatch:
 
 permissions:
@@ -17,6 +23,10 @@ jobs:
   server-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      checksum-hash: ${{ steps.export.outputs.checksum-hash }}
+      image-id: ${{ steps.export.outputs.image-id }}
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
@@ -128,6 +138,7 @@ jobs:
           echo "PASS Linux $FINCH_SERVER_VERSION health, SQLite persistence and TLS identity after recreation"
 
       - name: Export the tested image with its checksum
+        id: export
         shell: bash
         run: |
           set -euo pipefail
@@ -136,11 +147,19 @@ jobs:
           docker save finchspeak-server:$FINCH_SERVER_VERSION | gzip -1 > finchspeak-server-$FINCH_SERVER_VERSION-linux-amd64.tar.gz
           sha256sum finchspeak-server-$FINCH_SERVER_VERSION-linux-amd64.tar.gz > SHA256SUMS.txt
           git rev-parse HEAD > source-commit.txt
+          test "$(cat source-commit.txt)" = "$GITHUB_SHA"
+          sha256sum --check SHA256SUMS.txt
           docker image inspect --format '{{.Id}}' finchspeak-server:$FINCH_SERVER_VERSION > image-id.txt
+          docker image rm finchspeak-server:$FINCH_SERVER_VERSION
+          docker load --input finchspeak-server-$FINCH_SERVER_VERSION-linux-amd64.tar.gz
+          test "$(docker image inspect --format '{{.Id}}' finchspeak-server:$FINCH_SERVER_VERSION)" = "$(cat image-id.txt)"
+          echo "checksum-hash=$(sha256sum SHA256SUMS.txt | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "image-id=$(cat image-id.txt)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
+        id: upload
         with:
-          name: finchspeak-server-${{ env.FINCH_SERVER_VERSION }}-linux-amd64
+          name: finchspeak-server-${{ env.FINCH_SERVER_VERSION }}-linux-amd64-${{ github.run_attempt }}
           path: dist/
           if-no-files-found: error
           retention-days: 14

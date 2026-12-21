@@ -1,10 +1,12 @@
 import { createSignal } from 'solid-js';
+import { resetAdminState } from './adminStore';
+import { invalidateSession, setNativeSessionGeneration } from './sessionOwner';
 import { restoreGameActivities, setGameActivity } from './activityGameStore';
 import type { DeviceSession, SessionEvents, SessionSnapshot, User, UserStatus } from '../types';
 import { setPendingMismatch, setPendingTofu } from './tofuStore';
 import { receiveInviteLink, setPendingInvite } from './inviteLink';
-import { activeChannel, channels, handleChannelCreated, handleChannelDeleted, handleChannelUpdated, handleIncomingMessage, handleMessageRejected, selectChannel, setChannels } from './chatStore';
-import { activeVoiceChannel, allVoiceParticipants, handlePushToTalk, toggleMute, handleHotkey, handleMicLevel, handleMicTest, handleVoiceQuality, handleUserSpeaking, joinVoice, leaveVoice, resetMicPreview, undoRefusedJoin, setActiveVoiceChannel, setIsMuted, setIsDeafened, setIsLocalSpeaking, setPingRtt, setSpeakingPeers, setVoiceParticipants } from './voiceStore';
+import { activeChannel, applyChannelSnapshot, channels, handleChannelCreated, handleChannelDeleted, handleChannelUpdated, handleIncomingMessage, handleMessageRejected, interruptDeliveries, selectChannel } from './chatStore';
+import { activeVoiceChannel, allVoiceParticipants, handlePushToTalk, toggleMute, handleHotkey, handleMicLevel, handleMicTest, handleVoiceQuality, handleUserSpeaking, joinVoice, leaveVoice, joiningVoiceChannelId, setJoiningVoiceChannelId, resetMicPreview, setActiveVoiceChannel, setIsMuted, setIsDeafened, setIsLocalSpeaking, setPingRtt, setSpeakingPeers, setVoiceParticipants } from './voiceStore';
 import { setAppError } from './notificationStore';
 import { t } from '../i18n';
 import { classifyEnd, sessionEnded, setSessionEnded } from './sessionEnd';
@@ -13,8 +15,8 @@ import { clearJoinSounds, invalidateJoinSound } from './joinSound';
 import { clearTyping, isMentioned, noteIncoming, noteTyping, resetActivity, setUnreadFromServer } from './activityStore';
 import { handleMessageDeleted, handleMessageEdited, handleReactionChanged, renameAuthor } from './chatStore';
 import { currentUser, setCurrentUser } from './authStore';
-import { resetScreenState, resetScreenStateOnDisconnect, setWatching, watching } from './screenState';
-import { endWatching, lastShareStartedAt, screenHandlers, stopSharing } from './screenStore';
+import { resetScreenState, resetScreenStateOnDisconnect, setWatching, viewerTarget, watching } from './screenState';
+import { endWatching, lastShareStartedAt, resumeWatching, screenHandlers, stopSharing } from './screenStore';
 import { describeError } from '../i18n/errors';
 import { applySavedVolume } from './volumeStore';
 import { pushToast } from '../ui/toastStore';
@@ -30,7 +32,7 @@ export const [connectionError, setConnectionError] = createSignal<string | null>
 /** Failed reconnect tries so far and the wait before the next one. */
 export const [reconnectInfo, setReconnectInfo] = createSignal<{ attempt: number; retryInSecs: number } | null>(null);
 export const [localPeerId, setLocalPeerId] = createSignal<number | null>(null);
-export const [nativeSessionGeneration, setNativeSessionGeneration] = createSignal<number | null>(null);
+export { nativeSessionGeneration, setNativeSessionGeneration, currentSessionGeneration, sessionGuard } from './sessionOwner';
 export const [sessionUserId, setSessionUserId] = createSignal<string | null>(null);
 export const [knownUsers, setKnownUsers] = createSignal<User[]>([]);
 export const [presence, setPresence] = createSignal<Record<string, UserStatus>>({});
@@ -50,18 +52,13 @@ export function myStatus(): UserStatus {
 /** Signed-in devices of the current account; cleared with the rest of the session on sign-out. */
 export const [sessions, setSessions] = createSignal<DeviceSession[]>([]);
 
-// Bumped on every sign-out: a request started before it must not fill the state of the next session.
-let sessionGeneration = 0;
-export function currentSessionGeneration(): number {
-  return sessionGeneration;
-}
-
 export function resetSessionState() {
+  invalidateSession();
+  setActiveVoiceChannel(null);
+  setJoiningVoiceChannelId(null);
   updateVoiceLevels({ levels: [] });
-  setNativeSessionGeneration(null);
   restoreGameActivities();
   setServerFeatures([]);
-  sessionGeneration++;
   clearJoinSounds();
   resetMicPreview();
   setSessions([]);
@@ -81,6 +78,7 @@ export function resetSessionState() {
   resetRings();
   resetRoomActivity();
   resetActivity();
+  resetAdminState();
   setAppError(null);
 }
 
@@ -94,8 +92,7 @@ function handleVoiceRefusal(error: { code: number; message: string }): boolean {
   const share = /^Wait \d+ s; too many screen shares/.test(error.message);
   if (!join && !share) return false;
   setAppError(describeError(`${error.code}: ${error.message}`));
-  if (join) undoRefusedJoin();
-  else if (Date.now() - lastShareStartedAt() < SHARE_REFUSAL_WINDOW_MS) void stopSharing();
+  if (share && Date.now() - lastShareStartedAt() < SHARE_REFUSAL_WINDOW_MS) void stopSharing();
   return true;
 }
 
@@ -107,8 +104,17 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
     setServerFeatures(data.initial_state.features ?? []);
     setSessionUserId(data.user_id);
     setLocalPeerId(data.session_peer_id);
-    setChannels(data.initial_state.channels);
+    applyChannelSnapshot(data.initial_state.channels);
+    const joined = activeVoiceChannel();
+    if (joined) setActiveVoiceChannel(data.voice_uuid === null ? null : data.initial_state.channels.find(c =>
+      c.id === joined.id && c.short_id === joined.short_id && c.channel_type === 'voice') ?? null);
     setKnownUsers([...online_users, ...offline_users]);
+    const account = currentUser();
+    const actual = online_users.find(user => user.id === data.user_id);
+    if (account && actual && account.id === actual.id && account.role !== actual.role) {
+      resetAdminState();
+      setCurrentUser({ ...account, role: actual.role });
+    }
     setPresence(Object.fromEntries([
       ...online_users.map((user) => [user.id, user.status ?? 'online'] as const),
       ...offline_users.map((user) => [user.id, 'offline'] as const),
@@ -124,7 +130,7 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
     for (const state of data.initial_state.voice_states) void applySavedVolume(state.user_id, state.peer_id);
     const watched = watching();
     if (watched) {
-      const sharer = data.initial_state.voice_states.find((state) => state.user_id === watched.user_id && state.sharing_screen);
+      const sharer = data.initial_state.voice_states.find((state) => state.user_id === watched.user_id && state.peer_id === watched.peer_id && state.sharing_screen);
       // The share ended, or came back under another peer id, while we were away: watching ends, as it does live.
       if (!sharer || sharer.peer_id !== watched.peer_id) endWatching(watched, undefined);
     }
@@ -160,6 +166,14 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
   'message-deleted': handleMessageDeleted,
   'reaction-changed': handleReactionChanged,
   'user-typing': (event) => noteTyping(event),
+  'role-changed': ({ user_id, role }) => {
+    setKnownUsers(users => users.map(user => user.id === user_id ? { ...user, role } : user));
+    const me = currentUser();
+    if (me?.id === user_id) {
+      resetAdminState();
+      setCurrentUser({ ...me, role });
+    }
+  },
   'user-profile-changed': ({ user_id, display_name }) => {
     setKnownUsers((previous) => previous.map((user) => (user.id === user_id ? { ...user, display_name } : user)));
     setVoiceParticipants((previous) => previous.map((p) => (p.user_id === user_id ? { ...p, username: display_name } : p)));
@@ -181,7 +195,10 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
   'invite-link': (url) => { receiveInviteLink(url); },
   'reconnect-attempt': ({ attempt, retry_in_secs }) => setReconnectInfo({ attempt, retryInSecs: retry_in_secs }),
   'channel-created': ({ channel }) => handleChannelCreated(channel),
-  'channel-updated': ({ channel }) => handleChannelUpdated(channel),
+  'channel-updated': ({ channel }) => {
+    handleChannelUpdated(channel);
+    if (activeVoiceChannel()?.id === channel.id) setActiveVoiceChannel(channel);
+  },
   'channel-deleted': ({ channel_id }) => {
     handleChannelDeleted(channel_id);
     if (activeVoiceChannel()?.id === channel_id) void leaveVoice();
@@ -198,7 +215,7 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
     const inMyRoom = activeVoiceChannel()?.id === data.channel_id;
     const name = allVoiceParticipants().find((participant) => participant.peer_id === data.peer_id)?.username ?? '';
     // Say why the watched share ended while the sharer's name is still known.
-    if (watching()?.peer_id === data.peer_id) screenHandlers['screen-share-stopped']({ peer_id: data.peer_id, reason: 'Left' });
+    if (viewerTarget()?.peer_id === data.peer_id) screenHandlers['screen-share-stopped']({ peer_id: data.peer_id, reason: 'Left' });
     setVoiceParticipants((previous) => previous.filter((participant) => participant.peer_id !== data.peer_id || participant.channel_id !== data.channel_id));
     handleUserSpeaking(data.peer_id, false);
     if (inMyRoom) reactToVoiceMovement('leave', name, data.user_id);
@@ -223,7 +240,8 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
   'push-to-talk': ({ pressed }) => handlePushToTalk(pressed),
   'server-mute-changed': ({ peer_id, server_muted }) => setVoiceParticipants((previous) => previous.map((participant) =>
     participant.peer_id === peer_id ? { ...participant, server_muted } : participant)),
-  'voice-kicked': () => {
+  'voice-kicked': ({ channel_id }) => {
+    if (activeVoiceChannel()?.id !== channel_id && joiningVoiceChannelId() !== channel_id) return;
     void leaveVoice();
     pushToast({ kind: 'warn', title: t('You were removed from the voice room'), text: t('A moderator sent you out. You can join again.') });
   },
@@ -241,6 +259,7 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
   'join-sound-changed': ({ user_id }) => invalidateJoinSound(user_id),
   'connection-lost': (reason) => {
     resetRings();
+    interruptDeliveries();
     restoreGameActivities();
     setServerFeatures([]);
     resetMicPreview();
@@ -259,10 +278,12 @@ export const sessionHandlers: { [K in keyof SessionEvents]: (payload: SessionEve
   },
   reconnecting: () => setConnectionStatus('reconnecting'),
   reconnected: () => {
+    interruptDeliveries();
     clearJoinSounds();
+    void resumeWatching();
     setConnectionStatus('connected'); setConnectionError(null); setReconnectInfo(null);
     const channel = activeChannel();
-    if (channel?.channel_type === 'text') void selectChannel(channel);
+    if (channel?.channel_type === 'text') void selectChannel(channel, true);
   },
   'reconnect-failed': (reason) => {
     restoreGameActivities();
