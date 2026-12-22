@@ -4,6 +4,22 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectMessage {
+    pub id: i64,
+    pub sender_id: String,
+    pub recipient_id: String,
+    pub body: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectThread {
+    pub peer_id: String,
+    pub last_id: i64,
+    pub unread: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WinterTreeState {
     pub season: i64,
     pub today: i64,

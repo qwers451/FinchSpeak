@@ -4,6 +4,16 @@ export type TranslationParams = Record<string, string | number>;
 
 /** Russian UI copy keyed by its English source. User and server supplied strings stay untouched. */
 export const ru: Readonly<Record<string, string>> = {
+  'Board color': 'Доска', 'Meadow': 'Луг', 'Walnut': 'Орех', 'Lagoon': 'Лагуна', 'Dusk': 'Сумерки',
+  'Direct messages': 'Личные сообщения', 'Write privately': 'Написать лично',
+  'Find a member': 'Поиск участника', 'Pick a member to start a conversation': 'Выберите собеседника',
+  'Only the two of you can see this chat in FinchSpeak. Messages are stored on this server.': 'В FinchSpeak этот диалог виден только вам двоим. Сообщения хранятся на этом сервере.',
+  'Write to {name}': 'Сообщение · {name}', 'Send privately': 'Отправить лично',
+  'No matching members': 'Никого не нашли', 'Show earlier messages': 'Показать предыдущие сообщения',
+  'Could not load conversations': 'Не удалось загрузить диалоги',
+  'Could not send. Your draft is saved here.': 'Не удалось отправить. Текст остался в поле ввода.',
+  'Could not load this chat': 'Не удалось загрузить переписку',
+  'Unread messages: {count}': 'Непрочитанных сообщений: {count}',
   // Calls and room activities
   'Open': 'Открыть',
   'Too many actions in a row. Wait {seconds} s': 'Слишком много действий подряд. Подождите {seconds} с',

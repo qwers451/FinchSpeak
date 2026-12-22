@@ -5,6 +5,20 @@ export type Piece = { kind: PieceKind; color: ChessColor };
 
 const FILES = 'abcdefgh';
 
+/** Called only for one new move. Use the old board so a promotion and castle are unambiguous. */
+export function movePaths(fen: string, uci: string) {
+  const from = uci.slice(0, 2);
+  const to = uci.slice(2, 4);
+  const piece = piecesOf(fen)[from];
+  if (!piece || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) return [];
+  const moves = [{ from, to }];
+  if (piece.kind === 'k' && from[0] === 'e' && (to[0] === 'g' || to[0] === 'c')) {
+    const short = to[0] === 'g';
+    moves.push({ from: (short ? 'h' : 'a') + from[1], to: (short ? 'f' : 'd') + from[1] });
+  }
+  return moves;
+}
+
 /** The pieces of a FEN position by square name ("e4"). */
 export function piecesOf(fen: string): Record<string, Piece> {
   const pieces: Record<string, Piece> = {};

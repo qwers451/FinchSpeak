@@ -1,3 +1,4 @@
+import { openDirect } from '../../stores/directStore';
 import { currentUser } from '../../stores/authStore';
 import { knownUsers, localPeerId, onlineUsers, serverFeatures } from '../../stores/sessionStore';
 import { activeVoiceChannel, allVoiceParticipants, isMuted, isDeafened, toggleMute, toggleDeafen } from '../../stores/voiceStore';
@@ -27,6 +28,8 @@ export function openParticipantMenu(anchor: PopoverAnchor, userId: string, parti
     { kind: 'item', label: t(isDeafened() ? 'Undeafen' : 'Deafen'), icon: 'phones', onSelect: () => void toggleDeafen() },
   ] : [
     { kind: 'header', label: name },
+    ...(serverFeatures().includes('direct_messages') && userId !== currentUser()?.id
+      ? [{ kind: 'item' as const, label: t('Write privately'), icon: 'send' as const, onSelect: () => openDirect(userId) }] : []),
     { kind: 'slider', label: t('Volume'), min: 0, max: 2, step: 0.05, get value() { return volumeFor(userId); },
       get disabled() { return isLocallyMuted(userId); }, format: (value) => `${Math.round(value * 100)}%`,
       onChange: (value) => void setVolume(userId, voice()?.peer_id, value) },

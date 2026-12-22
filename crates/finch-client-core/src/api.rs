@@ -780,6 +780,31 @@ impl ApiClient {
         parse_json(self.send(req).await?).await
     }
 
+    pub async fn direct_inbox(&self) -> Result<Vec<finch_protocol::models::DirectThread>, ClientError> {
+        let req = self.authorized(self.http.get(self.url("/api/direct")));
+        parse_json(self.send(req).await?).await
+    }
+
+    pub async fn direct_history(&self, peer: Uuid, before: Option<i64>) -> Result<Vec<finch_protocol::models::DirectMessage>, ClientError> {
+        let mut req = self.authorized(self.http.get(self.url(&format!("/api/direct/{peer}"))));
+        if let Some(cursor) = before {
+            req = req.query(&[("before", cursor)]);
+        }
+        parse_json(self.send(req).await?).await
+    }
+
+    pub async fn direct_send(&self, peer: Uuid, body: &str, nonce: Uuid) -> Result<finch_protocol::models::DirectMessage, ClientError> {
+        let req = self.authorized(self.http.post(self.url(&format!("/api/direct/{peer}"))))
+            .json(&serde_json::json!({ "body": body, "nonce": nonce }));
+        parse_json(self.send(req).await?).await
+    }
+
+    pub async fn direct_read(&self, peer: Uuid, id: i64) -> Result<(), ClientError> {
+        let req = self.authorized(self.http.post(self.url(&format!("/api/direct/{peer}/read/{id}"))));
+        check_status(self.send(req).await?).await?;
+        Ok(())
+    }
+
     pub async fn member_activity(&self, period: &str) -> Result<Vec<MemberActivitySummary>, ClientError> {
         let req = self.authorized(self.http.get(self.url("/api/activity"))).query(&[("period", period)]);
         parse_json(self.send(req).await?).await

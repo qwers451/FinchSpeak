@@ -73,7 +73,7 @@ pub async fn server_state(
     let mut features = vec!["activity".into(), "screen-peer".into(), "peer-moderation".into()];
     if sessions.music.get().is_some_and(|music| music.config.enabled) { features.push("music".into()); }
     if sessions.soundboard.get().is_none_or(|soundboard| soundboard.enabled) { features.push("soundboard".into()); }
-    features.extend(["voice-messages", "flock", "health", "long_chat_messages", "member_activity", "game_stats", "winter_tree", "ring", "room-activities"].map(String::from));
+    features.extend(["voice-messages", "flock", "health", "long_chat_messages", "member_activity", "game_stats", "winter_tree", "ring", "room-activities", "direct_messages"].map(String::from));
     Ok(ServerState { channels, online_users, offline_users, voice_states, unread, features, activities: sessions.activities() })
 }
 

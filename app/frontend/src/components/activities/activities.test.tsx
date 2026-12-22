@@ -10,7 +10,7 @@ import { setActiveVoiceChannel } from '../../stores/voiceStore';
 import { toasts } from '../../ui/toastStore';
 import type { RoomActivityState } from '../../types';
 import { ActivityWindow } from './ActivityWindow';
-import { moveRows, piecesOf, squaresFor, targetsOf } from './chessBoard';
+import { movePaths, moveRows, piecesOf, squaresFor, targetsOf } from './chessBoard';
 import { restingAngle } from './WheelView';
 
 const room = { id: 'v-1', short_id: 1, name: 'Room', channel_type: 'voice' as const, position: 0, bitrate_kbps: 64 };
@@ -56,6 +56,44 @@ it('reads a position and the moves of a piece', () => {
 it('starts the game that was picked', () => {
   document.querySelector<HTMLButtonElement>('.activity-choice')!.click();
   expect(api.roomActivity).toHaveBeenCalledWith({ kind: 'start', activity: 'chess' });
+});
+
+it('plans both pieces on castling and one on promotion', () => {
+  expect(movePaths('8/8/8/8/8/8/8/4K2R', 'e1g1')).toEqual([{ from: 'e1', to: 'g1' }, { from: 'h1', to: 'f1' }]);
+  expect(movePaths('8/1P6/8/8/8/8/8/8', 'b7b8q')).toEqual([{ from: 'b7', to: 'b8' }]);
+});
+
+it('uses original vector pieces and saves a personal board color', () => {
+  localStorage.removeItem('finchspeak.chess.board');
+  show(activity('chess'));
+  expect(square('f3').querySelector('svg.chess-piece')).toBeTruthy();
+  expect(document.querySelector('.chess')?.getAttribute('data-board')).toBe('Meadow');
+  document.querySelector<HTMLButtonElement>('button[data-board="Lagoon"]')!.click();
+  expect(document.querySelector('.chess')?.getAttribute('data-board')).toBe('Lagoon');
+  expect(localStorage.getItem('finchspeak.chess.board')).toBe('Lagoon');
+  localStorage.removeItem('finchspeak.chess.board');
+});
+
+it('animates a server-confirmed move, never the initial position', async () => {
+  const animate = vi.fn();
+  const prior = Object.getOwnPropertyDescriptor(Element.prototype, 'animate');
+  Object.defineProperty(Element.prototype, 'animate', { configurable: true, value: animate });
+  try {
+    const state = activity('chess')!;
+    show(state);
+    await Promise.resolve();
+    expect(animate).not.toHaveBeenCalled();
+    if (state.activity.kind !== 'chess') throw new Error('Missing fixture');
+    const next = { ...state.activity, last: 'f3e5', moves: [...state.activity.moves, 'Nxe5'],
+      fen: state.activity.fen.replace('/4p3/', '/4N3/').replace('/5N2/', '/8/') };
+    show({ ...state, activity: next });
+    await Promise.resolve();
+    expect(animate.mock.instances).toContain(square('e5').querySelector('svg'));
+    expect(document.querySelector('.chess-capture svg.black')).toBeTruthy();
+  } finally {
+    if (prior) Object.defineProperty(Element.prototype, 'animate', prior);
+    else Reflect.deleteProperty(Element.prototype, 'animate');
+  }
 });
 
 it('moves a piece by two clicks and only to legal squares', () => {

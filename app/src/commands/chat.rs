@@ -216,6 +216,40 @@ pub async fn decorate_tree(style: String, state: State<'_, AppState>) -> Result<
     api_client(&state).await?.decorate_tree(&style).await.map_err(|error| error.to_string())
 }
 
+async fn direct_api(state: &AppState, owner: &str, generation: u64) -> Result<ApiClient, String> {
+    let (session, api) = ProfileOwner::capture(state).await?;
+    if session.generation != generation || session.id != owner {
+        return Err("Session changed".into());
+    }
+    Ok(api)
+}
+
+#[tauri::command]
+pub async fn direct_inbox(state: State<'_, AppState>, owner: String, generation: u64)
+    -> Result<Vec<finch_protocol::models::DirectThread>, String>
+{
+    direct_api(&state, &owner, generation).await?.direct_inbox().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn direct_history(state: State<'_, AppState>, owner: String, generation: u64, peer: Uuid, before: Option<i64>)
+    -> Result<Vec<finch_protocol::models::DirectMessage>, String>
+{
+    direct_api(&state, &owner, generation).await?.direct_history(peer, before).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn direct_send(state: State<'_, AppState>, owner: String, generation: u64, peer: Uuid, body: String, nonce: Uuid)
+    -> Result<finch_protocol::models::DirectMessage, String>
+{
+    direct_api(&state, &owner, generation).await?.direct_send(peer, &body, nonce).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn direct_read(state: State<'_, AppState>, owner: String, generation: u64, peer: Uuid, id: i64) -> Result<(), String> {
+    direct_api(&state, &owner, generation).await?.direct_read(peer, id).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn member_activity(period: String, state: State<'_, AppState>) -> Result<Vec<MemberActivitySummary>, String> {
     api_client(&state).await?.member_activity(&period).await.map_err(|error| error.to_string())

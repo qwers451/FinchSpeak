@@ -1,3 +1,4 @@
+import { DirectEntry } from './DirectMessages';
 import { WinterEntry } from './WinterEntry';
 import { createSignal, For, Show } from 'solid-js';
 import { moveVoice, setAdminOpen } from '../stores/adminStore';
@@ -172,6 +173,7 @@ export function Sidebar(props: { onOpenTree?: () => void }) {
       </div>
 
       <nav class="nav">
+        <DirectEntry />
           <Show when={props.onOpenTree}>{(open) => <WinterEntry open={open()} />}</Show>
         <div class="cat">
       <button type="button" class="cat-toggle" aria-expanded={!collapsed().text} onClick={() => toggleCategory('text')}>

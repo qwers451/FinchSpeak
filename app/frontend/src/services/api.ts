@@ -30,7 +30,29 @@ async function browserTree(style?: string): Promise<WinterTreeState> {
 let voiceAttempt = Date.now() * 1000;
 const roomOperation = () => ({ expectedSession: nativeSessionGeneration(), attempt: ++voiceAttempt });
 
+export interface DirectThread { peer_id: string; last_id: number; unread: number }
+export interface DirectMessage { id: number; sender_id: string; recipient_id: string; body: string; created_at: number }
+
+async function direct<T>(owner: string, command: string, args: Record<string, unknown>, path: string, data?: object): Promise<T> {
+  if (isTauri()) return invoke<T>(command, { owner, generation: nativeSessionGeneration(), ...args });
+  if (!browserToken || owner !== browserUser?.id) throw new Error('Session changed');
+  const res = await fetch(`${browserServerUrl}/api/direct${path}`, {
+    method: data ? 'POST' : 'GET', cache: 'no-store',
+    headers: { Authorization: `Bearer ${browserToken}`, 'Content-Type': 'application/json' },
+    body: data && JSON.stringify(data),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.status === 204 ? undefined as T : res.json();
+}
+
 export const api = {
+  directInbox: (owner: string) => direct<DirectThread[]>(owner, 'direct_inbox', {}, ''),
+  directHistory: (owner: string, peer: string, before?: number) =>
+    direct<DirectMessage[]>(owner, 'direct_history', { peer, before }, '/' + encodeURIComponent(peer) + (before ? '?before=' + before : '')),
+  directSend: (owner: string, peer: string, body: string, nonce: string) =>
+    direct<DirectMessage>(owner, 'direct_send', { peer, body, nonce }, '/' + encodeURIComponent(peer), { body, nonce }),
+  directRead: (owner: string, peer: string, id: number) =>
+    direct<void>(owner, 'direct_read', { peer, id }, '/' + encodeURIComponent(peer) + '/read/' + id, {}),
   winterTree: (): Promise<WinterTreeState> => isTauri() ? invoke('winter_tree') : browserTree(),
   decorateTree: (style: string): Promise<WinterTreeState> => isTauri() ? invoke('decorate_tree', { style }) : browserTree(style),
   setActivitySharing: async (sessionGeneration: number, peerId: number, enabled: boolean, revision: number, trackGames = false): Promise<void> => {
@@ -128,7 +150,7 @@ export const api = {
     const response = await fetch(`${browserServerUrl}/api/state`, { headers: { Authorization: `Bearer ${browserToken}` } });
     if (!response.ok) return null;
     const state: { features?: string[] } = await response.json();
-    return (state.features ?? []).filter((name) => ['member_activity', 'game_stats', 'long_chat_messages', 'winter_tree'].includes(name));
+    return (state.features ?? []).filter((name) => ['member_activity', 'game_stats', 'long_chat_messages', 'winter_tree', 'direct_messages'].includes(name));
   },
 
   memberActivity: async (period: ActivityPeriod): Promise<MemberActivitySummary[]> => {

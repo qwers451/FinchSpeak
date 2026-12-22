@@ -1,14 +1,20 @@
-import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { t } from '../../i18n';
 import { currentUser } from '../../stores/authStore';
 import { personName } from '../../stores/ringStore';
 import { sendActivity } from '../../stores/roomActivityStore';
 import type { ChessColor, ChessEnd, ChessState } from '../../types';
 import { Avatar, Button } from '../../ui';
-import { isDark, moveRows, piecesOf, squaresFor, targetsOf, type PieceKind } from './chessBoard';
+import { ChessPiece } from './ChessPiece';
+import { isDark, movePaths, moveRows, piecesOf, squaresFor, targetsOf, type Piece, type PieceKind } from './chessBoard';
 
-// U+FE0E keeps the pawn a text glyph; without it Windows may draw an emoji.
-const GLYPHS: Record<PieceKind, string> = { k: '♚\uFE0E', q: '♛\uFE0E', r: '♜\uFE0E', b: '♝\uFE0E', n: '♞\uFE0E', p: '♟\uFE0E' };
+const BOARDS = ['Meadow', 'Walnut', 'Lagoon', 'Dusk'] as const;
+type Board = typeof BOARDS[number];
+const BOARD_KEY = 'finchspeak.chess.board';
+function savedBoard(): Board {
+  try { return BOARDS.find(name => name === localStorage.getItem(BOARD_KEY)) ?? 'Meadow'; }
+  catch { return 'Meadow'; }
+}
 const PIECE_NAMES: Record<PieceKind, string> = { k: 'king', q: 'queen', r: 'rook', b: 'bishop', n: 'knight', p: 'pawn' };
 const ENDS: Record<ChessEnd, string> = {
   checkmate: 'Checkmate', resignation: 'Resignation', stalemate: 'Stalemate', repetition: 'Position repeated three times',
@@ -20,6 +26,15 @@ export function ChessView(props: { state: ChessState }) {
   const [selected, setSelected] = createSignal<string | null>(null);
   const [promoting, setPromoting] = createSignal<{ from: string; to: string } | null>(null);
   const [flipped, setFlipped] = createSignal(false);
+  const [theme, setTheme] = createSignal(savedBoard());
+  const chooseTheme = (name: Board) => {
+    setTheme(name);
+    try { localStorage.setItem(BOARD_KEY, name); } catch { /* Current board still works. */ }
+  };
+  const [captured, setCaptured] = createSignal<{ square: string; piece: Piece }>();
+  let fade: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(fade));
+  let board!: HTMLDivElement;
   let sheet: HTMLOListElement | undefined;
 
   const me = () => currentUser()?.id;
@@ -34,7 +49,38 @@ export function ChessView(props: { state: ChessState }) {
   const checked = () => (props.state.check ? Object.entries(pieces()).find(([, piece]) => piece.kind === 'k' && piece.color === props.state.turn)?.[0] : undefined);
 
   // A new position: whatever I had picked up is stale.
-  createEffect(on(() => props.state.fen, () => {
+  createEffect(on(() => [props.state.fen, props.state.moves.length] as const, ([fen, count], previous) => {
+    if (previous?.[0] === fen) return;
+    clearTimeout(fade);
+    setCaptured(undefined);
+    if (previous && count === previous[1] + 1 && props.state.last
+      && document.documentElement.dataset.reduceMotion !== 'true'
+      && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      const paths = movePaths(previous[0], props.state.last);
+      // The captured pawn in en passant is beside the moving pawn, not on the destination.
+      const before = piecesOf(previous[0]);
+      const lost = Object.keys(before).find(square => before[square].color !== before[paths[0]?.from]?.color
+        && pieces()[square]?.color !== before[square].color);
+      if (paths.length && lost) {
+        setCaptured({ square: lost, piece: before[lost] });
+        fade = setTimeout(() => setCaptured(undefined), 190);
+      }
+      queueMicrotask(() => {
+        if (!board?.isConnected || props.state.fen !== fen) return;
+        for (const { from, to } of paths) {
+          const start = board.querySelector<HTMLElement>(`[data-square="${from}"]`);
+          const end = board.querySelector<HTMLElement>(`[data-square="${to}"]`);
+          const piece = end?.querySelector('svg');
+          if (!start || !end || !piece?.animate) continue;
+          const x = start.offsetLeft - end.offsetLeft;
+          const y = start.offsetTop - end.offsetTop;
+          piece.getAnimations?.().forEach(animation => animation.cancel());
+          piece.animate([{ transform: `translate(${x}px,${y}px)` }, { transform: 'translate(0,0)' }],
+            { duration: 195, easing: 'cubic-bezier(.2,.7,.2,1)' });
+          end.animate([{ zIndex: '3' }, { zIndex: '3' }], { duration: 195 });
+        }
+      });
+    }
     setSelected(null);
     setPromoting(null);
     queueMicrotask(() => { if (sheet) sheet.scrollTop = sheet.scrollHeight; });
@@ -90,9 +136,9 @@ export function ChessView(props: { state: ChessState }) {
   };
 
   return (
-    <div class="chess">
+    <div class="chess" data-board={theme()}>
       <div class="chess-board-wrap">
-        <div class="chess-board" role="group" aria-label={t('Chess board')}>
+        <div ref={board} class="chess-board" role="group" aria-label={t('Chess board')}>
           <For each={squares()}>{(square, index) => {
             const piece = () => pieces()[square];
             return (
@@ -110,22 +156,36 @@ export function ChessView(props: { state: ChessState }) {
               >
                 <Show when={index() % 8 === 0}><span class="chess-coord coord-rank" aria-hidden="true">{square[1]}</span></Show>
                 <Show when={index() >= 56}><span class="chess-coord coord-file" aria-hidden="true">{square[0]}</span></Show>
-                <Show when={piece()}>{(shown) => <span class={`chess-piece ${shown().color}`} aria-hidden="true">{GLYPHS[shown().kind]}</span>}</Show>
+                <Show when={piece()}>{(shown) => <ChessPiece color={shown().color} kind={shown().kind} />}</Show>
               </button>
             );
           }}</For>
+          <Show when={captured()} keyed>{taken => {
+            const position = () => squares().indexOf(taken.square);
+            return <span class="chess-capture" aria-hidden="true"
+              style={{ left: (position() % 8) * 12.5 + '%', top: Math.floor(position() / 8) * 12.5 + '%' }}>
+              <ChessPiece {...taken.piece} />
+            </span>;
+          }}</Show>
         </div>
         <Show when={promoting()}>{(move) => (
           <div class="chess-promotion" role="group" aria-label={t('Promote the pawn to')}>
             <For each={PROMOTIONS}>{(kind) => (
               <button type="button" class="chess-square" aria-label={t(`${mySide()} ${PIECE_NAMES[kind]}`)} onClick={() => play(`${move().from}${move().to}${kind}`)}>
-                <span class={`chess-piece ${mySide()}`} aria-hidden="true">{GLYPHS[kind]}</span>
+                <ChessPiece color={mySide() ?? 'white'} kind={kind} />
               </button>
             )}</For>
           </div>
         )}</Show>
       </div>
       <div class="chess-info">
+        <div class="chess-themes" role="group" aria-label={t('Board color')}>
+          <span class="grow fs12 t3">{t('Board color')}</span>
+          <For each={BOARDS}>{name => (
+            <button type="button" data-board={name} aria-label={t(name)} title={t(name)}
+              aria-pressed={theme() === name} onClick={() => chooseTheme(name)} />
+          )}</For>
+        </div>
         <Seat color={bottom() === 'white' ? 'black' : 'white'} />
         <div class="chess-status" role="status">
           <strong>{status()}</strong>
