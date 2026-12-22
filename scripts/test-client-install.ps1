@@ -36,7 +36,7 @@ function Smoke([string]$dataDir=$profile) {
  $savedPath=$env:PATH;$savedProfile=$env:FINCHSPEAK_PROFILE_DIR;$savedWebview=$env:WEBVIEW2_USER_DATA_FOLDER
  $p=$null
  try {
-  $env:PATH="$env:SystemRoot\System32";$env:FINCHSPEAK_PROFILE_DIR=$profile;$env:WEBVIEW2_USER_DATA_FOLDER=Join-Path $profile 'webview'
+  $env:PATH="$env:SystemRoot\System32";$env:FINCHSPEAK_PROFILE_DIR=$dataDir;$env:WEBVIEW2_USER_DATA_FOLDER=Join-Path $dataDir 'webview'
   $p=Start-Process "$install/finch-app.exe" -WorkingDirectory $work -WindowStyle Hidden -PassThru
   Start-Sleep -Seconds 6
   if($p.HasExited){throw "Installed client exited $($p.ExitCode)"}
@@ -110,6 +110,6 @@ try {
  Uninstall
  if(Test-Path "$install/finch-app.exe"){throw 'Uninstall left application binary'}
  if(!(Test-Path $marker)){throw 'Uninstall removed isolated profile data'}
- [pscustomobject]@{fresh_install='PASS';previous_version=$PreviousVersion;upgrade='PASS';native_runtime='PASS';installed_exe_sha256=$freshHash;installed_dll_sha256=$freshDllHash;isolated_marker_preserved='PASS';profile_storage=$profileStorage;uninstall='PASS';auto_update_ui='NOT RUN: direct installer test'} | ConvertTo-Json | Set-Content "$work/report.json" -Encoding utf8
+ [pscustomobject]@{fresh_install='PASS';previous_version=$PreviousVersion;upgrade='PASS';shortcuts='PASS';native_runtime='PASS';installed_exe_sha256=$freshHash;installed_dll_sha256=$freshDllHash;isolated_marker_preserved='PASS';profile_storage=$profileStorage;uninstall='PASS';auto_update_ui='NOT RUN: direct installer test'} | ConvertTo-Json | Set-Content "$work/report.json" -Encoding utf8
  Write-Output "PASS fresh installation,$PreviousVersion upgrade,installed runtime,resource hashes,data marker preservation,uninstall"
 }finally{Uninstall}

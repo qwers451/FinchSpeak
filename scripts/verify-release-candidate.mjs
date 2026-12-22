@@ -82,11 +82,11 @@ export async function verifyWindows(directory, { version, repository, sourceSha,
     'latest.json does not point to this repository and release installer');
   const signature = (await readFile(join(publicDir, installer + '.sig'), 'utf8')).trim();
   assert(signature && entry.signature === signature, 'latest.json signature differs from the verified installer signature');
-  for (const previous of ['1.4.1', '1.8.4']) {
+  for (const previous of ['1.4.1', '1.8.4', '1.9.0']) {
     const report = await readJson(join(directory, 'qa', 'upgrade-from-' + previous + '.json'));
     assert.equal(report.previous_version, previous, 'Mislabeled installer upgrade report');
     assert.equal(report.profile_storage, 'FILES_ONLY', 'Missing isolated profile file check');
-    for (const result of ['fresh_install', 'upgrade', 'native_runtime', 'isolated_marker_preserved', 'uninstall']) {
+    for (const result of ['fresh_install', 'upgrade', 'shortcuts', 'native_runtime', 'isolated_marker_preserved', 'uninstall']) {
       assert.equal(report[result], 'PASS', 'Installer upgrade from ' + previous + ' did not pass ' + result);
     }
   }
