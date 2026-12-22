@@ -330,6 +330,8 @@ it('a 60 FPS share that the computer cannot keep up with falls back to 30 and sa
   sessionHandlers['screen-share-fps-fallback']({ generation: 10, fps: 30 });
   expect(sharingInfo()?.fps).toBe(30);
   expect(toasts().some((toast) => toast.title === t('Switched to 30 FPS'))).toBe(true);
+  sessionHandlers['screen-share-fps-fallback']({ generation: 10, fps: 60 });
+  expect(sharingInfo()?.fps).toBe(60);
 });
 
 it('the live statistics of our share are kept, and stopping the share clears them', async () => {

@@ -183,8 +183,9 @@ const markSharing = (peerId: number, sharing: boolean) =>
 
 function showFpsFallback(fps: number) {
   const info = sharingInfo();
-  if (fps !== 30 || info?.fps !== 60) return;
+  if (!info || (fps !== 30 && fps !== 60) || info.fps === fps) return;
   setSharingInfo({ ...info, fps });
+  if (fps === 60) return;
   pushToast({ kind: 'warn', title: t('Switched to 30 FPS'), text: t('This computer cannot encode 60 frames per second in time.') });
 }
 

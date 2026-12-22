@@ -204,7 +204,11 @@ async fn main() -> anyhow::Result<()> {
     let mut starts = 0;
     let mut keys = 0;
     let mut received = rx.stats().udp_rx.bytes;
-    let deadline = start + Duration::from_secs(32);
+    // A longer run exercises multiple quality recovery windows.
+    let seconds = std::env::var("PROBE_SECONDS").ok()
+        .map(|s| s.parse::<u64>()).transpose()?.unwrap_or(32);
+    anyhow::ensure!((5..=180).contains(&seconds));
+    let deadline = start + Duration::from_secs(seconds);
     while Instant::now() < deadline {
         let now = Instant::now();
         if window.elapsed().as_secs() >= 2 {

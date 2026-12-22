@@ -208,6 +208,21 @@ fn viewer_asks_at_most_once_per_second() {
 }
 
 #[test]
+fn stalled_first_idr_reports_congestion_before_the_normal_retry() {
+    let mut v = ScreenViewer::new();
+    let t = Instant::now();
+    assert!(v.take_keyframe_request(t));
+    v.on_delta_fragment(&delta_header(11), payload(), t);
+    let late = t + Duration::from_millis(550);
+    v.tick(late);
+    assert!(v.take_keyframe_request(late));
+    assert!(v.has_network_gap());
+    assert!(!v.take_keyframe_request(t + Duration::from_millis(999)));
+    assert!(v.take_keyframe_request(t + Duration::from_millis(1100)));
+    assert_eq!(v.on_keyframe(&key_header(10), payload(), t + Duration::from_millis(1110)).len(), 2);
+}
+
+#[test]
 fn viewer_notices_a_missing_frame_and_waits_for_a_new_keyframe() {
     let mut v = ScreenViewer::new();
     let t0 = Instant::now();

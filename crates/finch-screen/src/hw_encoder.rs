@@ -96,6 +96,14 @@ pub enum EncodeOutcome {
 /// What a screen share needs from a video encoder. [`H264VideoEncoder`] implements it; tests can
 /// substitute their own.
 pub trait FrameEncoder: Send {
+    /// Align the previous session for a quick return if a rate increase fails.
+    fn prepare_rollback(self: Box<Self>) -> Option<std::sync::mpsc::Receiver<Box<dyn FrameEncoder>>> {
+        None
+    }
+    /// Slow hardware backends may prepare a replacement while this encoder runs.
+    fn prepare_upgrade(&self, _config: VideoEncoderConfig) -> Option<std::sync::mpsc::Receiver<Box<dyn FrameEncoder>>> {
+        None
+    }
     /// Encodes one BGRA picture of [`width`](Self::width) x [`height`](Self::height).
     fn encode_bgra(&mut self, bgra: &[u8]) -> Result<EncodeOutcome, H264EncoderError>;
     /// Shared ownership avoids copying an entire BGRA image for a pipe worker.
