@@ -134,8 +134,10 @@ const LIVE_KEYFRAME_DEADLINE: Duration = Duration::from_millis(950);
 /// What became of a key frame sent with [`send_live_keyframe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveKeyframe {
-    /// The server has it, or answered that nobody needs it.
+    /// The server has it.
     Done,
+    /// The server answered that nobody watches this share.
+    Refused,
     /// Withdrawn because `obsolete` changed.
     Superseded,
     /// Not delivered in time, or the connection failed.
@@ -160,18 +162,22 @@ pub async fn send_live_keyframe(
         let stopped = |e: &quinn::WriteError| matches!(e, quinn::WriteError::Stopped(_));
         for part in [bytes::Bytes::copy_from_slice(&header.to_bytes()), data] {
             if let Err(e) = stream.write_chunk(part).await {
-                return if stopped(&e) { LiveKeyframe::Done } else { LiveKeyframe::Lost };
+                return if stopped(&e) { LiveKeyframe::Refused } else { LiveKeyframe::Lost };
             }
         }
         let _ = stream.finish();
         // Resolves once everything is acknowledged, or the server stops the stream.
-        if stream.stopped().await.is_ok() { LiveKeyframe::Done } else { LiveKeyframe::Lost }
+        match stream.stopped().await {
+            Ok(None) => LiveKeyframe::Done,
+            Ok(Some(_)) => LiveKeyframe::Refused,
+            Err(_) => LiveKeyframe::Lost,
+        }
     };
     let outcome = tokio::select! {
         result = tokio::time::timeout_at(deadline, delivery) => result.unwrap_or(LiveKeyframe::Lost),
         Ok(()) = obsolete.changed() => LiveKeyframe::Superseded,
     };
-    if outcome != LiveKeyframe::Done {
+    if !matches!(outcome, LiveKeyframe::Done | LiveKeyframe::Refused) {
         // Dropping the stream would finish it and keep retransmitting.
         let _ = stream.reset(0u32.into());
     }
