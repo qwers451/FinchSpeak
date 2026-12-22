@@ -70,6 +70,8 @@ pub struct JitterBuffer {
     // RFC 3550 Jitter estimation (smoothed, for diagnostics) and the arrival-jitter window
     // that sets the target depth. Ring buffer of in-order samples, preallocated.
     last_transit: Option<(Instant, u32)>,
+    /// Units of the packet time stamps in a millisecond.
+    ticks_per_ms: f64,
     jitter_ms: f64,
     jitter_window: [f64; JITTER_WINDOW],
     jitter_window_next: usize,
@@ -95,7 +97,8 @@ impl JitterBuffer {
 
     /// Create a jitter buffer for screen-share sound: same queue and playout, stereo output.
     pub fn new_stereo() -> Result<Self, crate::opus::AudioOpusError> {
-        Ok(Self::with_decoder(OpusVoiceDecoder::new_stereo()?))
+        // Screen sound counts samples at 48 kHz, voice counts milliseconds.
+        Ok(Self { ticks_per_ms: 48.0, ..Self::with_decoder(OpusVoiceDecoder::new_stereo()?) })
     }
 
     fn with_decoder(decoder: OpusVoiceDecoder) -> Self {
@@ -107,6 +110,7 @@ impl JitterBuffer {
             queue: BTreeMap::new(),
             decoder,
             last_transit: None,
+            ticks_per_ms: 1.0,
             jitter_ms: 0.0,
             jitter_window: [0.0; JITTER_WINDOW],
             jitter_window_next: 0,
@@ -156,10 +160,10 @@ impl JitterBuffer {
         // a packet that missed its playout slot is exactly the lateness the target must absorb.
         if let Some((last_arrival, last_timestamp)) = self.last_transit {
             let arrival_diff_ms = now.duration_since(last_arrival).as_secs_f64() * 1000.0;
-            // MediaHeader timestamps are in milliseconds.
             // Reordered packets have a negative timestamp delta. Keep wrapping at
             // u32 rollover without interpreting a backwards step as years of jitter.
-            let timestamp_diff_ms = header.timestamp.wrapping_sub(last_timestamp) as i32 as f64;
+            let timestamp_diff_ms = header.timestamp.wrapping_sub(last_timestamp) as i32 as f64
+                / self.ticks_per_ms;
 
             let d = (arrival_diff_ms - timestamp_diff_ms).abs();
             self.jitter_ms += (d - self.jitter_ms) / 16.0;
@@ -439,6 +443,27 @@ mod tests {
         push_seq(&mut buffer, 3, false, &payload);
         assert_eq!(buffer.pop_frame(&mut output), PlayoutResult::Concealed); // slot 1
         assert_eq!(buffer.pop_frame(&mut output), PlayoutResult::Normal); // slot 2
+    }
+
+    /// Packets of screen sound every 20 ms, a pause in the middle.
+    fn screen_sound_target(mut buffer: JitterBuffer, step: u32) -> usize {
+        let payload = opus_frame();
+        let (start, mut deepest) = (Instant::now(), 0);
+        for n in 0..100u32 {
+            let pause = if n >= 60 { 3_000 } else { 0 };
+            // The clock of a long share wraps around.
+            let clock = (u32::MAX - 10_000).wrapping_add(n * step);
+            let header = MediaHeader::new_audio(1, 2, n as u16, clock, false, false);
+            buffer.push(&header, payload.clone(), start + std::time::Duration::from_millis(u64::from(n * 20 + pause)));
+            deepest = deepest.max(buffer.target_packets);
+        }
+        deepest
+    }
+
+    #[test]
+    fn steady_screen_sound_keeps_the_smallest_buffer() {
+        assert_eq!(screen_sound_target(JitterBuffer::new_stereo().unwrap(), 960), MIN_BUFFER_PACKETS);
+        assert_eq!(screen_sound_target(JitterBuffer::new().unwrap(), 20), MIN_BUFFER_PACKETS, "voice counts milliseconds");
     }
 
     #[test]
