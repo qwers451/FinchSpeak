@@ -16,6 +16,7 @@ import { prefs } from './stores/settingsStore';
 import { startDesktopSync } from './stores/desktop';
 import { activeVoiceChannel, joinVoice, restoreAudioDevices, restoreVoiceSettings } from './stores/voiceStore';
 import { MembersPanel } from './components/MembersPanel';
+import { WinterSnow } from './components/WinterSnow';
 import { WinterTree } from './components/WinterTree';
 import { MemberActivity } from './components/MemberActivity';
 import { ChatArea } from './components/ChatArea';
@@ -34,6 +35,7 @@ import { SettingsModal } from './components/settings/SettingsModal';
 import { RoomToolWindows } from './components/voice/RoomTools';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { startUpdateChecks } from './stores/updateStore';
+import { UpdateAction } from './components/UpdateAction';
 import { startAutoIdle } from './stores/idleStore';
 import { startGameActivitySync } from './stores/activitySharing';
 import { t } from './i18n';
@@ -109,11 +111,9 @@ export function App() {
     <div class="shell">
       <IconSprite />
       <Show when={prefs().appearance.theme === 'winter' && prefs().appearance.snow && !prefs().appearance.reduceMotion && !isSharing() && !watching() && !myGameRunning()}>
-        <div class="winter-snow" aria-hidden="true">
-          {Array.from({ length: 22 }, (_, i) => <i style={{ left: (i * 37 % 100) + '%', 'animation-delay': -(i * 7 % 17) + 's', 'animation-duration': (12 + i % 8) + 's' }} />)}
-        </div>
+        <WinterSnow />
       </Show>
-      <Titlebar />
+      <Titlebar><UpdateAction /></Titlebar>
       <ConnectionBanner />
       <Show when={eventsReady() && !resuming()} fallback={<Splash />}>
         <Show when={!sessionEnded()} fallback={<SessionEndedScreen />}>

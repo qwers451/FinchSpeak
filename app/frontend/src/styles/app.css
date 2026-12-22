@@ -23,6 +23,14 @@ input, textarea, [contenteditable] { user-select: text; }
 .icon-close { background: none; border: 0; color: var(--text-3); cursor: pointer; padding: 2px; border-radius: 6px; }
 .icon-close:hover { color: var(--text); background: var(--bg-hover); }
 .titlebar .wc button { width: 46px; height: 32px; display: flex; align-items: center; justify-content: center; color: var(--text-2); background: none; border: 0; cursor: pointer; }
+.titlebar .client-update { margin-left: auto; }
+.titlebar .client-update + .wc { margin-left: 0; }
+.client-update button, .client-update > span { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; font: 600 12px/18px var(--font-ui); color: var(--cyan); white-space: nowrap; }
+.client-update button { background: color-mix(in srgb, var(--cyan) 12%, transparent); border: 0; border-radius: 6px; cursor: pointer; }
+.client-update button:hover:not(:disabled) { background: color-mix(in srgb, var(--cyan) 21%, transparent); }
+.client-update button:focus-visible { outline: 2px solid var(--cyan); }
+.client-update button:disabled, .client-update > span { color: var(--text-2); cursor: default; }
+.client-update progress { width: 54px; height: 5px; accent-color: var(--cyan); }
 .titlebar .wc button:hover { background: var(--bg-hover); }
 .titlebar .wc button.close:hover { background: var(--red); color: var(--bg-app); }
 

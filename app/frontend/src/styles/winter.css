@@ -17,6 +17,16 @@ html[data-theme="winter"] {
 .winter-snow { pointer-events:none; position:fixed; inset:0; overflow:hidden; z-index:4; }
 .winter-snow i { position:absolute; top:-8px; width:4px; height:4px; background:#fff; opacity:.42;
   border-radius:50%; animation:finch-snow 14s linear infinite; }
+.winter-snow b { position:absolute; width:3px; height:3px; border-radius:50%; background:#fafcff; }
+.winter-snow b:nth-child(3n) { width:5px; height:5px; background:#c1e3ff; }
+.snow-play :is(.sidebar,.upanel,.mhead,.tree-bar,.vstrip,.composer,.voice-controls) .btn::before,
+.snow-play .btn:is(.winter-entry,.primary)::before {
+  content:""; position:absolute; pointer-events:none; bottom:calc(100% - 2px);
+  inset-inline:min(11px, 16%); height:14px; z-index:1;
+  background:linear-gradient(to top,#9fc6e3 0,#d7f2ff 1.5px,#fbfeff 4px,#fff);
+  clip-path:var(--snow-ridge, polygon(0 100%, 6% 70%, 12% 49%, 20% 37%, 26% 39%, 34% 52%, 42% 47%, 56% 63%, 65% 64%, 74% 55%, 80% 40%, 87% 38%, 94% 62%, 100% 100%));
+}
+.snow-play .btn:nth-child(even) { --snow-ridge:polygon(0 100%,7% 66%,17% 54%,26% 52%,39% 60%,48% 42%,59% 35%,68% 41%,75% 56%,90% 60%,100% 100%); }
 @keyframes finch-snow { to { transform:translate(32px,calc(100vh + 16px)); } }
 @media (prefers-reduced-motion: reduce) { .winter-snow { display:none; } }
 .recap-details { background:linear-gradient(130deg,#142740,#214d60); color:#f1f7ff; border-radius:14px; padding:20px; }

@@ -92,33 +92,80 @@ pub fn offer(current: &str, manifest: &Manifest) -> Option<(UpdateInfo, Platform
     Some((UpdateInfo { version: manifest.version.trim_start_matches('v').to_string(), notes: manifest.notes.clone() }, entry))
 }
 
-/// The installer to start once FinchSpeak has shut down. An installer may close a running app,
-/// so it must not start while the shutdown is still leaving the voice room.
-static PENDING_INSTALLER: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-
-/// Remember the installer that the exit path starts.
-pub fn queue_installer(path: std::path::PathBuf) {
-    if let Ok(mut slot) = PENDING_INSTALLER.lock() {
-        *slot = Some(path);
+/// NSIS restores this HKCU directory when no /D override was supplied.
+/// A portable executable must never silently install over another copy.
+pub fn installed_copy() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let Some(folder) = exe.parent() else { return false };
+        let registered = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\FinchSpeak\FinchSpeak")
+            .and_then(|key| key.get_value::<String, _>(""));
+        registered.is_ok_and(|value| folder.as_os_str().eq_ignore_ascii_case(std::ffi::OsStr::new(&value)))
+            && folder.join("uninstall.exe").is_file()
     }
+    #[cfg(not(windows))]
+    false
 }
 
-/// The queued installer, handed over once.
-pub fn take_installer() -> Option<std::path::PathBuf> {
-    PENDING_INSTALLER.lock().ok().and_then(|mut slot| slot.take())
+fn installer_command(path: &std::path::Path, installed: bool) -> std::process::Command {
+    let mut command = std::process::Command::new(path);
+    if installed {
+        // Update in place, show progress only, then relaunch as the current user.
+        command.args(["/UPDATE", "/P", "/R"]);
+    }
+    command
 }
 
-/// Start the queued installer, at most once across every exit path (normal, hard exit fallback,
-/// or an exit that comes after the cleanup). Returns whether this call started one.
+/// Keep writes and replacement blocked between verification and CreateProcess.
+pub fn checked_file(path: &std::path::Path, signature: &str, key: &str) -> Result<std::fs::File, String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    let file = options.open(path).map_err(|e| format!("Cannot open the update: {e}"))?;
+    let mut data = Vec::new();
+    (&file).take(MAX_INSTALLER_BYTES as u64 + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() > MAX_INSTALLER_BYTES {
+        return Err("The installer is too large".into());
+    }
+    verify(&data, signature, key)?;
+    Ok(file)
+}
+
+struct QueuedInstaller {
+    command: std::process::Command,
+    _guard: std::fs::File,
+}
+
+static PENDING_INSTALLER: std::sync::Mutex<Option<QueuedInstaller>> = std::sync::Mutex::new(None);
+
+pub fn queue_installer(path: &std::path::Path, installed: bool, guard: std::fs::File) -> Result<(), String> {
+    let mut pending = PENDING_INSTALLER.lock().map_err(|_| "Update queue unavailable")?;
+    if pending.is_some() {
+        return Err("An update is already installing".into());
+    }
+    *pending = Some(QueuedInstaller { command: installer_command(path, installed), _guard: guard });
+    Ok(())
+}
+
+/// Only one of the normal exit and the shutdown watchdog may launch setup.
 pub fn start_queued_installer() -> bool {
-    let Some(path) = take_installer() else {
-        return false;
-    };
-    if let Err(e) = std::process::Command::new(&path).spawn() {
+    let Ok(mut pending) = PENDING_INSTALLER.lock() else { return false };
+    let Some(mut installer) = pending.take() else { return false };
+    if let Err(e) = installer.command.spawn() {
         tracing::error!("Could not start the installer: {e}");
+        return false;
     }
     true
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -209,21 +256,38 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod installer_queue_tests {
-    use super::*;
+#[test]
+fn a_verified_update_can_be_queued_only_once() {
+    let file = std::env::current_exe().unwrap();
+    let path = std::path::Path::new("no-such-installer-for-test.exe");
+    queue_installer(path, true, std::fs::File::open(&file).unwrap()).unwrap();
+    assert!(queue_installer(path, true, std::fs::File::open(&file).unwrap()).is_err());
+    assert!(!start_queued_installer());
+    assert!(PENDING_INSTALLER.lock().unwrap().is_none());
+}
 
-    #[test]
-    fn a_queued_installer_is_taken_once() {
-        queue_installer(std::path::PathBuf::from("setup.exe"));
-        assert_eq!(take_installer(), Some(std::path::PathBuf::from("setup.exe")));
-        assert_eq!(take_installer(), None);
-    }
+#[test]
+fn installed_upgrades_use_nsis_update_and_restart_but_portable_is_interactive() {
+    let setup = std::path::Path::new("setup.exe");
+    let args = |installed| installer_command(setup, installed)
+        .get_args().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>();
+    assert_eq!(args(true), ["/UPDATE", "/P", "/R"]);
+    assert!(args(false).is_empty());
+}
 
-    #[test]
-    fn the_queued_installer_starts_once_whichever_exit_path_asks_first() {
-        queue_installer(std::path::PathBuf::from("no-such-installer-for-test.exe"));
-        assert!(start_queued_installer());
-        assert!(!start_queued_installer());
-    }
+#[test]
+fn prepared_installer_is_verified_again_before_launch() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("setup.exe");
+    std::fs::write(&path, include_bytes!("fixtures/payload.bin")).unwrap();
+    let lock = || checked_file(&path, include_str!("fixtures/payload.bin.sig"), include_str!("fixtures/test.pub"));
+    let guard = lock().unwrap();
+    #[cfg(windows)]
+    assert!(std::fs::write(&path, b"changed").is_err());
+    drop(guard);
+    std::fs::write(&path, b"changed").unwrap();
+    assert!(lock().is_err());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
