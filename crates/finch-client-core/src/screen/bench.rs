@@ -74,3 +74,20 @@ fn paced_adaptive_video() {
         }
     }
 }
+
+/// Cost of the work before the encoder at common monitor sizes.
+#[test]
+#[ignore = "manual release measurement"]
+fn scaling_cost() {
+    for (width, height) in [(2560, 1440), (3840, 2160)] {
+        let data: Vec<u8> = (0..width * height * 4).map(|i: u32| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let frame = RawFrame::new(width, height, PixelFormat::Bgra, Bytes::from(data));
+        let mut times: Vec<_> = (0..40).map(|_| {
+            let at = Instant::now();
+            assert_eq!(fit_to_bgra(&frame, 1920, 1080).len(), 1920 * 1080 * 4);
+            at.elapsed()
+        }).collect();
+        times.sort();
+        println!("scale {width}x{height} to 1080p: median {:.1} ms, p95 {:.1} ms", times[20].as_secs_f64() * 1e3, times[38].as_secs_f64() * 1e3);
+    }
+}

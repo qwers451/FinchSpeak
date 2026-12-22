@@ -647,18 +647,32 @@ fn fit_to_bgra(frame: &RawFrame, w: u32, h: u32) -> Cow<'_, [u8]> {
     }
     let x_map: Vec<_> = (0..w).map(|x| sample_pair(x, src_w, w)).collect();
     let pixels = bgra.as_chunks::<4>().0;
-    let mut out = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        let (y0, y1, wy) = sample_pair(y, src_h, h);
-        let top = &pixels[y0 * src_w..][..src_w];
-        let bottom = &pixels[y1 * src_w..][..src_w];
-        for &(x0, x1, wx) in &x_map {
-            let sample = |row: &[[u8; 4]]| {
-                blend_bgra(u32::from_le_bytes(row[x0]), u32::from_le_bytes(row[x1]), wx)
-            };
-            out.extend_from_slice(&blend_bgra(sample(top), sample(bottom), wy).to_le_bytes());
+    let mut out = vec![0; w * h * 4];
+    // A 1440p or 4K monitor is scaled for every frame, so share the rows between threads.
+    let bands = (w * h / (256 * 1024)).clamp(1, 4);
+    let rows = h.div_ceil(bands);
+    let scale = |first: usize, band: &mut [u8]| {
+        for (row, line) in band.chunks_exact_mut(w * 4).enumerate() {
+            let (y0, y1, wy) = sample_pair(first + row, src_h, h);
+            let top = &pixels[y0 * src_w..][..src_w];
+            let bottom = &pixels[y1 * src_w..][..src_w];
+            for (&(x0, x1, wx), px) in x_map.iter().zip(line.as_chunks_mut::<4>().0) {
+                let sample = |row: &[[u8; 4]]| {
+                    blend_bgra(u32::from_le_bytes(row[x0]), u32::from_le_bytes(row[x1]), wx)
+                };
+                *px = blend_bgra(sample(top), sample(bottom), wy).to_le_bytes();
+            }
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        let mut parts = out.chunks_mut(rows * w * 4).enumerate();
+        let own = parts.next();
+        for (i, band) in parts {
+            let scale = &scale;
+            scope.spawn(move || scale(i * rows, band));
+        }
+        if let Some((_, band)) = own { scale(0, band); }
+    });
     Cow::Owned(out)
 }
 

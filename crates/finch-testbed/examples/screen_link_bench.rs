@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use std::sync::Mutex;
+
 use bytes::Bytes;
 use finch_client_core::screen::{FrameSource, ScreenSharer, ScreenViewer, ShareConfig, ShareHooks};
 use finch_client_core::session::SessionEvent;
@@ -175,6 +177,9 @@ async fn main() -> anyhow::Result<()> {
     let (peer, user) = (a.session.session_peer_id, a.session.user_id);
     let (tx, rx) = (a.session.connection.clone(), b.session.connection.clone());
     a.send(ClientMessage::StartScreenShare { epoch: 1, codec: VideoCodec::H264, width: WIDTH, height: HEIGHT, fps }).await?;
+    // Moments at which the sent picture changed size or target.
+    let changes = Arc::new(Mutex::new((Instant::now(), 0u32, 0u32)));
+    let seen = changes.clone();
     let sharer = Arc::new(ScreenSharer::start_with_hooks(
         tx.clone(), tokio::runtime::Handle::current(), voice, peer,
         ShareConfig {
@@ -184,10 +189,18 @@ async fn main() -> anyhow::Result<()> {
         Box::new(source),
         ShareHooks {
             epoch: 1,
-            on_stats: Some(Box::new(|s| println!(
-                "TX {}x{} sent={:.1} skip={} drop={} ms={:.1} kbps={} target={}",
-                s.width, s.height, s.sent_fps, s.skipped_frames, s.dropped_frames, s.encode_ms,
-                s.bitrate_kbps, s.target_bitrate_kbps))),
+            on_stats: Some(Box::new(move |s| {
+                println!(
+                    "TX {}x{} sent={:.1} skip={} drop={} ms={:.1} kbps={} target={}",
+                    s.width, s.height, s.sent_fps, s.skipped_frames, s.dropped_frames, s.encode_ms,
+                    s.bitrate_kbps, s.target_bitrate_kbps);
+                if let Ok(mut last) = seen.lock()
+                    && (s.height, s.target_bitrate_kbps) != (last.1, last.2)
+                {
+                    println!("CHANGE t={:.0} {}p target={}", last.0.elapsed().as_secs_f64(), s.height, s.target_bitrate_kbps);
+                    (last.1, last.2) = (s.height, s.target_bitrate_kbps);
+                }
+            })),
             ..Default::default()
         },
         |why| eprintln!("stopped: {why}"),
@@ -216,6 +229,8 @@ async fn main() -> anyhow::Result<()> {
     let mut viewer = ScreenViewer::new();
     viewer.expect_epoch(epoch);
     let (start, mut window, mut last) = (Instant::now(), Instant::now(), Instant::now());
+    let mut first = None;
+    let mut gaps_over = [0u32; 3];
     let (mut gap, mut rates, mut gaps, mut requests) = (Duration::ZERO, Vec::new(), Vec::new(), 0);
     while start.elapsed() < Duration::from_secs(seconds) {
         let now = Instant::now();
@@ -250,10 +265,20 @@ async fn main() -> anyhow::Result<()> {
             _ => continue,
         };
         if !frames.is_empty() {
-            gap = gap.max(last.elapsed());
+            let pause = last.elapsed();
+            if first.is_none() {
+                first = Some(start.elapsed());
+            } else {
+                for (count, limit) in gaps_over.iter_mut().zip([100, 250, 500]) {
+                    *count += u32::from(pause >= Duration::from_millis(limit));
+                }
+            }
+            gap = gap.max(pause);
             last = Instant::now();
         }
     }
+    // A pause that lasts to the end has no next frame to reveal it.
+    gaps.push(gap.max(last.elapsed()));
     // The first window includes the subscription and the encoder start.
     let mut settled = rates.split_off(1.min(rates.len()));
     settled.sort_by(f64::total_cmp);
@@ -261,6 +286,8 @@ async fn main() -> anyhow::Result<()> {
     println!("SUMMARY median={:.1} min={:.1} max_gap={}ms requests={requests}",
         settled[settled.len() / 2], settled[0],
         gaps.iter().skip(1).max().map_or(0, Duration::as_millis));
+    println!("SUMMARY first_frame={}ms pauses>=100/250/500ms={}/{}/{}",
+        first.map_or("never".into(), |at| at.as_millis().to_string()), gaps_over[0], gaps_over[1], gaps_over[2]);
     // Threads of the share block on exit; the process is done with them.
     std::process::exit(0);
 }
