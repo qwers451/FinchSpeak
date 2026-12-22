@@ -508,6 +508,7 @@ export interface MusicEvents {
 export type ActivityPeriod = '7' | '30' | 'all' | 'year';
 
 export interface MemberActivitySummary {
+  games?: { game: string; seconds: number }[];
   recap?: { year: number; companion: string | null; favorite_channel: string | null; busiest_day: string | null };
   user_id: string;
   username: string;

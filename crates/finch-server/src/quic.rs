@@ -936,6 +936,7 @@ async fn handle_client_message(
             }
         }
 
+        ClientMessage::SetGameTracking { enabled } => sessions.set_game_tracking(peer_id, enabled),
         ClientMessage::SetActivity { game } => {
             let dnd = if game.is_some() {
                 sqlx::query_scalar::<_, String>("SELECT status_pref FROM users WHERE id = ?")

@@ -15,7 +15,8 @@ export function startGameActivitySync(): () => void {
       const enabled = connectionStatus() === 'connected' && serverFeatures().includes('activity')
         && prefs().privacy.shareActivity && myStatus() !== 'donotdisturb';
       if (generation === null || peer === null) return;
-      void api.setActivitySharing(generation, peer, enabled, ++revision)
+      void api.setActivitySharing(generation, peer, enabled, ++revision,
+        enabled && serverFeatures().includes('game_stats') && prefs().privacy.trackGames)
         .catch((error) => console.warn('Could not update game activity sharing', error));
     });
     return dispose;

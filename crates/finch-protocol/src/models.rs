@@ -19,7 +19,15 @@ pub struct WinterOrnament {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameTime {
+    pub game: String,
+    pub seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemberActivitySummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub games: Vec<GameTime>,
     pub user_id: String,
     pub username: String,
     pub display_name: String,

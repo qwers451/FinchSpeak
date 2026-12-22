@@ -147,7 +147,8 @@ input.range:disabled { opacity: .45; cursor: not-allowed; }
 .attachment-download-progress { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .attachment-download-progress progress { width: 56px; height: 6px; accent-color: var(--yellow); }
 .attachment-download-progress progress::-webkit-progress-value { transition: width 150ms ease-out; }
-.member-activity-entry { width: 100%; justify-content: flex-start; }
+.member-games { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.member-games .t2 { flex: none; font-variant-numeric: tabular-nums; }
 .member-activity-table { overflow: auto; max-height: 45vh; }
 .member-activity-table table { width: 100%; min-width: 380px; border-collapse: collapse; }
 .member-activity-table th, .member-activity-table td { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; }

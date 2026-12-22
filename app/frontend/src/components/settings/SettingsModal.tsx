@@ -34,12 +34,15 @@ import { Select } from '../../ui/Select';
 
 export const APP_VERSION = '0.1.0';
 
-type Page = 'profile' | 'notifications' | 'appearance' | 'keys' | 'voice';
+import { MemberActivity } from '../MemberActivity';
+
+type Page = 'stats' | 'profile' | 'notifications' | 'appearance' | 'keys' | 'voice';
 const PAGES: { id: Page; label: string; icon: IconName }[] = [
   { id: 'profile', label: 'Profile', icon: 'user' },
   { id: 'notifications', label: 'Notifications', icon: 'bell' },
   { id: 'appearance', label: 'Appearance', icon: 'sliders' },
   { id: 'voice', label: 'Voice and audio', icon: 'vol' },
+  { id: 'stats', label: 'Server activity', icon: 'clock' },
   { id: 'keys', label: 'Keys and about', icon: 'key' },
 ];
 
@@ -497,11 +500,13 @@ function KeysPage() {
 /** F1-F4 in one window: profile, notifications, appearance, keys and about. */
 export function SettingsModal() {
   const [page, setPage] = createSignal<Page>('profile');
+  const hasStats = () => serverFeatures().includes('member_activity');
+  createEffect(() => { if (!hasStats() && page() === 'stats') setPage('profile'); });
   return (
     <Modal open={profileOpen()} onClose={() => { setProfileOpen(false); setProfileMessage(null); }} title={t('Settings')} width="860px">
       <div class="settings">
         <nav class="setnav" aria-label={t('Settings sections')}>
-          <For each={PAGES}>
+          <For each={PAGES.filter(item => item.id !== 'stats' || hasStats())}>
             {(item) => (
               <button type="button" class={`si${page() === item.id ? ' on' : ''}`} aria-current={page() === item.id ? 'page' : undefined} onClick={() => setPage(item.id)}>
                 <Icon name={item.icon} size="sm" />{t(item.label)}
@@ -514,6 +519,20 @@ export function SettingsModal() {
           <Show when={page() === 'notifications'}><NotificationsPage /></Show>
           <Show when={page() === 'appearance'}><AppearancePage /></Show>
           <Show when={page() === 'voice'}><VoiceSettingsPage /></Show>
+          <Show when={page() === 'stats' && hasStats()}>
+            <div class="col g16">
+              <h2>{t('Server activity')}</h2>
+              <Show when={serverFeatures().includes('game_stats') && serverFeatures().includes('activity')}>
+                <Row title={t('Save my playtime')} hint={t('All servers you connect to can show your shared games and playtime to members. Turning this off stops new entries. Past totals remain.')}
+                  control={<Toggle label={t('Save my playtime')} checked={prefs().privacy.trackGames}
+                    onChange={(trackGames) => updatePrivacy({ trackGames })} />} />
+                <Show when={prefs().privacy.trackGames && !prefs().privacy.shareActivity}>
+                  <p class="fs12 t3">{t('Enable game sharing in Profile to start recording.')}</p>
+                </Show>
+              </Show>
+              <MemberActivity onClose={() => setProfileOpen(false)} />
+            </div>
+          </Show>
           <Show when={page() === 'keys'}><KeysPage /></Show>
         </div>
       </div>

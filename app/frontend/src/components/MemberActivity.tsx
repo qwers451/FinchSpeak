@@ -4,7 +4,7 @@ import { describeError } from '../i18n/errors';
 import { api } from '../services/api';
 import type { ActivityPeriod, MemberActivitySummary } from '../types';
 import { activeChannel, replyingTo, sendMessage } from '../stores/chatStore';
-import { Button, Modal } from '../ui';
+import { Button } from '../ui';
 
 const periods = [
   { value: '7', label: '7 days' },
@@ -48,7 +48,6 @@ export function MemberActivity(props: { onClose: () => void }) {
   }
 
   return (
-    <Modal open onClose={props.onClose} title={t('Server activity')} width="min(94vw, 760px)">
       <div class="col g12">
         <div class="row wrap g8" role="group" aria-label={t('Activity period')}>
           <For each={periods}>{(item) => (
@@ -88,6 +87,17 @@ export function MemberActivity(props: { onClose: () => void }) {
                   <dl>
                     <For each={metrics}>{(metric) => <div><dt class="fs12 t3">{t(metric.label)}</dt><dd>{metric.value(member())}</dd></div>}</For>
                   </dl>
+                  <Show when={member().games?.length}>
+                    <div class="member-games col g8">
+                      <strong>{t('Top 10 games')}</strong>
+                      <For each={member().games}>{(entry) => (
+                        <div class="row g12 between">
+                          <span class="trunc" title={entry.game}>{entry.game}</span>
+                          <span class="t2">{formatDuration(entry.seconds)}</span>
+                        </div>
+                      )}</For>
+                    </div>
+                  </Show>
                   <Show when={member().recap}>{(recap) => (
                     <div class="recap-details col g8">
                       <strong>❄ Finch Recap {recap().year}</strong>
@@ -111,6 +121,5 @@ export function MemberActivity(props: { onClose: () => void }) {
           )}</Show>
         </Show>
       </div>
-    </Modal>
   );
 }

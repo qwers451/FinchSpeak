@@ -398,6 +398,35 @@ it('FS-037 subscribes with a ready receiver and decodes an immediate first IDR',
   expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
 });
 
+it('retains a short decode burst and resets once on sustained overload', async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('EncodedVideoChunk', class {});
+  const decode = vi.fn();
+  vi.stubGlobal('VideoDecoder', class {
+    static isConfigSupported = async () => ({ supported: true });
+    state = 'configured';
+    decodeQueueSize = 0;
+    configure() {}
+    close() {}
+    decode() { this.decodeQueueSize++; decode(); }
+  });
+  mount(() => <ViewerPanel />);
+  await watchShare('carol', 5);
+  await flush();
+  const [, args] = core.invoke.mock.calls[0] as unknown as [string, { onFrame: { onmessage(data: ArrayBuffer): void } }];
+  const send = (key: boolean) => args.onFrame.onmessage(new Uint8Array([Number(key), 42]).buffer);
+  for (let i = 0; i < 8; i++) send(i === 0);
+  expect(decode).toHaveBeenCalledTimes(8);
+  expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
+  send(false);
+  send(false);
+  expect(decode).toHaveBeenCalledTimes(8);
+  expect(core.invoke).toHaveBeenCalledWith('request_idr_keyframe', { targetPeerId: 5 });
+  send(true);
+  expect(decode).toHaveBeenCalledTimes(9);
+});
+
 it.each([3, 8])('presents the latest three pictures of a %i-frame burst and resumes after idle', async count => {
   vi.useFakeTimers();
   const painted: number[] = [];
@@ -465,6 +494,9 @@ it('decodes an entire recovery burst but paints only its newest picture on the n
   await vi.advanceTimersByTimeAsync(40);
   expect(painted).toEqual([65]);
   expect(closed).toBe(65);
+  // A visible event without a preceding playback suspension needs no IDR.
+  document.dispatchEvent(new Event('visibilitychange'));
+  expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
   document.dispatchEvent(new Event('visibilitychange'));
   await vi.advanceTimersByTimeAsync(10_000);

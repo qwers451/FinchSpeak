@@ -33,8 +33,8 @@ const roomOperation = () => ({ expectedSession: nativeSessionGeneration(), attem
 export const api = {
   winterTree: (): Promise<WinterTreeState> => isTauri() ? invoke('winter_tree') : browserTree(),
   decorateTree: (style: string): Promise<WinterTreeState> => isTauri() ? invoke('decorate_tree', { style }) : browserTree(style),
-  setActivitySharing: async (sessionGeneration: number, peerId: number, enabled: boolean, revision: number): Promise<void> => {
-    if (isTauri()) await invoke('set_activity_sharing', { sessionGeneration, peerId, enabled, revision });
+  setActivitySharing: async (sessionGeneration: number, peerId: number, enabled: boolean, revision: number, trackGames = false): Promise<void> => {
+    if (isTauri()) await invoke('set_activity_sharing', { sessionGeneration, peerId, enabled, revision, trackGames });
   },
   // Auth
   login: async (serverUrl: string, username: string, password: string, remember = false): Promise<User> => {
@@ -128,7 +128,7 @@ export const api = {
     const response = await fetch(`${browserServerUrl}/api/state`, { headers: { Authorization: `Bearer ${browserToken}` } });
     if (!response.ok) return null;
     const state: { features?: string[] } = await response.json();
-    return (state.features ?? []).filter((name) => ['member_activity', 'long_chat_messages', 'winter_tree'].includes(name));
+    return (state.features ?? []).filter((name) => ['member_activity', 'game_stats', 'long_chat_messages', 'winter_tree'].includes(name));
   },
 
   memberActivity: async (period: ActivityPeriod): Promise<MemberActivitySummary[]> => {

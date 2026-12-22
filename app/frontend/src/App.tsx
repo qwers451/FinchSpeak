@@ -18,7 +18,6 @@ import { activeVoiceChannel, joinVoice, restoreAudioDevices, restoreVoiceSetting
 import { MembersPanel } from './components/MembersPanel';
 import { WinterSnow } from './components/WinterSnow';
 import { WinterTree } from './components/WinterTree';
-import { MemberActivity } from './components/MemberActivity';
 import { ChatArea } from './components/ChatArea';
 import { VoicePanel } from './components/VoicePanel';
 import { AuthModal } from './components/AuthModal';
@@ -46,15 +45,12 @@ export function App() {
   let disposed = false;
   const [eventsReady, setEventsReady] = createSignal(false);
   const [treeOpen, setTreeOpen] = createSignal(false);
-  const treeAvailable = () => serverFeatures().includes('winter_tree');
+  const treeAvailable = () => prefs().appearance.theme === 'winter' && serverFeatures().includes('winter_tree');
+  createEffect(() => { if (!treeAvailable()) setTreeOpen(false); });
   const openTree = () => setTreeOpen(true);
-  const [activityOpen, setActivityOpen] = createSignal(false);
-  const activityAvailable = () => serverFeatures().includes('member_activity');
-  const openActivity = () => setActivityOpen(true);
   const userId = createMemo(() => currentUser()?.id);
 
   createEffect(() => {
-    setActivityOpen(false);
     setTreeOpen(false);
     if (!userId()) return;
     let active = true;
@@ -118,9 +114,9 @@ export function App() {
       <Show when={eventsReady() && !resuming()} fallback={<Splash />}>
         <Show when={!sessionEnded()} fallback={<SessionEndedScreen />}>
         <Show when={currentUser()} fallback={<AuthModal />}>
-          <Show when={!nestView()} fallback={<TreeView onOpenTree={treeAvailable() ? openTree : undefined} onOpenActivity={activityAvailable() ? openActivity : undefined} />}>
+          <Show when={!nestView()} fallback={<TreeView onOpenTree={treeAvailable() ? openTree : undefined} />}>
           <div class="app-layout">
-            <Sidebar onOpenTree={treeAvailable() ? openTree : undefined} onOpenActivity={activityAvailable() ? openActivity : undefined} />
+            <Sidebar onOpenTree={treeAvailable() ? openTree : undefined} />
             <Show when={activeChannel()} fallback={
               <div class="splash" style={{ background: 'var(--bg-app)' }}>
                 <FinchBird size={260} />
@@ -143,7 +139,6 @@ export function App() {
           </div>
           </Show>
           <Show when={treeOpen() && treeAvailable()}><WinterTree onClose={() => setTreeOpen(false)} /></Show>
-          <Show when={activityOpen() && activityAvailable()}><MemberActivity onClose={() => setActivityOpen(false)} /></Show>
         </Show>
         </Show>
       </Show>

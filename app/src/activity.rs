@@ -22,6 +22,7 @@ pub struct ActivityRuntime {
     peer_id: u32,
     user_id: Option<Uuid>,
     supported: bool,
+    stats_supported: bool,
     enabled: bool,
     dnd: bool,
     revision: u64,
@@ -43,6 +44,7 @@ impl ActivityRuntime {
         self.generation = generation;
         self.peer_id = peer_id;
         self.user_id = Some(user_id);
+        self.stats_supported = snapshot.features.iter().any(|feature| feature == "game_stats");
         self.supported = cfg!(windows)
             && snapshot
                 .features
@@ -81,7 +83,7 @@ impl ActivityRuntime {
         self.reported = None;
     }
 
-    async fn set_sharing(&mut self, generation: u64, peer_id: u32, enabled: bool, revision: u64) {
+    async fn set_sharing(&mut self, generation: u64, peer_id: u32, enabled: bool, revision: u64, track_games: bool) {
         if generation != self.generation || peer_id != self.peer_id || revision <= self.ui_revision
         {
             return;
@@ -89,6 +91,11 @@ impl ActivityRuntime {
         self.ui_revision = revision;
         self.revision += 1;
         self.enabled = enabled;
+        if self.supported && self.stats_supported
+            && let Some(tx) = &self.tx
+        {
+            let _ = tx.send(ClientMessage::SetGameTracking { enabled: enabled && track_games }).await;
+        }
         if !enabled {
             self.clear().await;
         }
@@ -130,13 +137,14 @@ pub async fn set_activity_sharing(
     peer_id: u32,
     enabled: bool,
     revision: u64,
+    track_games: bool,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     state
         .game_activity
         .lock()
         .await
-        .set_sharing(session_generation, peer_id, enabled, revision)
+        .set_sharing(session_generation, peer_id, enabled, revision, track_games)
         .await;
     Ok(())
 }
@@ -199,16 +207,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_only_follows_current_session_consent() {
+        let (mut runtime, mut rx, _) = connected();
+        runtime.stats_supported = true;
+        runtime.set_sharing(7, 42, true, 3, true).await;
+        runtime.set_sharing(7, 42, true, 2, false).await;
+        runtime.set_sharing(7, 42, false, 4, true).await;
+        assert!(matches!(rx.try_recv(), Ok(ClientMessage::SetGameTracking { enabled: true })));
+        assert!(matches!(rx.try_recv(), Ok(ClientMessage::SetGameTracking { enabled: false })));
+        assert!(matches!(rx.try_recv(), Ok(ClientMessage::SetActivity { game: None })));
+    }
+
+    #[tokio::test]
     async fn activity_opt_out_clears_immediately_and_rejects_a_queued_poll() {
         let (mut runtime, mut rx, _) = connected();
         let ticket = runtime.poll_ticket().unwrap();
-        runtime.set_sharing(7, 42, false, 2).await;
+        runtime.set_sharing(7, 42, false, 2, false).await;
         assert_eq!(
             rx.recv().await,
             Some(ClientMessage::SetActivity { game: None })
         );
         runtime.publish(ticket, Some("Portal".into())).await;
-        runtime.set_sharing(7, 42, true, 1).await;
+        runtime.set_sharing(7, 42, true, 1, false).await;
         assert!(runtime.poll_ticket().is_none());
         assert!(rx.try_recv().is_err());
     }
@@ -240,10 +260,10 @@ mod tests {
         assert!(rx.try_recv().is_err());
         runtime.supported = true;
         runtime.enabled = false;
-        runtime.set_sharing(6, 42, true, 1).await;
-        runtime.set_sharing(7, 41, true, 2).await;
+        runtime.set_sharing(6, 42, true, 1, false).await;
+        runtime.set_sharing(7, 41, true, 2, false).await;
         assert!(runtime.poll_ticket().is_none());
-        runtime.set_sharing(7, 42, true, 3).await;
+        runtime.set_sharing(7, 42, true, 3, false).await;
         assert!(runtime.poll_ticket().is_some());
     }
 
@@ -261,7 +281,7 @@ mod tests {
             activities: vec![],
         };
         runtime.connect(8, 43, user, &snapshot, tx.clone());
-        runtime.set_sharing(8, 43, true, 1).await;
+        runtime.set_sharing(8, 43, true, 1, false).await;
         runtime.set_status(user, UserStatus::Online).await;
         assert!(
             runtime.poll_ticket().is_none(),
@@ -273,7 +293,7 @@ mod tests {
             runtime.poll_ticket().is_none(),
             "connect must forget the old preference command"
         );
-        runtime.set_sharing(9, 44, true, 2).await;
+        runtime.set_sharing(9, 44, true, 2, false).await;
         assert!(
             runtime.poll_ticket().is_none(),
             "unknown own status must suppress activity"
