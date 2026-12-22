@@ -125,6 +125,7 @@ pub struct ScreenPacketizer {
     losses_ms: VecDeque<u32>,
     /// When the rate last changed or the last loss happened.
     last_event_ms: u32,
+    last_congestion_cut: Option<u32>,
     /// Current limit, never larger than the original share.
     size_limit: (u32, u32),
     /// The bitrate was picked from the picture size (not given in the config).
@@ -165,6 +166,7 @@ impl ScreenPacketizer {
             start_bitrate_bps: config.bitrate_bps,
             losses_ms: VecDeque::new(),
             last_event_ms: 0,
+            last_congestion_cut: None,
             size_limit: config.size_limit(),
             auto_bitrate: config.bitrate_bps.is_none(),
         }
@@ -200,15 +202,20 @@ impl ScreenPacketizer {
         while self.losses_ms.front().is_some_and(|&t| at_ms.wrapping_sub(t) > LOSS_WINDOW_MS) {
             self.losses_ms.pop_front();
         }
-        if self.losses_ms.len() >= LOSSES_TO_DEGRADE {
+        // An isolated loss must not restart FFmpeg. Once a first reduction
+        // has failed, drain congestion faster than the old 25% every 3 reports.
+        let continuing = self.last_congestion_cut.is_some_and(|cut| at_ms.wrapping_sub(cut) <= 5_000);
+        if self.losses_ms.len() >= if continuing { 2 } else { LOSSES_TO_DEGRADE } {
             self.losses_ms.clear();
+            self.last_congestion_cut = Some(at_ms);
             if let Some(rate) = self.bitrate_bps {
                 if let Some((w, h)) = self.dimensions()
                     && let Some(limit) = RESOLUTIONS.into_iter().find(|&(mw, mh)| w > mw || h > mh)
                 {
                     self.lower_resolution(limit, at_ms);
                 }
-                self.set_bitrate((rate / 4 * 3).max(MIN_BITRATE_BPS).min(rate));
+                let next = if continuing { rate / 2 } else { rate / 4 * 3 };
+                self.set_bitrate(next.max(MIN_BITRATE_BPS).min(rate));
             }
         }
     }
@@ -234,11 +241,13 @@ impl ScreenPacketizer {
         if (rate < start || !self.previous_limits.is_empty())
             && now_ms.wrapping_sub(self.last_event_ms) >= CALM_BEFORE_RECOVERY_MS
         {
-            if let Some(limit) = self.previous_limits.pop() {
+            let next = (rate / 4 * 5).min(start);
+            // Do not enlarge a 360p stream while still starved of bits.
+            if next >= start / 2 && let Some(limit) = self.previous_limits.pop() {
                 self.size_limit = limit;
             }
             self.last_event_ms = now_ms;
-            self.set_bitrate((rate / 4 * 5).min(start));
+            self.set_bitrate(next);
         }
     }
 
@@ -545,7 +554,7 @@ impl ScreenViewer {
     }
 
     pub fn take_keyframe_request(&mut self, now: Instant) -> bool {
-        if (self.synced && !self.gap) || self.stream.is_some()
+        if !self.gap && (self.synced || self.stream.is_some())
             || self.last_request.is_some_and(|at| now.duration_since(at) < KEYFRAME_REQUEST_INTERVAL)
         {
             return false;
@@ -561,7 +570,9 @@ impl ScreenViewer {
 
     pub fn keyframe_stream_started(&mut self, header: &MediaHeader, now: Instant) {
         if self.accepts_key(header) && self.stream.is_none_or(|(key, _)| newer(header, &key)) {
-            self.stream = Some((*header, now));
+            // A train of unfinished headers is not playback progress.
+            let since = self.stream.map_or(now, |(_, since)| since);
+            self.stream = Some((*header, since));
         }
     }
 
@@ -570,7 +581,8 @@ impl ScreenViewer {
             return Vec::new();
         }
         // A later stream may still be in flight. Its header must not stall a completed IDR.
-        self.stream = self.stream.filter(|(key, _)| newer(key, header));
+        self.stream = self.stream.filter(|(key, _)| newer(key, header))
+            .map(|(key, _)| (key, now));
         self.gap = false;
         self.synced = true;
         self.last = Some(*header);
@@ -641,8 +653,12 @@ impl ScreenViewer {
 
     pub fn tick(&mut self, now: Instant) {
         if let Some((_, started)) = self.stream {
-            if now.duration_since(started) >= KEYFRAME_STREAM_TIMEOUT {
+            let age = now.duration_since(started);
+            if age >= KEYFRAME_STREAM_TIMEOUT {
                 self.lose_sync();
+            } else if age >= Duration::from_millis(400) {
+                // Preserve the chain for a late IDR, but tell the sender now.
+                self.gap = true;
             }
             return;
         }
@@ -751,6 +767,15 @@ impl EncodeLoad {
             return RESOLUTIONS.into_iter().find(|&(mw,mh)| w > mw || h > mh);
         }
         lower_resolution_on_overload(dimensions, self.cost(30), span)
+    }
+
+    fn motion_limit(&self, dimensions: (u32, u32)) -> Option<(u32, u32)> {
+        if self.fresh < 9 || self.skipped * 4 < self.attempts {
+            return None;
+        }
+        // OpenH264 may skip frames to meet its bit budget even with CPU
+        // headroom. Try fewer pixels at the same bitrate before halving FPS.
+        RESOLUTIONS.into_iter().find(|&(w,h)| dimensions.0 > w || dimensions.1 > h)
     }
 
     fn cost(&self, fps: u8) -> Duration {
@@ -1232,12 +1257,16 @@ impl ScreenSharer {
                             break "connection closed".to_string();
                         }
 
-                        // First reduce 60 FPS to 30. If 30 FPS is still too expensive, send a smaller picture.
+                        // Separate rate-control skips from sustained CPU overload.
                         let fallback_elapsed = fallback_since.elapsed();
                         if load.ready(fallback_elapsed) {
                             let average = load.cost(target_fps);
                             let dimensions = packetizer.dimensions();
-                            if should_fall_back(target_fps, average, fallback_elapsed) {
+                            if target_fps > 30
+                                && let Some(limit) = dimensions.and_then(|size| load.motion_limit(size))
+                            {
+                                packetizer.lower_resolution(limit, started.elapsed().as_millis() as u32);
+                            } else if should_fall_back(target_fps, average, fallback_elapsed) {
                                 target_fps = 30;
                                 interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
                                 packetizer.set_fps(target_fps);
@@ -1565,6 +1594,9 @@ mod tests {
         let stalled = EncodeLoad { fresh: 12, attempts: 12, skipped: 10, total: Duration::from_millis(100) };
         assert_eq!(stalled.resize((1920,1080), Duration::from_millis(450)), Some((1280,720)));
         assert!(!idle.ready(Duration::from_millis(450)));
+        assert_eq!(stalled.motion_limit((1280, 720)), Some((960, 540)));
+        assert_eq!(stalled.motion_limit((640, 360)), None);
+        assert_eq!(idle.motion_limit((1920, 1080)), None);
     }
 
     #[test]

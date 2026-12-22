@@ -93,7 +93,12 @@ pub fn make_server_config_with(
     transport_config.max_concurrent_bidi_streams(16u32.into());
     transport_config.max_concurrent_uni_streams(256u32.into());
     transport_config.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    transport_config.datagram_send_buffer_size(2 * 1024 * 1024);
+    // A multi-megabyte backlog replays seconds of obsolete video on a
+    // constrained path. Keep the receive buffer large for short bursts.
+    transport_config.datagram_send_buffer_size(96 * 1024);
+    // Pace the downlink using measured delivery rate and RTT. Occasional
+    // packet loss should not repeatedly collapse the viewer's send window.
+    transport_config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     server_config.transport_config(Arc::new(transport_config));
 
     tracing::info!("TLS certificate fingerprint (SHA-256): {}", certificate_fingerprint(&cert));

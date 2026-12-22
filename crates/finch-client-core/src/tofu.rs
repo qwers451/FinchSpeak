@@ -194,7 +194,9 @@ pub fn create_client_config_with(
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(4)));
     transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    // A multi-megabyte backlog replays seconds of obsolete video on a
+    // constrained path. Keep the receive buffer large for short bursts.
+    transport.datagram_send_buffer_size(96 * 1024);
     client_config.transport_config(Arc::new(transport));
 
     Ok(client_config)

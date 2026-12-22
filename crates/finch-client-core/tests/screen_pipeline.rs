@@ -575,6 +575,32 @@ fn warmed_up() -> ScreenPacketizer {
 }
 
 #[test]
+fn stalled_keyframes_signal_loss_without_discarding_a_late_recovery() {
+    let mut v = ScreenViewer::new();
+    let start = Instant::now();
+    v.keyframe_stream_started(&key_header(10), start);
+    v.on_delta_fragment(&delta_header(11), payload(), start);
+    let later = start + Duration::from_millis(500);
+    v.keyframe_stream_started(&key_header(20), later);
+    v.tick(later);
+    assert!(v.take_keyframe_request(later));
+    assert!(v.has_network_gap());
+    assert!(!v.take_keyframe_request(later));
+    assert_eq!(v.on_keyframe(&key_header(10), payload(), later).len(), 2);
+    assert!(!v.has_network_gap());
+}
+
+#[test]
+fn sustained_loss_cuts_the_rate_faster_than_isolated_reports() {
+    let mut p = warmed_up();
+    for t in 1..=5 {
+        p.report_loss(t * 1000);
+        p.push_frame(&test_frame(320, 180, 1), t * 1000 + 1, MAX_DATAGRAM_SIZE).unwrap();
+    }
+    assert!(p.bitrate_bps().unwrap() <= start_rate() / 2);
+}
+
+#[test]
 fn repeated_losses_lower_the_bitrate_and_restart_with_a_keyframe() {
     let mut p = warmed_up();
     assert_eq!(p.bitrate_bps(), Some(start_rate()));
