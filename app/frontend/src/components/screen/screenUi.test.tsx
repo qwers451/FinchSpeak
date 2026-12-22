@@ -281,11 +281,11 @@ it('a saved 60 is preselected, and the bitrate note is shown only for 60', async
   await flush();
   expect(fpsButton('60').getAttribute('aria-pressed')).toBe('true');
   expect(fpsButton('30').getAttribute('aria-pressed')).toBe('false');
-  expect(document.body.textContent).toContain('Up to 720p on Automatic');
+  expect(document.body.textContent).toContain('Automatic supports up to 1080p');
   fpsButton('30').click();
   await flush();
   expect(fpsButton('30').getAttribute('aria-pressed')).toBe('true');
-  expect(document.body.textContent).not.toContain('Up to 720p on Automatic');
+  expect(document.body.textContent).not.toContain('Automatic supports up to 1080p');
 });
 
 it('the sharer plate shows the set frame rate, then the measured rate and bitrate', async () => {
@@ -313,18 +313,22 @@ it('while you share, a plate says what and offers to stop', async () => {
 
 // ---- viewer (E3/E4)
 
-it('passes the selected video bitrate to the encoder independently of frame rate', async () => {
+it.each([2000, 4000, 6000, 8000, 10000, 12000])('passes %i kbps to the encoder independently of frame rate', async (rate) => {
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue();
   mount(() => <SharePickerModal open onClose={() => {}} />);
   await flush();
-  const low = button(formatBitrate(2000));
-  expect(low).toBeDefined();
-  low.click();
+  const menu = document.querySelector<HTMLElement>('[role="combobox"][aria-label="Target bitrate"]')!;
+  menu.click();
+  await flush();
+  const choice = Array.from(document.querySelectorAll<HTMLElement>('.select-option'))
+    .find(item => item.textContent?.includes(formatBitrate(rate)));
+  expect(choice).toBeDefined();
+  choice!.click();
   fpsButton('60').click();
   document.querySelector<HTMLElement>('[role="option"]')!.click();
   button('Start sharing').click();
   await flush();
-  expect(start).toHaveBeenCalledWith('monitor', 1, false, 'system', 60, 2000, expect.any(Number), null);
+  expect(start).toHaveBeenCalledWith('monitor', 1, false, 'system', 60, rate, expect.any(Number), null);
 });
 
 it('separates measured capture, encoding and delivery in sender diagnostics', () => {
@@ -398,6 +402,35 @@ it('FS-037 subscribes with a ready receiver and decodes an immediate first IDR',
   expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
 });
 
+it('retains a short decode burst and resets once on sustained overload', async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('EncodedVideoChunk', class {});
+  const decode = vi.fn();
+  vi.stubGlobal('VideoDecoder', class {
+    static isConfigSupported = async () => ({ supported: true });
+    state = 'configured';
+    decodeQueueSize = 0;
+    configure() {}
+    close() {}
+    decode() { this.decodeQueueSize++; decode(); }
+  });
+  mount(() => <ViewerPanel />);
+  await watchShare('carol', 5);
+  await flush();
+  const [, args] = core.invoke.mock.calls[0] as unknown as [string, { onFrame: { onmessage(data: ArrayBuffer): void } }];
+  const send = (key: boolean) => args.onFrame.onmessage(new Uint8Array([Number(key), 42]).buffer);
+  for (let i = 0; i < 8; i++) send(i === 0);
+  expect(decode).toHaveBeenCalledTimes(8);
+  expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
+  send(false);
+  send(false);
+  expect(decode).toHaveBeenCalledTimes(8);
+  expect(core.invoke).toHaveBeenCalledWith('request_idr_keyframe', { targetPeerId: 5 });
+  send(true);
+  expect(decode).toHaveBeenCalledTimes(9);
+});
+
 it.each([3, 8])('presents the latest three pictures of a %i-frame burst and resumes after idle', async count => {
   vi.useFakeTimers();
   const painted: number[] = [];
@@ -465,6 +498,9 @@ it('decodes an entire recovery burst but paints only its newest picture on the n
   await vi.advanceTimersByTimeAsync(40);
   expect(painted).toEqual([65]);
   expect(closed).toBe(65);
+  // A visible event without a preceding playback suspension needs no IDR.
+  document.dispatchEvent(new Event('visibilitychange'));
+  expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
   document.dispatchEvent(new Event('visibilitychange'));
   await vi.advanceTimersByTimeAsync(10_000);

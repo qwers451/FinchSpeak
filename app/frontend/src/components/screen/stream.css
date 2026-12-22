@@ -40,6 +40,5 @@
   box-shadow: 0 8px 36px #0007;
 }
 .viewer-slot:has(.is-floating) { flex: none; min-height: 0; }
-.viewer:is(.is-floating, .is-fullscreen) .viewer-canvas { width: 100%; height: 100%; }
 .viewer.is-floating .viewer-volume { flex-basis: 60px; }
 .viewer.is-floating .viewer-hud.top .tag:not(:first-child) { display: none; }

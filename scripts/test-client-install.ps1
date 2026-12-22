@@ -36,7 +36,7 @@ function Smoke([string]$dataDir=$profile) {
  $savedPath=$env:PATH;$savedProfile=$env:FINCHSPEAK_PROFILE_DIR;$savedWebview=$env:WEBVIEW2_USER_DATA_FOLDER
  $p=$null
  try {
-  $env:PATH="$env:SystemRoot\System32";$env:FINCHSPEAK_PROFILE_DIR=$profile;$env:WEBVIEW2_USER_DATA_FOLDER=Join-Path $profile 'webview'
+  $env:PATH="$env:SystemRoot\System32";$env:FINCHSPEAK_PROFILE_DIR=$dataDir;$env:WEBVIEW2_USER_DATA_FOLDER=Join-Path $dataDir 'webview'
   $p=Start-Process "$install/finch-app.exe" -WorkingDirectory $work -WindowStyle Hidden -PassThru
   Start-Sleep -Seconds 6
   if($p.HasExited){throw "Installed client exited $($p.ExitCode)"}
@@ -76,7 +76,29 @@ try {
   Smoke $upgradeProfile
   if((Get-FileHash $known).Hash -ne $knownHash -or (Get-FileHash $prefs).Hash -ne $prefsHash){throw 'Old launch changed profile fixtures'}
  }
- Install $Installer
+ # Use the same NSIS update mode as the client, without /R so the runner can
+ # inspect the installation before launching it with the isolated profile.
+ $registered=(Get-Item -LiteralPath 'HKCU:\Software\FinchSpeak\FinchSpeak').GetValue('')
+ if($registered -ne $install){throw 'Update would target the wrong folder'}
+ $desktop=Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'FinchSpeak.lnk'
+ $programs=Join-Path ([Environment]::GetFolderPath('Programs')) 'FinchSpeak.lnk'
+ $shell=New-Object -ComObject WScript.Shell
+ $links=@($desktop,$programs) | Where-Object {Test-Path -LiteralPath $_}
+ if(!$links){throw 'Previous install did not create a shortcut'}
+ # A fresh marker on each link distinguishes preservation from deletion and recreation.
+ foreach($link in $links){
+  $shortcut=$shell.CreateShortcut($link)
+  if($shortcut.TargetPath -ne "$install\finch-app.exe"){throw 'Shortcut points outside the isolated installation'}
+  $shortcut.Description='FinchSpeak upgrade fixture'
+  $shortcut.Save()
+ }
+ $upgrade=Start-Process -FilePath $Installer -ArgumentList @('/UPDATE','/P') -WindowStyle Hidden -Wait -PassThru
+ if($upgrade.ExitCode -ne 0){throw "In-place update failed $($upgrade.ExitCode)"}
+ foreach($link in $links){
+  if(!(Test-Path -LiteralPath $link)){throw 'Update removed a shortcut'}
+  $shortcut=$shell.CreateShortcut($link)
+  if($shortcut.TargetPath -ne "$install\finch-app.exe" -or $shortcut.Description -ne 'FinchSpeak upgrade fixture'){throw 'Update replaced or redirected a shortcut'}
+ }
  if($VerifyProfileUpgrade){
   Smoke $upgradeProfile
   if((Get-FileHash $known).Hash -ne $knownHash -or (Get-FileHash $prefs).Hash -ne $prefsHash){throw 'Upgrade changed profile fixtures'}
@@ -88,6 +110,6 @@ try {
  Uninstall
  if(Test-Path "$install/finch-app.exe"){throw 'Uninstall left application binary'}
  if(!(Test-Path $marker)){throw 'Uninstall removed isolated profile data'}
- [pscustomobject]@{fresh_install='PASS';previous_version=$PreviousVersion;upgrade='PASS';native_runtime='PASS';installed_exe_sha256=$freshHash;installed_dll_sha256=$freshDllHash;isolated_marker_preserved='PASS';profile_storage=$profileStorage;uninstall='PASS';auto_update_ui='NOT RUN: direct installer test'} | ConvertTo-Json | Set-Content "$work/report.json" -Encoding utf8
+ [pscustomobject]@{fresh_install='PASS';previous_version=$PreviousVersion;upgrade='PASS';shortcuts='PASS';native_runtime='PASS';installed_exe_sha256=$freshHash;installed_dll_sha256=$freshDllHash;isolated_marker_preserved='PASS';profile_storage=$profileStorage;uninstall='PASS';auto_update_ui='NOT RUN: direct installer test'} | ConvertTo-Json | Set-Content "$work/report.json" -Encoding utf8
  Write-Output "PASS fresh installation,$PreviousVersion upgrade,installed runtime,resource hashes,data marker preservation,uninstall"
 }finally{Uninstall}

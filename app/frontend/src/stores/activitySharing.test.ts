@@ -38,6 +38,16 @@ it('sends a session-bound opt-out immediately and suspends sharing in DND', () =
   expect(revisions.every((revision, i) => i === 0 || revision > revisions[i - 1])).toBe(true);
 });
 
+it('keeps history off by default and stops it when presence is hidden', () => {
+  connect(['activity', 'game_stats']);
+  expect(sharing.mock.calls.at(-1)?.[4]).toBe(false);
+  updatePrivacy({ trackGames: true });
+  expect(sharing.mock.calls.at(-1)?.[4]).toBe(true);
+  sessionHandlers['presence-update']({ user_id: 'self', status: 'donotdisturb' });
+  expect(sharing.mock.calls.at(-1)?.[4]).toBe(false);
+  updatePrivacy({ trackGames: false });
+});
+
 it('never enables polling when the server has no activity feature', () => {
   connect([]);
   expect(sharing.mock.calls.at(-1)?.slice(0, 3)).toEqual([7, 42, false]);

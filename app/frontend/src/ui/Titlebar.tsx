@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, onMount, Show } from 'solid-js';
+import { createSignal, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import { Icon } from './Icon';
 import { t } from '../i18n';
 
@@ -11,7 +11,7 @@ async function windowCall(action: 'minimize' | 'toggleMaximize' | 'close') {
 }
 
 /** The window's own title bar (the app has no system frame). */
-export function Titlebar() {
+export function Titlebar(props: { children?: JSX.Element }) {
   // The middle button says what a click will do, so it follows the real state of the window.
   const [maximized, setMaximized] = createSignal(false);
   let gone = false;
@@ -39,6 +39,7 @@ export function Titlebar() {
   return (
     <div class="titlebar" data-tauri-drag-region onDblClick={() => void windowCall('toggleMaximize')}>
       <Show when={inTauri()}>
+        {props.children}
         <div class="wc">
           <button type="button" aria-label={t('Minimize')} title={t('Minimize')} onClick={() => void windowCall('minimize')}>
             <Icon name="min" size="sm" />

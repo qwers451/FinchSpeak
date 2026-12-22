@@ -112,6 +112,7 @@ mod windows_source {
         monitor: bool,
         id: u32,
         fps: u8,
+        requested_fps: u8,
         source: Option<Backend>,
         desktop: bool,
         health: Health,
@@ -135,6 +136,7 @@ mod windows_source {
                 monitor,
                 id,
                 fps,
+                requested_fps: fps,
                 source: Some(Backend::Graphics(initial)),
                 desktop: false,
                 health: Health::new(now),
@@ -158,12 +160,15 @@ mod windows_source {
                 return DesktopDuplication::open(self.id).map(Backend::Desktop);
             }
             let source = if self.monitor {
-                WgcSource::monitor(self.id, self.fps)
+                WgcSource::monitor(self.id, self.requested_fps)
             } else {
-                WgcSource::window(self.id, self.fps)
+                WgcSource::window(self.id, self.requested_fps)
             };
             let capture: Box<dyn FrameSource> = match source {
-                Ok(wgc) => Box::new(wgc),
+                Ok(mut wgc) => {
+                    wgc.set_capture_fps(self.fps);
+                    Box::new(wgc)
+                }
                 Err(_) if self.monitor => Box::new(MonitorSource(self.id as usize)),
                 Err(_) => Box::new(WindowSource(self.id)),
             };

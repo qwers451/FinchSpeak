@@ -150,10 +150,16 @@ pub(super) fn keyframe(data: &[u8]) -> Option<bool> {
     })
 }
 
+fn gop(fps: u8) -> u8 {
+    fps.clamp(4, 60).div_ceil(4).min(10)
+}
+
 struct Worker {
     child: Child,
     input: SyncSender<bytes::Bytes>,
     output: Receiver<Vec<u8>>,
+    until_idr: u8,
+    require_idr: bool,
 }
 
 impl Drop for Worker {
@@ -212,7 +218,7 @@ impl Worker {
             // Bound recovery after an unrecoverable delta to ten frames at
             // 60 Hz, retaining the existing cadence at 30 Hz and below.
             "-g",
-            &config.fps.clamp(4, 60).div_ceil(4).min(10).to_string(),
+            &gop(config.fps).to_string(),
         ]);
         match codec {
             "h264_nvenc" => cmd.args([
@@ -257,6 +263,8 @@ impl Worker {
             child,
             input,
             output,
+            until_idr: 0,
+            require_idr: true,
         };
         std::thread::Builder::new()
             .name("finch-h264".into())
@@ -300,14 +308,20 @@ impl Accelerated {
             self.worker =
                 Some(Worker::start(&self.path, self.codec, *self.software.config()).ok()?);
         }
-        let worker = self.worker.as_ref()?;
+        let worker = self.worker.as_mut()?;
         worker.input.try_send(pixels).ok()?;
         let timeout = Duration::from_millis(if first { 1500 } else { 350 });
         let data = worker.output.recv_timeout(timeout).ok()?;
         let is_keyframe = keyframe(&data)?;
-        if first && !is_keyframe {
+        if worker.require_idr && !is_keyframe {
             return None;
         }
+        worker.require_idr = false;
+        worker.until_idr = if is_keyframe {
+            gop(self.software.config().fps) - 1
+        } else {
+            worker.until_idr.saturating_sub(1)
+        };
         Some(EncodedFrame {
             is_keyframe,
             data: data.into(),
@@ -317,6 +331,47 @@ impl Accelerated {
 }
 
 impl FrameEncoder for Accelerated {
+    fn prepare_rollback(mut self: Box<Self>) -> Option<Receiver<Box<dyn FrameEncoder>>> {
+        let remaining = self.worker.as_ref()?.until_idr;
+        let (tx, rx) = mpsc::sync_channel(1);
+        // Reuse the session we already own. Finish just its partial GOP off
+        // the send thread so a rollback never references discarded frames.
+        std::thread::Builder::new().name("screen-rollback".into()).spawn(move || {
+            if remaining > 0 {
+                let blank = bytes::Bytes::from(vec![0; self.width() as usize * self.height() as usize * 4]);
+                for _ in 0..remaining {
+                    if self.packet(blank.clone()).is_none() { return; }
+                }
+            }
+            if let Some(worker) = self.worker.as_mut() {
+                worker.require_idr = true;
+                let _ = tx.send(self as Box<dyn FrameEncoder>);
+            }
+        }).ok()?;
+        Some(rx)
+    }
+
+    fn prepare_upgrade(&self, config: VideoEncoderConfig) -> Option<Receiver<Box<dyn FrameEncoder>>> {
+        if self.failed || self.worker.is_none() { return None; }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let path = self.path.clone();
+        let codec = self.codec;
+        // Keep the current encoder until the other GPU session has actually
+        // initialized. A driver limiting concurrent sessions can refuse this.
+        let _ = std::thread::Builder::new().name("screen-upgrade".into()).spawn(move || {
+            let Ok(software) = H264VideoEncoder::with_config(config) else { return };
+            let mut candidate = Accelerated { path, codec, software, worker: None, failed: false, id: 0 };
+            // Consume exactly one GOP off the wire. No desktop pixels enter
+            // this thread. The caller checks the first real frame for an IDR.
+            let blank = bytes::Bytes::from(vec![0; config.width as usize * config.height as usize * 4]);
+            for _ in 0..gop(config.fps) {
+                if candidate.packet(blank.clone()).is_none() { return; }
+            }
+            let _ = tx.send(Box::new(candidate) as Box<dyn FrameEncoder>);
+        });
+        Some(rx)
+    }
+
     fn width(&self) -> u32 {
         self.software.width()
     }
@@ -402,6 +457,24 @@ mod tests {
             }
         }
         assert!(sizes.len() >= 5 && sizes.iter().all(|&size| size < 100_000), "{sizes:?}");
+    }
+
+    #[test]
+    #[ignore = "requires FINCH_FFMPEG and an NVIDIA adapter"]
+    fn nvenc_replacement_starts_with_a_live_idr_while_the_old_worker_runs() {
+        let config = VideoEncoderConfig { width: 1280, height: 720, fps: 60, bitrate_bps: 1_000_000 };
+        let mut active = preferred_encoder(config).unwrap();
+        let bgra = bytes::Bytes::from(vec![100; 1280 * 720 * 4]);
+        active.encode_shared_bgra(bgra.clone()).unwrap();
+        let ready = active.prepare_upgrade(VideoEncoderConfig { bitrate_bps: 1_250_000, ..config }).unwrap();
+        active.encode_shared_bgra(bgra.clone()).unwrap();
+        let mut next = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let output = next.encode_shared_bgra(bgra.clone()).unwrap();
+        assert!(matches!(output, EncodeOutcome::Frame(frame) if frame.is_keyframe));
+        let back = active.prepare_rollback().unwrap();
+        let mut previous = back.recv_timeout(Duration::from_secs(2)).unwrap();
+        let output = previous.encode_shared_bgra(bgra).unwrap();
+        assert!(matches!(output, EncodeOutcome::Frame(frame) if frame.is_keyframe));
     }
 
     #[test]

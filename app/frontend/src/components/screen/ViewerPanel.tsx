@@ -16,8 +16,8 @@ import { parseVideoChunk } from './videoChunk';
 const CODEC = 'avc1.42C033';
 /** The HUD fades out after this long without the mouse moving. */
 const HUD_HIDE_MS = 3000;
-/** Cap decoder backlog to roughly 200 ms at 30 fps. */
-const MAX_DECODE_QUEUE = 6;
+/** Match the bounded native IPC burst. A dropped delta requires a fresh IDR. */
+const MAX_DECODE_QUEUE = 8;
 
 const INITIAL: ViewerSnapshot = { status: 'connecting', endReason: null, fps: 0, bitrateKbps: 0, width: 0, height: 0, wantKeyFrame: false };
 
@@ -62,7 +62,7 @@ function Viewer(props: { peerId: number; userId: string }) {
   const askForKeyFrame = () => { invoke('request_idr_keyframe', { targetPeerId: props.peerId }).catch(console.error); };
 
   // Minimized or fully covered: nothing is drawn, so decoding deltas is wasted work and a suspended page would pile them up.
-  const pageHidden = () => document.hidden && !nativePip();
+  const pageHidden = () => !nativePip() && document.hidden;
 
   const discardPending = () => {
     if (refresh !== undefined) cancelAnimationFrame(refresh);
@@ -142,6 +142,17 @@ function Viewer(props: { peerId: number; userId: string }) {
     hudTimer = setTimeout(() => setHud(false), HUD_HIDE_MS);
   };
 
+  let suspended = pageHidden();
+  const onVisibility = () => {
+    const hidden = pageHidden();
+    if (suspended === hidden || closed) return;
+    suspended = hidden;
+    if (hidden) { discardPending(); waitingForKey = true; return; }
+    if (decoder) resyncDecoder();
+  };
+  // Native PiP keeps playing even when the main window is minimized.
+  createEffect(onVisibility);
+
   onMount(async () => {
     showHud();
     const tick = setInterval(() => {
@@ -168,10 +179,6 @@ function Viewer(props: { peerId: number; userId: string }) {
     document.addEventListener('fullscreenchange', onFullscreen);
     onCleanup(() => document.removeEventListener('fullscreenchange', onFullscreen));
 
-    const onVisibility = () => {
-      if (pageHidden()) { discardPending(); waitingForKey = true; return; }
-      if (decoder) resyncDecoder();
-    };
     document.addEventListener('visibilitychange', onVisibility);
     onCleanup(() => document.removeEventListener('visibilitychange', onVisibility));
 

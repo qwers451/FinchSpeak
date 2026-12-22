@@ -59,9 +59,9 @@ async function fixture(t) {
   await writeLatest();
   const windowsFiles = [installer, signature, 'FinchSpeak-server-windows.zip', 'FinchSpeak-windows.zip', 'latest.json'];
   const windowsHash = await checksums(pub, windowsFiles);
-  for (const previous of ['1.4.1', '1.8.4']) {
+  for (const previous of ['1.4.1', '1.8.4', '1.9.0']) {
     await writeJson(join(qa, 'upgrade-from-' + previous + '.json'), {
-      previous_version: previous, fresh_install: 'PASS', upgrade: 'PASS', native_runtime: 'PASS',
+      previous_version: previous, fresh_install: 'PASS', upgrade: 'PASS', shortcuts: 'PASS', native_runtime: 'PASS',
       isolated_marker_preserved: 'PASS', profile_storage: 'FILES_ONLY', uninstall: 'PASS',
     });
   }
@@ -179,6 +179,11 @@ test('missing checksum provenance and failed migration reports block publication
   delete env.WINDOWS_CHECKSUM_HASH;
   await assert.rejects(verify, /Missing or invalid checksum manifest digest/);
   env.WINDOWS_CHECKSUM_HASH = hash;
+  const recent = join(win, 'qa', 'upgrade-from-1.9.0.json');
+  const current = JSON.parse(await readFile(recent, 'utf8'));
+  await writeJson(recent, { ...current, shortcuts: 'FAIL' });
+  await assert.rejects(verify, /Installer upgrade from 1.9.0 did not pass shortcuts/);
+  await writeJson(recent, current);
   const report = join(win, 'qa', 'upgrade-from-1.8.4.json');
   const body = JSON.parse(await readFile(report, 'utf8'));
   await writeJson(report, { ...body, upgrade: 'FAIL' });

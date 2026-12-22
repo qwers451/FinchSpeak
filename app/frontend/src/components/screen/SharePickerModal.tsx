@@ -3,6 +3,7 @@ import { api } from '../../services/api';
 import { loadScreenSources, screenAudioSource, screenSources, startSharing } from '../../stores/screenStore';
 import type { MonitorSource, ShareBitrate, WindowSource } from '../../types';
 import { Button, Icon, Modal, Toggle } from '../../ui';
+import { Select } from '../../ui/Select';
 import { formatBitrate, t } from '../../i18n';
 
 /** Windows names a monitor with a device path in front of DISPLAY1; people call it DISPLAY1. */
@@ -21,6 +22,16 @@ function savedFps(): 30 | 60 {
     return 30;
   }
 }
+
+/** Fixed bitrates; the named ones are the recommended trade-offs between motion and detail. */
+const BITRATES: readonly { kbps: ShareBitrate; profile?: 'Smoothness' | 'Balance' | 'Quality' }[] = [
+  { kbps: 2000 },
+  { kbps: 4000, profile: 'Smoothness' },
+  { kbps: 6000, profile: 'Balance' },
+  { kbps: 8000, profile: 'Quality' },
+  { kbps: 10000 },
+  { kbps: 12000 },
+];
 
 /** How often a visible tile gets a fresh picture. */
 const PREVIEW_REFRESH_MS = 1000;
@@ -92,6 +103,13 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   const [loading, setLoading] = createSignal(false);
   const [fps, setFps] = createSignal<30 | 60>(savedFps());
   const [bitrate, setBitrate] = createSignal<ShareBitrate>();
+  const bitrateOptions = () => [
+    { value: 'auto', label: t('Automatic') },
+    ...BITRATES.map(({ kbps, profile }) => ({
+      value: String(kbps),
+      label: profile ? `${formatBitrate(kbps)} · ${t(profile)}` : formatBitrate(kbps),
+    })),
+  ];
   const chooseFps = (value: 30 | 60) => {
     setFps(value);
     try {
@@ -267,15 +285,14 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
         </div>
         <div class="setrow">
           <strong class="fs13">{t('Target bitrate')}</strong>
-          <div class="tabs" role="group" aria-label={t('Target bitrate')}>
-            <For each={[undefined, 2000, 8000] as const}>{(rate) =>
-              <button type="button" class="tab" classList={{ on: bitrate() === rate }} aria-pressed={bitrate() === rate}
-                onClick={() => setBitrate(rate)}>{rate ? formatBitrate(rate) : t('Automatic')}</button>}
-            </For>
+          <span class="grow" />
+          <div class="share-bitrate">
+            <Select label={t('Target bitrate')} value={bitrate() ? String(bitrate()) : 'auto'} options={bitrateOptions()}
+              onChange={(value) => setBitrate(BITRATES.find(({ kbps }) => String(kbps) === value)?.kbps)} />
           </div>
         </div>
         <Show when={fps() === 60}>
-          <span class="t3 fs12">{t('Up to 720p on Automatic or 2 Mbps. Select 8 Mbps for up to 1080p.')}</span>
+          <span class="t3 fs12">{t('Automatic supports up to 1080p and adapts to the connection. 2 and 4 Mbps send up to 720p, 6 Mbps and above up to 1080p.')}</span>
         </Show>
         <div class="setrow">
           <div class="col grow">

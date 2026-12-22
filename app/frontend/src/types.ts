@@ -157,7 +157,7 @@ export interface WindowSource {
   is_minimized?: boolean;
 }
 
-export type ShareBitrate = 2000 | 8000;
+export type ShareBitrate = 2000 | 4000 | 6000 | 8000 | 10000 | 12000;
 
 export interface ScreenSources {
   monitors: MonitorSource[];
@@ -508,6 +508,7 @@ export interface MusicEvents {
 export type ActivityPeriod = '7' | '30' | 'all' | 'year';
 
 export interface MemberActivitySummary {
+  games?: { game: string; seconds: number }[];
   recap?: { year: number; companion: string | null; favorite_channel: string | null; busiest_day: string | null };
   user_id: string;
   username: string;

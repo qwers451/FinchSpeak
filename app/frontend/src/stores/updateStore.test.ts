@@ -2,10 +2,12 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const checkUpdate = vi.hoisted(() => vi.fn());
 const toast = vi.hoisted(() => vi.fn());
-vi.mock('../services/api', () => ({ api: { checkUpdate } }));
+const prepareUpdate = vi.hoisted(() => vi.fn());
+const installUpdate = vi.hoisted(() => vi.fn());
+vi.mock('../services/api', () => ({ api: { checkUpdate, prepareUpdate, installUpdate } }));
 vi.mock('../ui', () => ({ pushToast: toast }));
 
-import { availableUpdate, setAvailableUpdate, startUpdateChecks } from './updateStore';
+import { availableUpdate, setAvailableUpdate, startUpdateChecks, updateStage, updateProgress, refreshUpdate, prepareAvailable, restartForUpdate } from './updateStore';
 
 const FIRST_MS = 15_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -15,6 +17,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   checkUpdate.mockReset().mockResolvedValue(null);
   toast.mockReset();
+  prepareUpdate.mockReset().mockResolvedValue(undefined);
+  installUpdate.mockReset().mockResolvedValue(undefined);
   setAvailableUpdate(null);
 });
 afterEach(() => {
@@ -61,4 +65,45 @@ it('stays silent when a check fails and stops when disposed', async () => {
   await vi.advanceTimersByTimeAsync(DAY_MS);
   expect(checkUpdate).toHaveBeenCalledTimes(1);
   warn.mockRestore();
+});
+it('prepares the release once, shows progress and waits for a click to restart', async () => {
+  let finish!: () => void;
+  checkUpdate.mockResolvedValue({ version: '10.0.0', notes: 'fixes', installed: true });
+  prepareUpdate.mockImplementationOnce((_v, report) => new Promise<void>(resolve => {
+    finish = resolve;
+    report({ downloaded: 42, total: 100 });
+  }));
+  const first = refreshUpdate();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(updateStage()).toBe('downloading');
+  expect(updateProgress()?.downloaded).toBe(42);
+  const again = refreshUpdate();
+  finish();
+  await Promise.all([first, again]);
+  expect(prepareUpdate).toHaveBeenCalledTimes(1);
+  expect(updateStage()).toBe('ready');
+  expect(installUpdate).not.toHaveBeenCalled();
+  await refreshUpdate();
+  expect(prepareUpdate).toHaveBeenCalledTimes(1);
+  await Promise.all([restartForUpdate(), restartForUpdate()]);
+  expect(installUpdate).toHaveBeenCalledTimes(1);
+  expect(installUpdate).toHaveBeenCalledWith('10.0.0', true);
+});
+
+it('allows retry after a failed download and never installs an unverified file', async () => {
+  checkUpdate.mockResolvedValue({ version: '10.0.1', notes: '', installed: true });
+  prepareUpdate.mockRejectedValueOnce(new Error('offline'));
+  await refreshUpdate();
+  expect(updateStage()).toBe('failed');
+  await restartForUpdate();
+  expect(installUpdate).not.toHaveBeenCalled();
+  await prepareAvailable();
+  expect(updateStage()).toBe('ready');
+});
+
+it('does not turn a portable copy into a background install', async () => {
+  checkUpdate.mockResolvedValue({ version: '10.0.2', notes: '', installed: false });
+  await refreshUpdate();
+  expect(prepareUpdate).not.toHaveBeenCalled();
+  expect(updateStage()).toBe('available');
 });

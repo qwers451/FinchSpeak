@@ -86,7 +86,9 @@ fn admit(budget: &Mutex<MediaRateLimiter>, bytes: usize) -> bool {
 /// Bound the whole send, including waiting for stream credit and acknowledgement. Dropping a
 /// Quinn writer implicitly finishes it, so an abandoned send must explicitly reset its buffers.
 async fn send_keyframe(connection: &quinn::Connection, header: &[u8; MEDIA_HEADER_SIZE], payload: Bytes) -> bool {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // Expire stale reliable IDRs before they spend seconds competing with
+    // their successors. The viewer still has time to request a replacement.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(950);
     let Ok(Ok(mut stream)) = tokio::time::timeout_at(deadline, connection.open_uni()).await else { return false };
     let result = tokio::time::timeout_at(deadline, async {
         stream.write_all(header).await.ok()?;
@@ -298,7 +300,21 @@ impl SfuRouter {
 
                     tokio::spawn(async move {
                         let len = (h_bytes.len() + p_bytes.len()) as u64;
+                        let started = Instant::now();
                         let sent = send_keyframe(&conn, &h_bytes, p_bytes).await;
+                        static SLOW_KEY: std::sync::LazyLock<WarnThrottle> = std::sync::LazyLock::new(WarnThrottle::default);
+                        if started.elapsed() >= Duration::from_millis(250)
+                            && SLOW_KEY.allow(Instant::now(), Duration::from_secs(5))
+                        {
+                            let path = conn.stats().path;
+                            tracing::warn!(
+                                key_ms = started.elapsed().as_millis() as u64, sent, len,
+                                rtt_ms = conn.rtt().as_millis() as u64, cwnd = path.cwnd,
+                                lost_packets = path.lost_packets, sent_packets = path.sent_packets,
+                                available = conn.datagram_send_buffer_space(),
+                                "Slow screen keyframe delivery"
+                            );
+                        }
                         if sent {
                             TRAFFIC.bytes_out.fetch_add(len, Ordering::Relaxed);
                         } else {
@@ -387,7 +403,7 @@ mod tests {
         let mut receive = tokio::time::timeout(Duration::from_secs(3), viewer.accept_uni()).await??;
         // The viewer stays connected and acknowledges packets, but does not consume the stream.
         // Its tiny stream window makes the body writer block instead of buffering the full frame.
-        let sent = tokio::time::timeout(Duration::from_secs(12), sending).await??;
+        let sent = tokio::time::timeout(Duration::from_secs(3), sending).await??;
         assert!(!sent, "a flow-control-blocked keyframe must expire");
         assert_eq!(gate.available_permits(), 1, "reset must release the queued body, including Quinn's buffers");
         let error = receive.read_to_end(8192).await.unwrap_err();

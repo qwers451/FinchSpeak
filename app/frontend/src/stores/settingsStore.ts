@@ -64,7 +64,7 @@ export interface OverlayPrefs {
 }
 
 export interface Prefs {
-  privacy: { shareActivity: boolean };
+  privacy: { shareActivity: boolean; trackGames: boolean };
   notifications: NotificationPrefs;
   appearance: AppearancePrefs;
   overlay: OverlayPrefs;
@@ -73,7 +73,7 @@ export interface Prefs {
 }
 
 export const DEFAULT_PREFS: Prefs = {
-  privacy: { shareActivity: true },
+  privacy: { shareActivity: true, trackGames: false },
   overlay: { enabled: true, opacity: 0.85, autoInGame: false, clickThrough: false },
   notifications: { mentions: true, allMessages: false, voiceJoin: true, replies: true, flockCalls: true, screenShares: true, sounds: true, voiceSounds: true, soundVolume: 0.6, soundSet: 'birds', ringtone: 'finch', ringSounds: true, flash: true },
   appearance: { theme: 'claude', snow: true, brandTheme161: true, claudeDefault17: true, customColors: DEFAULT_THEME_COLORS, language: 'ru', density: 'comfortable', textSize: 'medium', reduceMotion: false, speakingStyle: 'pulse', showMembers: true },
@@ -119,7 +119,7 @@ export function parsePrefs(raw: string | null): Prefs {
     if (until === null || (typeof until === 'number' && Number.isFinite(until))) muted[id] = until as number | null;
   }
   return {
-    privacy: { shareActivity: bool(saved.privacy?.shareActivity, d.privacy.shareActivity) },
+    privacy: { trackGames: saved.privacy?.trackGames === true, shareActivity: bool(saved.privacy?.shareActivity, d.privacy.shareActivity) },
     notifications: {
       mentions: bool(n.mentions, d.notifications.mentions),
       allMessages: bool(n.allMessages, d.notifications.allMessages),

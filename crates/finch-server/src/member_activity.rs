@@ -2,7 +2,17 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use finch_protocol::models::MemberActivitySummary;
+use finch_protocol::models::{GameTime, MemberActivitySummary};
+type Games = HashMap<(Uuid, i64, String), i64>;
+
+fn record_game(games: &mut Games, user: Uuid, title: &str, start: &mut i64, now: i64) {
+    while *start < now {
+        let day = start.div_euclid(DAY);
+        let end = now.min((day + 1) * DAY);
+        *games.entry((user, day, title.to_owned())).or_default() += end - *start;
+        *start = end;
+    }
+}
 use sqlx::SqlitePool;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -56,6 +66,9 @@ impl Member {
 
 #[derive(Default)]
 struct Journal {
+    opted: std::collections::HashSet<u32>,
+    playing: HashMap<Uuid, (u32, String, i64)>,
+    games: Games,
     peers: HashMap<u32, Peer>,
     members: HashMap<Uuid, Member>,
     daily: Daily,
@@ -64,6 +77,15 @@ struct Journal {
 }
 
 impl Journal {
+    fn game(&mut self, user: Uuid, active: Option<&(u32, String)>, at: i64) {
+        if let Some((_, title, mut since)) = self.playing.remove(&user) {
+            record_game(&mut self.games, user, &title, &mut since, at);
+        }
+        if let Some((id, title)) = active.filter(|(id, _)| self.opted.contains(id)) {
+            self.playing.insert(user, (*id, title.clone(), at));
+        }
+    }
+
     fn record(&mut self, user: Uuid, target: Target, mut start: i64, now: i64) {
         while start < now {
             let day = start.div_euclid(DAY);
@@ -129,6 +151,9 @@ impl Journal {
     }
 
     fn accrue(&mut self, now: i64) {
+        for (&user, (_, title, since)) in &mut self.playing {
+            record_game(&mut self.games, user, title, since, now);
+        }
         for (&user, member) in &mut self.members {
             member.accrue(user, now, &mut self.daily);
         }
@@ -165,15 +190,32 @@ impl MemberActivity {
         }
     }
 
+    pub fn tracking(&self, id: u32, user: Uuid, enabled: bool, active: Option<&(u32, String)>) {
+        let mut journal = self.journal();
+        if enabled { journal.opted.insert(id); } else { journal.opted.remove(&id); }
+        journal.game(user, active, now());
+    }
+
+    pub fn game_changed(&self, user: Uuid, active: Option<&(u32, String)>) {
+        self.journal().game(user, active, now());
+    }
+
     pub fn disconnected(&self, id: u32) {
         let mut journal = self.journal();
         let previous = journal.peers.get(&id).copied();
-        journal.update(id, previous, None, now());
+        let at = now();
+        journal.opted.remove(&id);
+        if let Some(peer) = previous
+            && journal.playing.get(&peer.user).is_some_and(|(owner, _, _)| *owner == id)
+        {
+            journal.game(peer.user, None, at);
+        }
+        journal.update(id, previous, None, at);
     }
 
     async fn save(&self, pool: &SqlitePool) -> Result<(), sqlx::Error> {
         let _database = self.database.lock().await;
-        let (daily, recap) = {
+        let (daily, recap, games) = {
             let mut journal = self.journal();
             let at = now();
             journal.accrue(at);
@@ -181,14 +223,17 @@ impl MemberActivity {
                 journal.record(user, target, start, at);
                 journal.active.insert((user, target), at);
             }
-            (std::mem::take(&mut journal.daily), std::mem::take(&mut journal.recap))
+            (std::mem::take(&mut journal.daily), std::mem::take(&mut journal.recap), std::mem::take(&mut journal.games))
         };
-        if daily.is_empty() && recap.is_empty() {
+        if daily.is_empty() && recap.is_empty() && games.is_empty() {
             return Ok(());
         }
-        let result = save_daily(pool, &daily, &recap).await;
+        let result = save_daily(pool, &daily, &recap, &games).await;
         if result.is_err() {
             let mut journal = self.journal();
+            for (key, seconds) in games {
+                *journal.games.entry(key).or_default() += seconds;
+            }
             for (key, seconds) in recap {
                 *journal.recap.entry(key).or_default() += seconds;
             }
@@ -222,9 +267,15 @@ impl MemberActivity {
         let _database = self.database.lock().await;
         let at = now();
         let start_day = days.map_or(0, |days| at.div_euclid(DAY) - days + 1);
+        let mut games = HashMap::<String, HashMap<String, i64>>::new();
         let pending = {
             let mut journal = self.journal();
             journal.accrue(at);
+            for ((user, day, title), seconds) in &journal.games {
+                if *day >= start_day {
+                    *games.entry(user.to_string()).or_default().entry(title.clone()).or_default() += seconds;
+                }
+            }
             let mut pending = HashMap::<_, Totals>::new();
             for (&(user, day), &totals) in &journal.daily {
                 if day >= start_day {
@@ -233,6 +284,11 @@ impl MemberActivity {
             }
             pending
         };
+        for (user, game, seconds) in sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT user_id, game, SUM(seconds) FROM member_game_daily WHERE day >= ? GROUP BY user_id, game"
+        ).bind(start_day).fetch_all(pool).await? {
+            *games.entry(user).or_default().entry(game).or_default() += seconds;
+        }
         let rows = sqlx::query_as::<_, (String, String, String, i64, i64, i64)>(
             "WITH activity AS (
                  SELECT user_id, SUM(online_seconds) AS online, SUM(voice_seconds) AS voice
@@ -252,7 +308,12 @@ impl MemberActivity {
         .await?;
         Ok(rows.into_iter().map(|(user_id, username, display_name, online, voice, message_count)| {
             let current = pending.get(&user_id).copied().unwrap_or_default();
+            let mut titles: Vec<_> = games.remove(&user_id).unwrap_or_default().into_iter()
+                .map(|(game, seconds)| GameTime { game, seconds }).collect();
+            titles.sort_by(|a, b| b.seconds.cmp(&a.seconds).then_with(|| a.game.cmp(&b.game)));
+            titles.truncate(10);
             MemberActivitySummary {
+                games: titles,
                 user_id, username, display_name, message_count, recap: None,
                 online_seconds: online + current.online,
                 voice_seconds: voice + current.voice,
@@ -261,8 +322,15 @@ impl MemberActivity {
     }
 }
 
-async fn save_daily(pool: &SqlitePool, daily: &Daily, recap: &RecapDaily) -> Result<(), sqlx::Error> {
+async fn save_daily(pool: &SqlitePool, daily: &Daily, recap: &RecapDaily, games: &Games) -> Result<(), sqlx::Error> {
     let mut transaction = pool.begin().await?;
+    for ((user, day, game), seconds) in games {
+        sqlx::query("INSERT INTO member_game_daily (user_id, day, game, seconds)
+            SELECT id, ?, ?, ? FROM users WHERE id = ?
+            ON CONFLICT(user_id, day, game) DO UPDATE SET seconds = seconds + excluded.seconds")
+            .bind(day).bind(game).bind(seconds).bind(user.to_string())
+            .execute(&mut *transaction).await?;
+    }
     for (&(user, day), totals) in daily {
         sqlx::query(
             "INSERT INTO member_activity_daily (user_id, day, online_seconds, voice_seconds)
@@ -314,6 +382,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn game_history_requires_consent_from_the_publishing_device() {
+        let user = Uuid::new_v4();
+        let mut journal = Journal::default();
+        let first = (1, "Portal".to_owned());
+        let other = (2, "Other".to_owned());
+        journal.game(user, Some(&first), DAY - 30);
+        journal.opted.insert(1);
+        journal.game(user, Some(&first), DAY - 10);
+        journal.accrue(DAY + 5);
+        journal.game(user, Some(&other), DAY + 10);
+        journal.accrue(DAY + 20);
+        assert_eq!(journal.games.len(), 2);
+        assert_eq!(journal.games[&(user, 0, first.1.clone())], 10);
+        assert_eq!(journal.games[&(user, 1, first.1)], 10);
+    }
+
+    #[test]
     fn overlaps_and_moves_count_once_and_split_at_utc_midnight() {
         let mut journal = Journal::default();
         let user = Uuid::new_v4();
@@ -351,7 +436,7 @@ mod tests {
         j.update(2, Some(b), Some(Peer {room: Some(6), ..b}), 25);
         j.update(3, Some(a), None, 30);
         assert_eq!(j.recap[&(a.user,Target::Companion(b.user),0)], 10);
-        save_daily(&pool, &j.daily, &j.recap).await.unwrap();
+        save_daily(&pool, &j.daily, &j.recap, &j.games).await.unwrap();
         let result = recap(&pool, &a.user.to_string(), 1970).await.unwrap();
         assert_eq!(result.companion.as_deref(), Some("Bob"));
         assert_eq!(result.favorite_channel.as_deref(), Some("Room"));
@@ -373,11 +458,18 @@ mod tests {
             ((user, today - 6), Totals { online: 60, voice: 20 }),
             ((user, today - 7), Totals { online: 120, voice: 50 }),
         ]);
+        tracker.journal().games = HashMap::from([
+            ((user, today - 6, "Portal".into()), 15),
+            ((user, today - 7, "Portal".into()), 20),
+        ]);
         tracker.save(&pool).await.unwrap();
         let restarted = MemberActivity::default();
+        restarted.journal().games.insert((user, today, "Portal".into()), 5);
         let recent = restarted.summary(&pool, Some(7)).await.unwrap();
+        assert_eq!(recent[0].games[0].seconds, 20);
         assert_eq!((recent[0].online_seconds, recent[0].voice_seconds), (60, 20));
         let all_time = restarted.summary(&pool, None).await.unwrap();
+        assert_eq!(all_time[0].games[0].seconds, 40);
         assert_eq!((all_time[0].online_seconds, all_time[0].voice_seconds), (180, 70));
         sqlx::query("UPDATE users SET banned_at = 1").execute(&pool).await.unwrap();
         assert!(restarted.summary(&pool, None).await.unwrap().is_empty());

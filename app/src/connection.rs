@@ -717,7 +717,7 @@ fn is_watching(state: &AppState, header: &MediaHeader) -> bool {
 pub(crate) struct VideoBacklog {
     channel: Option<u32>,
     ticket: u32,
-    waiting: std::collections::VecDeque<(u32, Instant)>,
+    waiting: std::collections::VecDeque<(u32, Instant, bool)>,
     needs_key: bool,
 }
 
@@ -725,14 +725,14 @@ impl VideoBacklog {
     pub(crate) fn ack(&mut self, ticket: u32) {
         // Tauri delivers each channel in order. A later callback also proves that
         // earlier frames arrived, even when their acknowledgement IPC was lost.
-        if let Some(index) = self.waiting.iter().position(|(id, _)| *id == ticket) {
+        if let Some(index) = self.waiting.iter().position(|(id, _, _)| *id == ticket) {
             self.waiting.drain(..=index);
         }
     }
 
     fn failed_send(&mut self, ticket: u32) {
         // A failed send proves nothing about the frames still in flight.
-        self.waiting.retain(|(id, _)| *id != ticket);
+        self.waiting.retain(|(id, _, _)| *id != ticket);
         self.needs_key = true;
     }
 
@@ -742,14 +742,19 @@ impl VideoBacklog {
             self.waiting.clear();
             self.needs_key = true;
         }
-        let stale = self.waiting.front().is_some_and(|(_, at)| now.duration_since(*at) >= Duration::from_millis(180));
-        if self.waiting.len() >= 7 || (!key && (self.needs_key || self.waiting.len() >= 6 || stale)) {
+        // Keep old tickets charged to the memory bound, but a new IDR no
+        // longer depends on them. Only age the current prediction chain.
+        const BURST: usize = 8;
+        let stale = self.waiting.iter().rev().find(|entry| entry.2)
+            .or_else(|| self.waiting.front())
+            .is_some_and(|(_, at, _)| now.duration_since(*at) >= Duration::from_millis(180));
+        if self.waiting.len() > BURST || (!key && (self.needs_key || self.waiting.len() >= BURST || stale)) {
             self.needs_key = true;
             return None;
         }
         self.needs_key = false;
         self.ticket = self.ticket.wrapping_add(1);
-        self.waiting.push_back((self.ticket, now));
+        self.waiting.push_back((self.ticket, now, key));
         Some(self.ticket)
     }
 }
@@ -889,6 +894,17 @@ mod tests {
     }
 
     #[test]
+    fn recovery_key_starts_a_new_age_budget_without_releasing_inflight_slots() {
+        let mut q = VideoBacklog::default();
+        let now = Instant::now();
+        q.reserve(1, true, now).unwrap();
+        let later = now + Duration::from_millis(250);
+        q.reserve(1, true, later).unwrap();
+        assert!(q.reserve(1, false, later).is_some());
+        assert_eq!(q.waiting.len(), 3);
+    }
+
+    #[test]
     fn demo_regression_failed_ipc_is_not_a_delivery_ack() {
         let now = Instant::now();
         let mut q = VideoBacklog::default();
@@ -903,10 +919,10 @@ mod tests {
     fn bounded_ipc_preserves_a_recovery_slot_and_rejects_late_acks() {
         let now = Instant::now();
         let mut q = VideoBacklog::default();
-        for n in 0..6 { assert!(q.reserve(1, n == 0, now).is_some()); }
+        for n in 0..8 { assert!(q.reserve(1, n == 0, now).is_some()); }
         for _ in 0..65 { assert!(q.reserve(1, false, now).is_none()); }
         assert!(q.reserve(1, true, now).is_some());
-        assert_eq!(q.waiting.len(), 7);
+        assert_eq!(q.waiting.len(), 9);
         let id = q.reserve(2, true, now).unwrap();
         q.ack(1);
         assert!(q.reserve(2, false, now + Duration::from_millis(181)).is_none());

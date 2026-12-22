@@ -303,6 +303,13 @@ impl SessionManager {
             .collect()
     }
 
+    pub fn set_game_tracking(&self, peer_id: u32, enabled: bool) {
+        let activities = self.activities.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(session) = self.sessions.get(&peer_id) {
+            self.member_activity.tracking(peer_id, session.user_id, enabled, activities.get(&session.user_id));
+        }
+    }
+
     /// Clears always bypass the nonempty update cooldown so privacy changes take effect at once.
     pub fn set_activity(&self, peer_id: u32, game: Option<&str>, now: std::time::Instant) {
         let game = game.map(|title| title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect::<String>())
@@ -324,6 +331,7 @@ impl SessionManager {
             None if activities.get(&user_id).is_some_and(|(owner, _)| *owner == peer_id) => { activities.remove(&user_id); }
             None => return,
         }
+        self.member_activity.game_changed(user_id, activities.get(&user_id));
         if previous != game {
             self.broadcast_control(&ServerMessage::ActivityChanged { user_id, game });
         }

@@ -7,6 +7,9 @@ import type { Notice, AuditEntry, DeviceSession, Role, SearchHit, ServerHealth, 
 
 const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
+export interface ClientUpdate { version: string; notes: string; installed: boolean }
+export interface UpdateProgress { downloaded: number; total: number | null }
+
 let browserToken: string | null = null;
 let browserServerUrl = 'https://127.0.0.1:8443';
 let browserUser: User | null = null;
@@ -30,8 +33,8 @@ const roomOperation = () => ({ expectedSession: nativeSessionGeneration(), attem
 export const api = {
   winterTree: (): Promise<WinterTreeState> => isTauri() ? invoke('winter_tree') : browserTree(),
   decorateTree: (style: string): Promise<WinterTreeState> => isTauri() ? invoke('decorate_tree', { style }) : browserTree(style),
-  setActivitySharing: async (sessionGeneration: number, peerId: number, enabled: boolean, revision: number): Promise<void> => {
-    if (isTauri()) await invoke('set_activity_sharing', { sessionGeneration, peerId, enabled, revision });
+  setActivitySharing: async (sessionGeneration: number, peerId: number, enabled: boolean, revision: number, trackGames = false): Promise<void> => {
+    if (isTauri()) await invoke('set_activity_sharing', { sessionGeneration, peerId, enabled, revision, trackGames });
   },
   // Auth
   login: async (serverUrl: string, username: string, password: string, remember = false): Promise<User> => {
@@ -125,7 +128,7 @@ export const api = {
     const response = await fetch(`${browserServerUrl}/api/state`, { headers: { Authorization: `Bearer ${browserToken}` } });
     if (!response.ok) return null;
     const state: { features?: string[] } = await response.json();
-    return (state.features ?? []).filter((name) => ['member_activity', 'long_chat_messages', 'winter_tree'].includes(name));
+    return (state.features ?? []).filter((name) => ['member_activity', 'game_stats', 'long_chat_messages', 'winter_tree'].includes(name));
   },
 
   memberActivity: async (period: ActivityPeriod): Promise<MemberActivitySummary[]> => {
@@ -636,13 +639,20 @@ export const api = {
     return 'dev';
   },
 
-  checkUpdate: async (): Promise<{ version: string; notes: string } | null> => {
+  checkUpdate: async (): Promise<ClientUpdate | null> => {
     if (isTauri()) return invoke('check_update');
     return null;
   },
 
-  installUpdate: async (): Promise<void> => {
-    if (isTauri()) return invoke('install_update');
+  prepareUpdate: async (version: string, onProgress: (value: UpdateProgress) => void): Promise<void> => {
+    if (!isTauri()) return;
+    const progress = new IpcChannel<UpdateProgress>();
+    progress.onmessage = onProgress;
+    return invoke('prepare_update', { version, progress });
+  },
+
+  installUpdate: async (version: string, installed: boolean): Promise<void> => {
+    if (isTauri()) return invoke('install_update', { version, installed });
   },
 
   testMicrophone: async (seconds = 3): Promise<void> => {

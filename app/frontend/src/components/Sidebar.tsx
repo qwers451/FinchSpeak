@@ -126,7 +126,7 @@ export function ChannelDialogs(props: { dialog: ChannelDialog; onClose: () => vo
   );
 }
 
-export function Sidebar(props: { onOpenTree?: () => void; onOpenActivity?: () => void }) {
+export function Sidebar(props: { onOpenTree?: () => void }) {
   const [dragged, setDragged] = createSignal<VoiceDrag | null>(null);
   const [dropChannel, setDropChannel] = createSignal<string | null>(null);
   const dragStart = (event: DragEvent, participant: VoiceParticipant) => {
@@ -173,11 +173,6 @@ export function Sidebar(props: { onOpenTree?: () => void; onOpenActivity?: () =>
 
       <nav class="nav">
           <Show when={props.onOpenTree}>{(open) => <WinterEntry open={open()} />}</Show>
-        <Show when={props.onOpenActivity}>
-          <Button size="sm" variant="ghost" icon="clock" class="member-activity-entry" onClick={props.onOpenActivity}>
-            {t('Server activity')}
-          </Button>
-        </Show>
         <div class="cat">
       <button type="button" class="cat-toggle" aria-expanded={!collapsed().text} onClick={() => toggleCategory('text')}>
             <Icon name={collapsed().text ? 'chev-r' : 'chev-d'} />{t('Text channels')}

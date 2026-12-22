@@ -173,6 +173,8 @@ pub enum ClientMessage {
     SubscribeScreenPeer { target_user_id: Uuid, target_peer_id: u32, attempt_id: u64 },
     UnsubscribeScreenPeer { target_peer_id: u32 },
     ConfirmScreenSubscription { target_user_id: Uuid, target_peer_id: u32, attempt_id: u64, epoch: u8 },
+    /// Session-only consent on servers advertising game_stats.
+    SetGameTracking { enabled: bool },
 }
 
 // ─── Server → Client ────────────────────────────────────────────────────────

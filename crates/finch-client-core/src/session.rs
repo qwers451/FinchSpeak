@@ -128,6 +128,56 @@ pub async fn send_keyframe_on(connection: &Connection, header: &MediaHeader, dat
     Ok(())
 }
 
+/// How long a live key frame may take to be acknowledged before a newer one is worth more.
+const LIVE_KEYFRAME_DEADLINE: Duration = Duration::from_millis(950);
+
+/// What became of a key frame sent with [`send_live_keyframe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveKeyframe {
+    /// The server has it, or answered that nobody needs it.
+    Done,
+    /// Withdrawn because `obsolete` changed.
+    Superseded,
+    /// Not delivered in time, or the connection failed.
+    Lost,
+}
+
+/// [`send_keyframe_on`] for a running share. Quinn accepts a whole key frame into its buffers at
+/// once and would retransmit it for as long as it takes, so on a slow uplink expired key frames
+/// starve the ones that replace them. An undelivered one is reset after a deadline, or as soon as
+/// `obsolete` changes.
+pub async fn send_live_keyframe(
+    connection: &Connection,
+    header: &MediaHeader,
+    data: bytes::Bytes,
+    mut obsolete: tokio::sync::watch::Receiver<u32>,
+) -> LiveKeyframe {
+    let deadline = tokio::time::Instant::now() + LIVE_KEYFRAME_DEADLINE;
+    let Ok(Ok(mut stream)) = tokio::time::timeout_at(deadline, connection.open_uni()).await else {
+        return LiveKeyframe::Lost;
+    };
+    let delivery = async {
+        let stopped = |e: &quinn::WriteError| matches!(e, quinn::WriteError::Stopped(_));
+        for part in [bytes::Bytes::copy_from_slice(&header.to_bytes()), data] {
+            if let Err(e) = stream.write_chunk(part).await {
+                return if stopped(&e) { LiveKeyframe::Done } else { LiveKeyframe::Lost };
+            }
+        }
+        let _ = stream.finish();
+        // Resolves once everything is acknowledged, or the server stops the stream.
+        if stream.stopped().await.is_ok() { LiveKeyframe::Done } else { LiveKeyframe::Lost }
+    };
+    let outcome = tokio::select! {
+        result = tokio::time::timeout_at(deadline, delivery) => result.unwrap_or(LiveKeyframe::Lost),
+        Ok(()) = obsolete.changed() => LiveKeyframe::Superseded,
+    };
+    if outcome != LiveKeyframe::Done {
+        // Dropping the stream would finish it and keep retransmitting.
+        let _ = stream.reset(0u32.into());
+    }
+    outcome
+}
+
 /// Connect, authenticate with `params.token`, and start the session I/O tasks.
 pub async fn connect(
     params: ConnectParams,
