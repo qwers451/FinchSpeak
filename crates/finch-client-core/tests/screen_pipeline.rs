@@ -222,6 +222,41 @@ fn stalled_first_idr_reports_congestion_before_the_normal_retry() {
     assert_eq!(v.on_keyframe(&key_header(10), payload(), t + Duration::from_millis(1110)).len(), 2);
 }
 
+/// 60 FPS with a key frame every ten frames; `lost` decides which deltas never arrive.
+/// Returns the loss reports made during each second.
+fn loss_reports(seconds: u32, lost: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut v = ScreenViewer::new();
+    let t0 = Instant::now();
+    let mut reports = vec![0; seconds as usize];
+    for i in 0..seconds * 60 {
+        let now = t0 + Duration::from_micros(u64::from(i) * 16_667);
+        if i % 10 == 0 {
+            v.on_keyframe(&key_header(i as u16), payload(), now);
+        } else if !lost(i) {
+            v.on_delta_fragment(&delta_header(i as u16), payload(), now);
+        }
+        v.tick(now);
+        if v.take_keyframe_request(now) && v.has_network_gap() {
+            reports[(i / 60) as usize] += 1;
+        }
+    }
+    reports
+}
+
+#[test]
+fn a_slide_show_of_key_frames_is_reported_as_congestion() {
+    // Every key frame arrives in time, every delta between them is lost.
+    let reports = loss_reports(6, |i| (120..240).contains(&i));
+    assert_eq!(reports[..2], [0, 0]);
+    assert!(reports[3] >= 1 && reports[2] + reports[3] + reports[4] >= 2, "{reports:?}");
+    assert_eq!(reports[5], 0, "healthy again: {reports:?}");
+}
+
+#[test]
+fn ordinary_packet_loss_is_not_reported_as_congestion() {
+    assert_eq!(loss_reports(5, |i| i % 60 == 33).iter().sum::<u32>(), 0);
+}
+
 #[test]
 fn viewer_notices_a_missing_frame_and_waits_for_a_new_keyframe() {
     let mut v = ScreenViewer::new();

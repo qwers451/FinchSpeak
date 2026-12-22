@@ -157,7 +157,7 @@ export interface WindowSource {
   is_minimized?: boolean;
 }
 
-export type ShareBitrate = 2000 | 8000;
+export type ShareBitrate = 2000 | 4000 | 6000 | 8000 | 10000 | 12000;
 
 export interface ScreenSources {
   monitors: MonitorSource[];

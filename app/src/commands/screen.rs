@@ -27,7 +27,7 @@ fn share_fps(requested: Option<u8>) -> u8 {
 /// Keep arbitrary IPC values out of the encoder. Other callers retain automatic sizing.
 fn share_bitrate(bitrate_kbps: Option<u32>) -> Option<u32> {
     match bitrate_kbps {
-        Some(rate @ (2_000 | 8_000)) => Some(rate * 1_000),
+        Some(rate @ (2_000 | 4_000 | 6_000 | 8_000 | 10_000 | 12_000)) => Some(rate * 1_000),
         _ => None,
     }
 }

@@ -25,6 +25,8 @@ use finch_screen::{
 };
 use thiserror::Error;
 
+use crate::session::LiveKeyframe;
+
 /// Normal retries. A confirmed stall can use the server’s second slot per second.
 pub const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 /// A key frame stream that has not finished after this long is given up on.
@@ -60,9 +62,9 @@ impl ShareConfig {
     /// The largest picture this share sends.
     pub fn size_limit(&self) -> (u32, u32) {
         if self.fps > 30 {
-            // Reserve headroom for keyframes and recovery packets. The explicit
-            // high bitrate preset keeps full HD for links that can carry it.
-            if self.bitrate_bps.unwrap_or(0) < 8_000_000 {
+            // Below 6 Mbps full HD motion has too few bits per pixel: fewer, cleaner
+            // pixels look better. Automatic starts at full HD and adapts.
+            if self.bitrate_bps.is_some_and(|rate| rate < 6_000_000) {
                 return (1280, 720);
             }
             (MAX_WIDTH_60, MAX_HEIGHT_60)
@@ -75,7 +77,7 @@ impl ShareConfig {
 fn default_bitrate(width: u32, height: u32, fps: u8) -> u32 {
     if fps > 30 {
         let bits = u64::from(width) * u64::from(height) * u64::from(fps) / 18;
-        return bits.clamp(1_000_000, 10_000_000) as u32;
+        return bits.clamp(1_000_000, 6_000_000) as u32;
     }
     let bits = u64::from(width) * u64::from(height) * u64::from(fps) / 12;
     bits.clamp(1_000_000, 8_000_000) as u32
@@ -129,9 +131,14 @@ pub struct ScreenPacketizer {
     last_event_ms: u32,
     last_congestion_cut: Option<u32>,
     last_viewer_stall: Option<u32>,
-    /// Time and rate before the last upward step.
-    recovery_trial: Option<(u32, u32)>,
+    /// The last reduction below a rate that had been playing, not the undoing of a failed raise.
+    last_reduction: Option<u32>,
+    /// The last upward step, while it may still turn out to be too much.
+    recovery_trial: Option<RecoveryTrial>,
     recovery_wait_ms: u32,
+    /// When quality last went up; a reduction soon after makes the next attempt wait longer.
+    last_raise: Option<u32>,
+    failed_raises: u32,
     /// Current limit, never larger than the original share.
     size_limit: (u32, u32),
     /// The bitrate was picked from the picture size (not given in the config).
@@ -142,8 +149,32 @@ pub struct ScreenPacketizer {
 const LOSSES_TO_DEGRADE: usize = 3;
 const LOSS_WINDOW_MS: u32 = 10_000;
 /// Calm for this long raises the bitrate again.
-const CALM_BEFORE_RECOVERY_MS: u32 = 30_000;
+const CALM_BEFORE_RECOVERY_MS: u32 = 12_000;
+/// Longest wait after repeated failures to raise the quality.
+const MAX_RECOVERY_WAIT_MS: u32 = 300_000;
+/// A reduction this soon after a raise counts as a failed raise.
+const RAISE_PROVEN_MS: u32 = 60_000;
+/// Calm required after an isolated loss, which says little about the capacity.
+const CALM_AFTER_ISOLATED_LOSS_MS: u32 = 4_000;
+/// Another stall within this time of a reduction means the reduction was not enough.
+const CONTINUED_STALL_MS: u32 = 10_000;
+/// Reports this soon after a reduction still describe the old queue.
+const QUEUE_DRAIN_MS: u32 = 1_800;
 const MIN_BITRATE_BPS: u32 = 500_000;
+/// Sustained overload moves faster streams to this rate and 720p.
+const CONGESTED_BITRATE_BPS: u32 = 3_000_000;
+/// Full HD at 60 FPS returns once the rate is back to this (or to the start rate, if lower).
+const FULL_HD_60_RETURN_BPS: u32 = 5_000_000;
+/// 720p returns at this rate, or at half of the start rate if that is lower.
+const HD_RETURN_BPS: u32 = 1_500_000;
+
+/// What to go back to when an upward step fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecoveryTrial {
+    at_ms: u32,
+    prior_bps: u32,
+    prior_limit: (u32, u32),
+}
 
 impl ScreenPacketizer {
     pub fn new(config: ShareConfig, channel_id: u32, sender_peer_id: u32) -> Self {
@@ -176,8 +207,11 @@ impl ScreenPacketizer {
             last_event_ms: 0,
             last_congestion_cut: None,
             last_viewer_stall: None,
+            last_reduction: None,
             recovery_trial: None,
             recovery_wait_ms: CALM_BEFORE_RECOVERY_MS,
+            last_raise: None,
+            failed_raises: 0,
             size_limit: config.size_limit(),
             auto_bitrate: config.bitrate_bps.is_none(),
         }
@@ -239,7 +273,7 @@ impl ScreenPacketizer {
     /// simultaneous reports and distinguish a sustained stall from a single
     /// dropped frame. A long sequence of small cuts restarts FFmpeg each time.
     fn report_viewer_loss(&mut self, now: u32) {
-        if self.last_congestion_cut.is_some_and(|t| now.wrapping_sub(t) < 1_800) {
+        if self.last_congestion_cut.is_some_and(|t| now.wrapping_sub(t) < QUEUE_DRAIN_MS) {
             return;
         }
         self.upgrade = None;
@@ -249,45 +283,84 @@ impl ScreenPacketizer {
         let Some(rate) = self.bitrate_bps else { return };
         if !since.is_some_and(|ms| ms <= 1_600) {
             // Scattered packet loss does not imply a sustained capacity change.
-            self.last_event_ms = now;
+            // Ask for a short calm, without restarting the whole recovery wait.
+            let credit = self.recovery_wait_ms.saturating_sub(CALM_AFTER_ISOLATED_LOSS_MS);
+            if now.wrapping_sub(self.last_event_ms) > credit {
+                self.last_event_ms = now.wrapping_sub(credit);
+            }
             return;
         }
+        let continuing = self.last_reduction.is_some_and(|t| now.wrapping_sub(t) <= CONTINUED_STALL_MS);
         self.last_viewer_stall = None;
         self.losses_ms.clear();
         self.last_congestion_cut = Some(now);
         self.last_event_ms = now;
-        let prior = self.failed_trial(now).filter(|&prior| prior < rate);
+        let trial = self.failed_trial(now)
+            .filter(|t| t.prior_bps < rate || t.prior_limit != self.size_limit);
         let backup = self.rollback.take();
-        let next = prior
-            .unwrap_or_else(|| (rate / 2).clamp(MIN_BITRATE_BPS, 1_000_000).min(rate));
+        if let Some(trial) = trial {
+            // The step up did not hold. Return to exactly what played before it.
+            if trial.prior_limit != self.size_limit {
+                self.push_limit(trial.prior_limit);
+            }
+            self.set_bitrate(trial.prior_bps);
+            if let Some(previous) = backup.and_then(|rx| rx.try_recv().ok()) {
+                self.encoder = Some(previous);
+                self.force_key = false;
+            }
+            return;
+        }
+        self.last_reduction = Some(now);
+        let next = if rate <= CONGESTED_BITRATE_BPS {
+            // Two reductions were not enough: the link is narrow. Do not keep the viewer
+            // frozen through many small steps.
+            if continuing { rate / 3 } else { rate / 2 }
+        } else if continuing {
+            CONGESTED_BITRATE_BPS
+        } else {
+            // First try fewer bits for the same picture: 8 to 6 Mbps keeps full HD.
+            (rate / 4 * 3).max(CONGESTED_BITRATE_BPS)
+        }.max(MIN_BITRATE_BPS).min(rate);
         let limit = if next < 900_000 { (960, 540) } else { (1280, 720) };
-        if self.size_limit.0 > limit.0 || self.size_limit.1 > limit.1 {
-            self.lower_resolution(limit, now);
+        if (continuing || next < CONGESTED_BITRATE_BPS)
+            && (self.size_limit.0 > limit.0 || self.size_limit.1 > limit.1)
+        {
+            self.push_limit(limit);
         }
         self.set_bitrate(next);
-        if prior.is_some()
-            && let Some(previous) = backup.and_then(|rx| rx.try_recv().ok())
-        {
-            self.encoder = Some(previous);
-            self.force_key = false;
-        }
     }
 
-    fn failed_trial(&mut self, now: u32) -> Option<u32> {
-        let (at, rate) = self.recovery_trial.take()?;
-        if now.wrapping_sub(at) > LOSS_WINDOW_MS { return None; }
-        // Do not oscillate every 30 s when a quality probe failed.
-        self.recovery_wait_ms = 4 * CALM_BEFORE_RECOVERY_MS;
-        Some(rate)
+    /// Quality goes down at `now`. Returns the upward step it undoes, if that was recent, and
+    /// makes the next attempt wait longer each time, so a limited link does not oscillate.
+    fn failed_trial(&mut self, now: u32) -> Option<RecoveryTrial> {
+        if let Some(raised) = self.last_raise.take() {
+            if now.wrapping_sub(raised) <= RAISE_PROVEN_MS {
+                self.failed_raises += 1;
+                self.recovery_wait_ms = self.failed_wait();
+            } else {
+                self.failed_raises = 0;
+            }
+        }
+        self.recovery_trial.take().filter(|t| now.wrapping_sub(t.at_ms) <= LOSS_WINDOW_MS)
+    }
+
+    /// 48, 96, 192 and then 300 seconds.
+    fn failed_wait(&self) -> u32 {
+        let doublings = self.failed_raises.saturating_sub(1).min(3);
+        ((4 * CALM_BEFORE_RECOVERY_MS) << doublings).min(MAX_RECOVERY_WAIT_MS)
     }
 
     fn lower_resolution(&mut self, limit: (u32, u32), now_ms: u32) {
         self.upgrade = None;
         self.rollback = None;
         self.failed_trial(now_ms);
+        self.push_limit(limit);
+        self.last_event_ms = now_ms;
+    }
+
+    fn push_limit(&mut self, limit: (u32, u32)) {
         self.previous_limits.push(self.size_limit);
         self.size_limit = limit;
-        self.last_event_ms = now_ms;
     }
 
     fn set_bitrate(&mut self, rate: u32) {
@@ -307,13 +380,25 @@ impl ScreenPacketizer {
         }
         let next = rate.saturating_add(rate / 4).min(start);
         let limit = self.previous_limits.last().copied()
-            .filter(|_| next >= start / 2).unwrap_or(self.size_limit);
+            .filter(|&(width, _)| {
+                let full_hd_60 = self.config.fps > 30 && width >= MAX_WIDTH_60;
+                next >= if full_hd_60 {
+                    FULL_HD_60_RETURN_BPS.min(start)
+                } else if width <= 1280 {
+                    HD_RETURN_BPS.min(start / 2)
+                } else {
+                    start / 2
+                }
+            }).unwrap_or(self.size_limit);
         Some((next, limit))
     }
 
     fn maybe_recover(&mut self, now: u32) {
         let Some((rate, limit)) = self.recovery_step(now) else { return };
-        self.recovery_trial = self.bitrate_bps.map(|prior| (now, prior));
+        self.recovery_trial = self.bitrate_bps.map(|prior_bps| RecoveryTrial {
+            at_ms: now, prior_bps, prior_limit: self.size_limit,
+        });
+        self.last_raise = Some(now);
         self.recovery_wait_ms = CALM_BEFORE_RECOVERY_MS;
         if limit != self.size_limit {
             self.previous_limits.pop();
@@ -324,7 +409,7 @@ impl ScreenPacketizer {
     }
 
     fn try_upgrade(&mut self, frame: &RawFrame, now: u32) -> Option<finch_screen::EncodedFrame> {
-        if self.recovery_trial.is_some_and(|(at, _)| now.wrapping_sub(at) > LOSS_WINDOW_MS) {
+        if self.recovery_trial.is_some_and(|t| now.wrapping_sub(t.at_ms) > LOSS_WINDOW_MS) {
             self.recovery_trial = None;
             self.rollback = None;
         }
@@ -664,7 +749,23 @@ pub struct ScreenViewer {
     last_request: Option<Instant>,
     stream: Option<(MediaHeader, Instant)>,
     stats: ViewerStats,
+    health: Option<HealthWindow>,
+    congested: bool,
 }
+
+/// Frames the sender produced against frames that could be shown.
+///
+/// On an overloaded link periodic key frames may all arrive while most deltas between them are
+/// discarded. Each key frame closes the gap, so gaps alone never report such a slide show.
+struct HealthWindow {
+    since: Instant,
+    first_id: u16,
+    released: u32,
+}
+
+const HEALTH_WINDOW: Duration = Duration::from_secs(1);
+/// Fewer missing frames than this in a window are ordinary packet loss.
+const CONGESTED_MISSING: u32 = 12;
 
 impl ScreenViewer {
     pub fn new() -> Self {
@@ -685,17 +786,20 @@ impl ScreenViewer {
     pub fn reset_decoder(&mut self) {
         self.lose_sync();
         self.gap = false;
+        self.health = None;
+        self.congested = false;
     }
 
-    pub fn has_network_gap(&self) -> bool { self.gap }
+    pub fn has_network_gap(&self) -> bool { self.gap || self.congested }
 
     pub fn take_stats(&mut self) -> ViewerStats {
         std::mem::take(&mut self.stats)
     }
 
     pub fn take_keyframe_request(&mut self, now: Instant) -> bool {
-        let retry = if self.gap { Duration::from_millis(525) } else { KEYFRAME_REQUEST_INTERVAL };
-        if !self.gap && (self.synced || self.stream.is_some())
+        let gap = self.has_network_gap();
+        let retry = if gap { Duration::from_millis(525) } else { KEYFRAME_REQUEST_INTERVAL };
+        if !gap && (self.synced || self.stream.is_some())
             || self.last_request.is_some_and(|at| now.duration_since(at) < retry)
         {
             return false;
@@ -789,10 +893,24 @@ impl ScreenViewer {
         }
         if self.pending.is_empty() { self.gap = false; }
         self.stats.frames += frames.len() as u32;
+        if let Some(health) = self.health.as_mut() { health.released += frames.len() as u32; }
         self.stats.bytes += frames.iter().map(|frame| frame.data.len()).sum::<usize>();
     }
 
+    fn update_health(&mut self, now: Instant) {
+        let Some(last_id) = self.last.map(|last| last.frame_id) else { return };
+        if let Some(health) = &self.health {
+            if now.duration_since(health.since) < HEALTH_WINDOW { return; }
+            let sent = u32::from(last_id.wrapping_sub(health.first_id));
+            // Older senders restart their frame IDs; such a window says nothing.
+            let missing = if sent <= 1_000 { sent.saturating_sub(health.released) } else { 0 };
+            self.congested = missing >= CONGESTED_MISSING && missing > health.released;
+        }
+        self.health = Some(HealthWindow { since: now, first_id: last_id, released: 0 });
+    }
+
     pub fn tick(&mut self, now: Instant) {
+        self.update_health(now);
         if let Some((_, started)) = self.stream {
             let age = now.duration_since(started);
             if age >= KEYFRAME_STREAM_TIMEOUT {
@@ -1285,6 +1403,7 @@ impl ScreenSharer {
                     // Track encoding cost separately from the reported frame and bitrate statistics.
                     let mut load = EncodeLoad::default();
                     let (key_done, writes) = std::sync::mpsc::channel::<Result<usize, ()>>();
+                    let quality_cuts = tokio::sync::watch::Sender::new(0u32);
                     let mut fallback_since = Instant::now();
                     let reason = loop {
                         if stop_flag.load(Ordering::Relaxed) {
@@ -1350,7 +1469,12 @@ impl ScreenSharer {
                             };
                             let timestamp = started.elapsed().as_millis() as u32;
                             if loss_flag.swap(false, Ordering::Relaxed) {
+                                let before = packetizer.bitrate_bps();
                                 packetizer.report_viewer_loss(timestamp);
+                                if packetizer.bitrate_bps() < before {
+                                    // The replacement encoder starts with its own key frame.
+                                    quality_cuts.send_modify(|cuts| *cuts = cuts.wrapping_add(1));
+                                }
                             }
                             // If the first download completed mid-share, switch on a frame
                             // boundary. Preserve the stream epoch, frame IDs and network budget.
@@ -1382,10 +1506,16 @@ impl ScreenSharer {
                                     let done = key_done.clone();
                                     last_sent = Instant::now();
                                     let connection = connection.clone();
+                                    let obsolete = quality_cuts.subscribe();
                                     runtime.spawn(async move {
-                                        let sent = tokio::time::timeout(Duration::from_secs(3),
-                                            crate::session::send_keyframe_on(&connection, &header, &data)).await;
-                                        let _ = done.send(if matches!(sent, Ok(Ok(()))) { Ok(data.len()) } else { Err(()) });
+                                        let len = data.len();
+                                        let sent = crate::session::send_live_keyframe(&connection, &header, data, obsolete).await;
+                                        let _ = match sent {
+                                            LiveKeyframe::Done => done.send(Ok(len)),
+                                            LiveKeyframe::Lost => done.send(Err(())),
+                                            // Its replacement is already on the way; do not ask for another.
+                                            LiveKeyframe::Superseded => Ok(()),
+                                        };
                                     });
                                 }
                                 Ok(OutgoingVideo::Delta(datagrams)) => {
@@ -1847,6 +1977,81 @@ mod tests {
         for i in 1..=5 { p.maybe_recover(14_450 + i * 12_000); }
         assert_eq!(p.bitrate_bps(), Some(8_000_000));
         assert_eq!(p.size_limit, (1920, 1080));
+    }
+
+    fn stall(p: &mut ScreenPacketizer, at: u32) {
+        p.report_viewer_loss(at);
+        p.report_viewer_loss(at + 600);
+    }
+
+    #[test]
+    fn a_narrow_link_reaches_a_playable_rate_in_three_reductions() {
+        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }, 1, 2);
+        let mut rates = Vec::new();
+        for at in [1_000, 4_000, 7_000, 10_000, 13_000] {
+            stall(&mut p, at);
+            rates.push(p.bitrate_bps().unwrap());
+        }
+        assert_eq!(rates, [6_000_000, 3_000_000, 1_000_000, 500_000, 500_000]);
+        assert_eq!(p.size_limit, (960, 540));
+    }
+
+    #[test]
+    fn a_failed_return_to_full_hd_restores_720p_and_waits_longer_each_time() {
+        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(6_000_000) }, 1, 2);
+        stall(&mut p, 1_000);
+        assert_eq!((p.bitrate_bps(), p.size_limit), (Some(4_500_000), (1920, 1080)));
+        stall(&mut p, 4_000);
+        assert_eq!((p.bitrate_bps(), p.size_limit), (Some(3_000_000), (1280, 720)));
+        let mut now = 4_600;
+        let mut waits = Vec::new();
+        for _ in 0..5 {
+            // Climb until full HD is back, then fail.
+            let calm_since = now;
+            let mut first = true;
+            while p.size_limit != (1920, 1080) {
+                now += 1_000;
+                let before = p.bitrate_bps();
+                p.maybe_recover(now);
+                if first && p.bitrate_bps() != before {
+                    waits.push((now - calm_since) / 1_000);
+                    first = false;
+                }
+            }
+            let playable = p.recovery_trial.unwrap();
+            now += 2_000;
+            stall(&mut p, now);
+            now += 600;
+            assert_eq!(p.size_limit, (1280, 720));
+            assert_eq!(p.bitrate_bps(), Some(playable.prior_bps));
+        }
+        assert_eq!(waits, [12, 48, 96, 192, 300]);
+    }
+
+    #[test]
+    fn a_stall_right_after_undoing_a_raise_is_a_first_reduction() {
+        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(4_000_000) }, 1, 2);
+        stall(&mut p, 1_000);
+        stall(&mut p, 12_000);
+        assert_eq!(p.bitrate_bps(), Some(1_500_000));
+        p.maybe_recover(25_000);
+        assert_eq!(p.bitrate_bps(), Some(1_875_000));
+        stall(&mut p, 27_000);
+        assert_eq!(p.bitrate_bps(), Some(1_500_000));
+        stall(&mut p, 30_000);
+        assert_eq!(p.bitrate_bps(), Some(750_000), "half, not a third");
+    }
+
+    #[test]
+    fn isolated_losses_do_not_block_recovery() {
+        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }, 1, 2);
+        stall(&mut p, 1_000);
+        assert_eq!(p.bitrate_bps(), Some(6_000_000));
+        for at in [6_000, 13_000] { p.report_viewer_loss(at); }
+        p.maybe_recover(16_000);
+        assert_eq!(p.bitrate_bps(), Some(6_000_000), "a moment of calm is still required");
+        p.maybe_recover(17_100);
+        assert_eq!(p.bitrate_bps(), Some(7_500_000));
     }
 
     #[test]
