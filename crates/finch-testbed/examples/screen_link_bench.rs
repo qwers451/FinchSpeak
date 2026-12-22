@@ -5,6 +5,8 @@
 //! `BENCH_LOSS_PERCENT` (0), `BENCH_DELAY_MS` one way per leg (15), `BENCH_RATE_BPS` (0: unlimited),
 //! `BENCH_RATE_UNTIL` second at which the limit is lifted (0: never), `BENCH_QUEUE_MS` (100).
 //! `BENCH_LEG` = `up`, `down` or `both` selects the impaired leg.
+//! `BENCH_VOICE=1` also sends voice beside the video and counts what arrives. `BENCH_WATCH=0`
+//! shares without a viewer (the other client still listens in the room).
 //! The receive rate counts frames released to the decoder, not frames drawn.
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -205,6 +207,22 @@ async fn main() -> anyhow::Result<()> {
         },
         |why| eprintln!("stopped: {why}"),
     ));
+    let voice_sent = Arc::new(AtomicU64::new(0));
+    if setting("BENCH_VOICE", 0.0)? > 0.0 {
+        let (connection, count) = (tx.clone(), voice_sent.clone());
+        tokio::spawn(async move {
+            let mut clock = tokio::time::interval(Duration::from_millis(20));
+            for n in 0u32.. {
+                clock.tick().await;
+                let mut header = MediaHeader::new_video_delta(voice, peer, n as u16, n * 20, 0, 0, 1, false);
+                header.media_type = MediaType::Audio;
+                let mut packet = header.to_bytes().to_vec();
+                packet.resize(MEDIA_HEADER_SIZE + 160, 7);
+                if connection.send_datagram(packet.into()).is_err() { return; }
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
     let feedback = sharer.clone();
     tokio::spawn(async move {
         loop {
@@ -219,6 +237,18 @@ async fn main() -> anyhow::Result<()> {
 
     // Subscribe only after the server knows about the share, even over a slow uplink.
     b.expect_control(Duration::from_secs(10), |event| matches!(event, ServerMessage::ScreenShareStarted { .. }).then_some(())).await?;
+    if setting("BENCH_WATCH", 1.0)? == 0.0 {
+        let (at, before) = (Instant::now(), tx.stats().udp_tx.bytes);
+        let sent_before = voice_sent.load(Ordering::Relaxed);
+        let mut heard = 0u64;
+        while at.elapsed() < Duration::from_secs(seconds) {
+            if let Ok(SessionEvent::Datagram(_)) = b.next_event(Duration::from_millis(100)).await { heard += 1; }
+        }
+        println!("SUMMARY unwatched uplink={:.0} kbit/s voice={heard}/{}",
+            (tx.stats().udp_tx.bytes - before) as f64 * 8.0 / at.elapsed().as_secs_f64() / 1000.0,
+            voice_sent.load(Ordering::Relaxed) - sent_before);
+        std::process::exit(0);
+    }
     b.send(ClientMessage::SubscribeScreenPeer { target_user_id: user, target_peer_id: peer, attempt_id: 1 }).await?;
     let epoch = b.expect_control(Duration::from_secs(6), |event| match event {
         ServerMessage::ScreenSubscriptionResult { epoch, .. } => *epoch,
@@ -230,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
     viewer.expect_epoch(epoch);
     let (start, mut window, mut last) = (Instant::now(), Instant::now(), Instant::now());
     let mut first = None;
+    let (mut heard, voice_before) = (0u64, voice_sent.load(Ordering::Relaxed));
     let mut gaps_over = [0u32; 3];
     let (mut gap, mut rates, mut gaps, mut requests) = (Duration::ZERO, Vec::new(), Vec::new(), 0);
     while start.elapsed() < Duration::from_secs(seconds) {
@@ -254,6 +285,7 @@ async fn main() -> anyhow::Result<()> {
         let frames = match b.next_event(Duration::from_millis(20)).await {
             Ok(SessionEvent::Datagram(bytes)) => {
                 let header = MediaHeader::from_slice(&bytes[..MEDIA_HEADER_SIZE])?;
+                heard += u64::from(header.media_type == MediaType::Audio);
                 if header.media_type != MediaType::VideoDelta { continue; }
                 viewer.on_delta_fragment(&header, bytes.slice(MEDIA_HEADER_SIZE..), now)
             }
@@ -288,6 +320,8 @@ async fn main() -> anyhow::Result<()> {
         gaps.iter().skip(1).max().map_or(0, Duration::as_millis));
     println!("SUMMARY first_frame={}ms pauses>=100/250/500ms={}/{}/{}",
         first.map_or("never".into(), |at| at.as_millis().to_string()), gaps_over[0], gaps_over[1], gaps_over[2]);
+    let spoken = voice_sent.load(Ordering::Relaxed) - voice_before;
+    if spoken > 0 { println!("SUMMARY voice={heard}/{spoken} ({:.1}% lost)", 100.0 - heard as f64 * 100.0 / spoken as f64); }
     // Threads of the share block on exit; the process is done with them.
     std::process::exit(0);
 }

@@ -144,6 +144,28 @@ pub enum LiveKeyframe {
     Lost,
 }
 
+/// Ask the server whether anybody watches our share: it refuses a key frame of an unwatched one as
+/// soon as it has the header. Only the header is sent and then withdrawn, so viewers never see it.
+/// `None` when the connection could not tell.
+pub async fn probe_audience(connection: &Connection, header: &MediaHeader) -> Option<bool> {
+    let wait = connection.rtt() * 2 + Duration::from_millis(100);
+    let mut stream = tokio::time::timeout(wait, connection.open_uni()).await.ok()?.ok()?;
+    let _ = stream.set_priority(1);
+    let answer = match stream.write_all(&header.to_bytes()).await {
+        Ok(()) => tokio::time::timeout(wait, stream.stopped()).await,
+        Err(quinn::WriteError::Stopped(_)) => return Some(false),
+        Err(_) => return None,
+    };
+    match answer {
+        Ok(Ok(Some(_))) => Some(false),
+        Ok(_) => None,
+        Err(_) => {
+            let _ = stream.reset(0u32.into());
+            Some(true)
+        }
+    }
+}
+
 /// [`send_keyframe_on`] for a running share. Quinn accepts a whole key frame into its buffers at
 /// once and would retransmit it for as long as it takes, so on a slow uplink expired key frames
 /// starve the ones that replace them. An undelivered one is reset after a deadline, or as soon as

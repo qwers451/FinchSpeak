@@ -1257,7 +1257,7 @@ pub struct ShareStats {
     pub target_fps: u8,
     /// Captured pictures replaced by a newer one before the encoder was free.
     pub replaced_frames: u32,
-    /// Somebody watches. Without viewers only an occasional key frame is sent.
+    /// Somebody watches. Without viewers no video is sent.
     pub watched: bool,
     pub picture: PictureState,
 }
@@ -1545,8 +1545,8 @@ fn next_encode_deadline(next: Instant, now: Instant, interval: Duration) -> Inst
 /// Video datagrams leave this much of the send buffer free. Quinn makes room by discarding the
 /// oldest datagrams, which would include the voice of the person who shares.
 const VOICE_RESERVE: usize = 16 * 1024;
-/// With nobody watching, a key frame this often finds out whether that is still so.
-const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the server is asked whether anybody watches.
+const PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// Pictures must be black for this long before the sharer is told.
 const BLACK_FOR: Duration = Duration::from_secs(3);
 
@@ -1559,7 +1559,7 @@ fn is_black(frame: &RawFrame) -> bool {
     }))
 }
 
-/// Whether anybody receives the share, judged by what the relay does with its key frames: it
+/// Whether anybody receives the share, judged by what the server does with its key frames: it
 /// refuses one that nobody watches, and a viewer asks for one as soon as it subscribes.
 struct Audience {
     watched: AtomicBool,
@@ -1785,7 +1785,7 @@ impl ScreenSharer {
                     let (key_done, writes) = std::sync::mpsc::channel::<Result<usize, ()>>();
                     // Deltas are useless to viewers from a discarded one to the next key frame.
                     let mut broken = false;
-                    let mut last_probe: Option<Instant> = None;
+                    let mut last_probe = Instant::now();
                     let mut had_viewers = false;
                     let mut black_since: Option<Instant> = None;
                     let quality_cuts = tokio::sync::watch::Sender::new(0u32);
@@ -1900,17 +1900,14 @@ impl ScreenSharer {
                                 stats.record_encoded(encode_time);
                             }
                             match outcome {
-                                // Nobody watches: one key frame a second asks whether that is still so.
-                                Ok(OutgoingVideo::KeyFrame { .. }) if !viewers.watched.load(Ordering::SeqCst)
-                                    && last_probe.is_some_and(|at| at.elapsed() < PROBE_INTERVAL) =>
-                                {
+                                // Nobody watches. The next viewer asks for a key frame of its own.
+                                Ok(OutgoingVideo::KeyFrame { .. } | OutgoingVideo::Delta(_)) if !has_viewers => {
                                     last_sent = Instant::now();
                                 }
                                 Ok(OutgoingVideo::KeyFrame { header, data }) => {
                                     let done = key_done.clone();
                                     broken = false;
                                     last_sent = Instant::now();
-                                    last_probe = Some(last_sent);
                                     let (audience, requests) = (viewers.clone(), viewers.requests.load(Ordering::SeqCst));
                                     let connection = connection.clone();
                                     let obsolete = quality_cuts.subscribe();
@@ -1929,9 +1926,6 @@ impl ScreenSharer {
                                             LiveKeyframe::Superseded => Ok(()),
                                         };
                                     });
-                                }
-                                Ok(OutgoingVideo::Delta(_)) if !viewers.watched.load(Ordering::SeqCst) => {
-                                    last_sent = Instant::now();
                                 }
                                 Ok(OutgoingVideo::Delta(_)) if broken => stats.dropped += 1,
                                 Ok(OutgoingVideo::Delta(datagrams)) if connection.datagram_send_buffer_space()
@@ -1975,6 +1969,18 @@ impl ScreenSharer {
                         }
                         if connection.close_reason().is_some() {
                             break "connection closed".to_string();
+                        }
+                        if last_probe.elapsed() >= PROBE_INTERVAL {
+                            last_probe = Instant::now();
+                            let (audience, connection) = (viewers.clone(), connection.clone());
+                            let requests = audience.requests.load(Ordering::SeqCst);
+                            let mut header = MediaHeader::new_video_key(channel_id, sender_peer_id, 0, 0, 0, false);
+                            header.set_screen_epoch(hooks.epoch);
+                            runtime.spawn(async move {
+                                if let Some(watched) = crate::session::probe_audience(&connection, &header).await {
+                                    audience.answered(!watched, requests);
+                                }
+                            });
                         }
 
                         // Separate rate-control skips from sustained CPU overload.
