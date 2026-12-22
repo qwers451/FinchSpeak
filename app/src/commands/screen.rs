@@ -753,7 +753,10 @@ mod share_fps_tests {
     fn only_supported_bitrate_presets_override_automatic_selection() {
         assert_eq!(share_bitrate(None), None);
         assert_eq!(share_bitrate(Some(2_000)), Some(2_000_000));
-        assert_eq!(share_bitrate(Some(8_000)), Some(8_000_000));
+        for rate in [4_000, 6_000, 8_000, 10_000, 12_000] {
+            assert_eq!(share_bitrate(Some(rate)), Some(rate * 1_000));
+        }
+        assert_eq!(share_bitrate(Some(7_000)), None);
         assert_eq!(share_bitrate(Some(u32::MAX)), None);
     }
 

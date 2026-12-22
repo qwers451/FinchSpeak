@@ -1670,22 +1670,24 @@ mod tests {
 
     #[test]
     fn encoded_size_keeps_the_shape_within_the_limits() {
-        assert_eq!(share_size(2560, 1440, 60), (1280, 720));
+        assert_eq!(share_size(2560, 1440, 60), (1920, 1080));
         let (w, h) = share_size(3440, 1440, 60);
-        assert_eq!(w, 1280);
-        assert!(h % 2 == 0 && h <= 720);
+        assert_eq!(w, 1920);
+        assert!(h % 2 == 0 && h <= 1080);
         assert!((f64::from(w) / f64::from(h) - 3440.0 / 1440.0).abs() < 0.01);
-        assert_eq!(share_size(1920, 1080, 60), (1280, 720));
-        assert_eq!(share_size(1280, 960, 60), (960, 720));
+        assert_eq!(share_size(1920, 1080, 60), (1920, 1080));
+        assert_eq!(share_size(1280, 960, 60), (1280, 960));
         assert_eq!(share_size(2560, 1440, 30), (2560, 1440));
         assert_eq!(share_size(1921, 1081, 30), (1920, 1080));
         assert!(encoded_size_within(10_000, 2, 1920, 1080).1 >= 2);
     }
 
     #[test]
-    fn automatic_60_prioritizes_cadence_but_high_bitrate_retains_full_hd() {
+    fn automatic_and_balanced_60_preserve_full_hd() {
         let auto = ShareConfig { fps: 60, bitrate_bps: None };
-        assert_eq!(auto.size_limit(), (1280, 720));
+        assert_eq!(auto.size_limit(), (1920, 1080));
+        assert_eq!(ShareConfig { fps: 60, bitrate_bps: Some(6_000_000) }.size_limit(), (1920, 1080));
+        assert_eq!(ShareConfig { fps: 60, bitrate_bps: Some(4_000_000) }.size_limit(), (1280, 720));
         assert_eq!(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }.size_limit(), (1920, 1080));
         assert_eq!(ShareConfig { fps: 60, bitrate_bps: Some(2_000_000) }.size_limit(), (1280, 720));
     }
@@ -1699,7 +1701,7 @@ mod tests {
     #[test]
     fn bitrate_follows_the_picture_and_the_frame_rate() {
         assert_eq!(default_bitrate(1920, 1080, 30), 5_184_000);
-        assert_eq!(default_bitrate(1920, 1080, 60), 6_912_000);
+        assert_eq!(default_bitrate(1920, 1080, 60), 6_000_000);
         assert_eq!(default_bitrate(3840, 2160, 30), 8_000_000);
         assert_eq!(default_bitrate(640, 360, 60), 1_000_000);
     }
@@ -1826,7 +1828,7 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_viewer_stalls_escape_an_eight_megabit_backlog_in_one_restart() {
+    fn viewer_stalls_first_reduce_rate_then_pixels_and_recover_without_waiting_minutes() {
         let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }, 1, 2);
         for t in [1_000, 4_000, 7_000] { p.report_viewer_loss(t); }
         assert_eq!(p.bitrate_bps(), Some(8_000_000));
@@ -1834,22 +1836,22 @@ mod tests {
         p.report_viewer_loss(10_420);
         assert_eq!(p.bitrate_bps(), Some(8_000_000), "concurrent viewers are one loss event");
         p.report_viewer_loss(11_450);
-        assert_eq!(p.bitrate_bps(), Some(1_000_000));
-        assert_eq!(p.size_limit, (1280, 720));
+        assert_eq!(p.bitrate_bps(), Some(6_000_000));
+        assert_eq!(p.size_limit, (1920, 1080));
         p.report_viewer_loss(12_450);
-        assert_eq!(p.bitrate_bps(), Some(1_000_000), "allow the old queue time to drain");
+        assert_eq!(p.bitrate_bps(), Some(6_000_000), "allow the old queue time to drain");
         p.report_viewer_loss(13_450);
         p.report_viewer_loss(14_450);
-        assert_eq!(p.bitrate_bps(), Some(500_000));
-        assert_eq!(p.size_limit, (960, 540));
-        for i in 1..=14 { p.maybe_recover(14_450 + i * 31_000); }
+        assert_eq!(p.bitrate_bps(), Some(3_000_000));
+        assert_eq!(p.size_limit, (1280, 720));
+        for i in 1..=5 { p.maybe_recover(14_450 + i * 12_000); }
         assert_eq!(p.bitrate_bps(), Some(8_000_000));
         assert_eq!(p.size_limit, (1920, 1080));
     }
 
     #[test]
     fn pending_or_failed_upgrade_keeps_the_live_encoder() {
-        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }, 1, 2);
+        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(2_000_000) }, 1, 2);
         p.report_viewer_loss(500);
         p.report_viewer_loss(1100);
         let frame = filled(16, 16, PixelFormat::Bgra, [10, 20, 30, 255]);
@@ -1869,7 +1871,7 @@ mod tests {
 
     #[test]
     fn a_failed_quality_increase_keeps_the_last_playable_rate() {
-        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }, 1, 2);
+        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(2_000_000) }, 1, 2);
         p.report_viewer_loss(500);
         p.report_viewer_loss(1100);
         p.maybe_recover(32_000);
@@ -1979,7 +1981,7 @@ mod tests {
         p.set_fps(30);
         p.lower_resolution((960, 540), 400);
         p.push_frame(&frame, 434, 1200).unwrap();
-        assert_eq!(p.bitrate_bps(), Some(default_bitrate(1280, 720, 30)));
+        assert_eq!(p.bitrate_bps(), Some(default_bitrate(1920, 1080, 30)));
     }
 
     #[test]
@@ -1987,14 +1989,14 @@ mod tests {
         let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: None }, 1, 2);
         let frame = RawFrame::new(2560, 1440, PixelFormat::Bgra, Bytes::from(vec![0u8; 2560 * 1440 * 4]));
         p.push_frame(&frame, 0, 1200).unwrap();
-        assert_eq!(p.dimensions(), Some((1280, 720)));
-        assert_eq!(p.bitrate_bps(), Some(3_072_000));
+        assert_eq!(p.dimensions(), Some((1920, 1080)));
+        assert_eq!(p.bitrate_bps(), Some(6_000_000));
 
         p.set_fps(30);
         let out = p.push_frame(&frame, 33, 1200).unwrap();
         assert!(matches!(out, OutgoingVideo::KeyFrame { .. }));
-        assert_eq!(p.dimensions(), Some((1280, 720)));
-        assert_eq!(p.bitrate_bps(), Some(2_304_000));
+        assert_eq!(p.dimensions(), Some((1920, 1080)));
+        assert_eq!(p.bitrate_bps(), Some(5_184_000));
     }
 
     /// Test encoder: the second picture is skipped, the others are coded (the first as a key frame).

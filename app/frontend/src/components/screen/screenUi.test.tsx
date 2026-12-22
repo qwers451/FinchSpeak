@@ -281,11 +281,11 @@ it('a saved 60 is preselected, and the bitrate note is shown only for 60', async
   await flush();
   expect(fpsButton('60').getAttribute('aria-pressed')).toBe('true');
   expect(fpsButton('30').getAttribute('aria-pressed')).toBe('false');
-  expect(document.body.textContent).toContain('Up to 720p on Automatic');
+  expect(document.body.textContent).toContain('Automatic supports up to 1080p');
   fpsButton('30').click();
   await flush();
   expect(fpsButton('30').getAttribute('aria-pressed')).toBe('true');
-  expect(document.body.textContent).not.toContain('Up to 720p on Automatic');
+  expect(document.body.textContent).not.toContain('Automatic supports up to 1080p');
 });
 
 it('the sharer plate shows the set frame rate, then the measured rate and bitrate', async () => {
@@ -313,18 +313,22 @@ it('while you share, a plate says what and offers to stop', async () => {
 
 // ---- viewer (E3/E4)
 
-it('passes the selected video bitrate to the encoder independently of frame rate', async () => {
+it.each([2000, 4000, 6000, 8000, 10000, 12000])('passes %i kbps to the encoder independently of frame rate', async (rate) => {
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue();
   mount(() => <SharePickerModal open onClose={() => {}} />);
   await flush();
-  const low = button(formatBitrate(2000));
-  expect(low).toBeDefined();
-  low.click();
+  const menu = document.querySelector<HTMLElement>('[role="combobox"][aria-label="Target bitrate"]')!;
+  menu.click();
+  await flush();
+  const choice = Array.from(document.querySelectorAll<HTMLElement>('.select-option'))
+    .find(item => item.textContent?.includes(formatBitrate(rate)));
+  expect(choice).toBeDefined();
+  choice!.click();
   fpsButton('60').click();
   document.querySelector<HTMLElement>('[role="option"]')!.click();
   button('Start sharing').click();
   await flush();
-  expect(start).toHaveBeenCalledWith('monitor', 1, false, 'system', 60, 2000, expect.any(Number), null);
+  expect(start).toHaveBeenCalledWith('monitor', 1, false, 'system', 60, rate, expect.any(Number), null);
 });
 
 it('separates measured capture, encoding and delivery in sender diagnostics', () => {
