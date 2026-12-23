@@ -53,8 +53,8 @@ fn endpoint(input: &str) -> Result<String, ServerError> {
 }
 
 // Native roots are only added to requests for GigaChat's exact HTTPS origin.
- // Keep the existing WebPKI trust policy for every other provider, and never
- // accept an invalid certificate or follow redirects.
+// Keep the existing WebPKI trust policy for every other provider. Redirects
+// remain disabled even when an operator explicitly opts out of verification.
 fn is_gigachat_origin(endpoint: &str) -> bool {
     Url::parse(endpoint).is_ok_and(|url| {
         url.scheme() == "https"
@@ -82,11 +82,25 @@ fn gigachat_roots() -> &'static [reqwest::Certificate] {
     })
 }
 
+// Deliberately restricted to the exact GigaChat origin, never enabled by default.
+fn gigachat_insecure_tls(endpoint: &str, opt_in: bool) -> bool {
+    opt_in && is_gigachat_origin(endpoint)
+}
+
 fn provider_client(endpoint: &str) -> Result<reqwest::Client, ServerError> {
     let mut builder = reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(10));
-    if is_gigachat_origin(endpoint) {
+    let opt_in = matches!(std::env::var("FINCH_GIGACHAT_INSECURE_TLS").as_deref(), Ok("1"));
+    if gigachat_insecure_tls(endpoint, opt_in) {
+        // Explicit operator opt-in. TLS still encrypts the connection, but
+        // an active network attacker could impersonate the provider.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("GigaChat TLS certificate verification disabled by operator; API tokens and game text may be exposed to an active network attacker");
+        });
+        builder = builder.danger_accept_invalid_certs(true);
+    } else if is_gigachat_origin(endpoint) {
         // System roots (or the operator's SSL_CERT_FILE/SSL_CERT_DIR) can
         // include the official Russian CA. WebPKI roots remain available.
         for cert in gigachat_roots() {
@@ -218,7 +232,7 @@ pub(crate) async fn admin(auth: AuthUser, State(state): State<ArcSharedState>, J
 
 #[cfg(test)]
 mod tls_tests {
-    use super::is_gigachat_origin;
+    use super::{gigachat_insecure_tls, is_gigachat_origin};
 
     #[test]
     fn native_roots_are_scoped_to_exact_gigachat_https_origin() {
@@ -227,6 +241,8 @@ mod tls_tests {
             "https://api.giga.chat:443/api/v1",
         ] {
             assert!(is_gigachat_origin(url), "{url}");
+            assert!(!gigachat_insecure_tls(url, false), "{url}");
+            assert!(gigachat_insecure_tls(url, true), "{url}");
         }
         for url in [
             "http://api.giga.chat/v1",
@@ -240,6 +256,7 @@ mod tls_tests {
             "http://localhost:11434/v1",
         ] {
             assert!(!is_gigachat_origin(url), "{url}");
+            assert!(!gigachat_insecure_tls(url, true), "{url}");
         }
     }
 }
