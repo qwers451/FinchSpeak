@@ -187,16 +187,16 @@ impl WgcCapture {
         let control = match target {
             WgcTarget::Monitor(id) => {
                 let handle = find_monitor_handle(id)?;
-                start_with_border_retry(|border| {
+                start_with_retries(|border, cursor| {
                     let monitor = Monitor::from_raw_hmonitor(handle);
-                    FrameHandler::start_free_threaded(settings(monitor, border, shared.clone(), intervals))
+                    FrameHandler::start_free_threaded(settings(monitor, border, cursor, shared.clone(), intervals))
                 })?
             }
             WgcTarget::Window(id) => {
                 let handle = find_window_handle(id)?;
-                start_with_border_retry(|border| {
+                start_with_retries(|border, cursor| {
                     let window = Window::from_raw_hwnd(handle);
-                    FrameHandler::start_free_threaded(settings(window, border, shared.clone(), intervals))
+                    FrameHandler::start_free_threaded(settings(window, border, cursor, shared.clone(), intervals))
                 })?
             }
         };
@@ -268,6 +268,7 @@ impl Drop for WgcCapture {
 fn settings<T>(
     item: T,
     border: DrawBorderSettings,
+    cursor: CursorCaptureSettings,
     shared: Arc<Shared>,
     intervals: (MinimumUpdateIntervalSettings, Option<Duration>),
 ) -> Settings<CaptureFlags, T>
@@ -276,7 +277,7 @@ where
 {
     Settings::new(
         item,
-        CursorCaptureSettings::WithCursor,
+        cursor,
         border,
         SecondaryWindowSettings::Default,
         intervals.0,
@@ -286,24 +287,30 @@ where
     )
 }
 
-/// Starts a session without the yellow border; if the OS refuses that, retries once with the default border.
-fn start_with_border_retry<E, F>(mut attempt: F) -> Result<Control, ScreenCaptureError>
+/// Starts a session without the yellow border and with the pointer. Older versions of Windows refuse
+/// to change either, so both fall back to the default, one at a time: it draws the pointer, too.
+fn start_with_retries<T, E, F>(mut attempt: F) -> Result<T, ScreenCaptureError>
 where
     E: Display,
-    F: FnMut(DrawBorderSettings) -> Result<Control, E>,
+    F: FnMut(DrawBorderSettings, CursorCaptureSettings) -> Result<T, E>,
 {
-    match attempt(DrawBorderSettings::WithoutBorder) {
-        Ok(control) => Ok(control),
-        Err(e) => {
-            tracing::warn!(error = %e, "WGC refused capture without border; retrying with default border");
-            attempt(DrawBorderSettings::Default).map_err(|e| {
-                tracing::warn!(error = %e, "WGC session could not be started");
-                ScreenCaptureError::XCap(xcap::XCapError::new(format!(
-                    "Windows Graphics Capture session could not be started: {e}"
-                )))
-            })
+    let mut last = None;
+    for (border, cursor) in [
+        (DrawBorderSettings::WithoutBorder, CursorCaptureSettings::WithCursor),
+        (DrawBorderSettings::Default, CursorCaptureSettings::WithCursor),
+        (DrawBorderSettings::Default, CursorCaptureSettings::Default),
+    ] {
+        match attempt(border, cursor) {
+            Ok(control) => return Ok(control),
+            Err(e) => {
+                tracing::warn!(error = %e, ?border, ?cursor, "WGC refused a session with these settings");
+                last = Some(e.to_string());
+            }
         }
     }
+    Err(ScreenCaptureError::XCap(xcap::XCapError::new(format!(
+        "Windows Graphics Capture session could not be started: {}", last.unwrap_or_default()
+    ))))
 }
 
 /// Maps a monitor id from `xcap` (`HMONITOR` truncated to u32, see xcap `impl_monitor.rs`) back to its handle.
@@ -372,6 +379,18 @@ mod tests {
         assert_eq!(next_copy_at(Some(second), first + Duration::from_millis(19), interval), Some(second + interval));
         let resumed = first + Duration::from_secs(2);
         assert_eq!(next_copy_at(Some(second), resumed, interval), Some(resumed + interval));
+    }
+
+    #[test]
+    fn a_refused_pointer_setting_does_not_cost_the_session() {
+        let mut tried = Vec::new();
+        let started = start_with_retries(|border, cursor| {
+            tried.push((border, cursor));
+            if cursor == CursorCaptureSettings::Default { Ok(7) } else { Err("not supported") }
+        });
+        assert_eq!(started.unwrap(), 7);
+        assert_eq!(tried.len(), 3);
+        assert!(start_with_retries(|_, _| Err::<(), _>("refused")).is_err());
     }
 
     #[test]

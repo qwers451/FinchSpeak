@@ -14,7 +14,33 @@ struct Health {
     last_picture: Instant,
     black_since: Option<Instant>,
     probe_after: Instant,
+    /// Samples of the last picture, to tell a still screen from a capture that went silent.
+    seen: Option<Samples>,
+    /// Set while a session that was opened again because of silence owes its first picture.
+    checking: Option<Samples>,
+    quiet_limit: Duration,
+    session_started: Instant,
 }
+
+type Samples = [[u8; 3]; 16 * 24];
+
+/// A coarse grid of pixels without alpha. No desktop content is scanned or kept beyond it.
+fn samples(frame: &RawFrame) -> Option<Samples> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    if w == 0 || h == 0 { return None; }
+    let mut out = [[0; 3]; 16 * 24];
+    for (i, sample) in out.iter_mut().enumerate() {
+        let (x, y) = (i % 24, i / 24);
+        let offset = 4 * ((2 * y + 1) * h / 32 * w + (2 * x + 1) * w / 48);
+        sample.copy_from_slice(frame.data.get(offset..offset + 3)?);
+    }
+    Some(out)
+}
+
+/// A capture that has sent nothing for this long is checked against a new session, which always
+/// starts with the current picture. The pause doubles as long as the screen really stands still.
+const QUIET_CHECK: Duration = Duration::from_secs(20);
+const LONGEST_QUIET_CHECK: Duration = Duration::from_secs(300);
 
 impl Health {
     fn new(now: Instant) -> Self {
@@ -25,6 +51,10 @@ impl Health {
             last_picture: now,
             black_since: None,
             probe_after: now,
+            seen: None,
+            checking: None,
+            quiet_limit: QUIET_CHECK,
+            session_started: now,
         }
     }
     fn lost(&mut self, now: Instant) -> Action {
@@ -56,24 +86,29 @@ impl Health {
         Action::Keep
     }
 
+    /// Whether a monitor has been silent for so long that its session needs a check. A window is
+    /// left alone: a minimized one is silent for hours and has no other picture to offer.
+    fn check_quiet(&mut self, now: Instant) -> bool {
+        if self.seen.is_none() || now.saturating_duration_since(self.session_started) < self.quiet_limit { return false; }
+        self.checking = self.seen;
+        self.session_started = now;
+        true
+    }
+
     fn inspect(&mut self, frame: Option<&RawFrame>, fullscreen: bool, now: Instant) -> Action {
         if let Some(frame) = frame {
             self.failures = 0;
             self.last_picture = now;
             self.awaiting_monitor = false;
-            // Sample a grid, ignoring alpha, without scanning or retaining desktop content.
-            let (w, h) = (frame.width as usize, frame.height as usize);
-            let black = w > 0
-                && h > 0
-                && (0..16).all(|y| {
-                    (0..24).all(|x| {
-                        let offset = 4 * ((2 * y + 1) * h / 32 * w + (2 * x + 1) * w / 48);
-                        frame
-                            .data
-                            .get(offset..offset + 3)
-                            .is_some_and(|p| p.iter().all(|&c| c <= 3))
-                    })
-                });
+            self.session_started = now;
+            let grid = samples(frame);
+            self.quiet_limit = match self.checking.take() {
+                // The same picture as before the check: the screen just stands still.
+                Some(before) if Some(before) == grid => (self.quiet_limit * 2).min(LONGEST_QUIET_CHECK),
+                _ => QUIET_CHECK,
+            };
+            let black = grid.is_some_and(|grid| grid.iter().flatten().all(|&c| c <= 3));
+            self.seen = grid;
             if !black {
                 self.black_since = None;
                 return Action::Keep;
@@ -107,7 +142,8 @@ mod windows_source {
         Graphics(Box<dyn FrameSource>),
     }
 
-    /// The caller checks that the original monitor or window still belongs to the selected source.
+    /// `check` tells whether the source is still the selected one, and full screen; `find` gives the
+    /// present id of a monitor that came back under another one.
     pub struct RecoveringSource {
         monitor: bool,
         id: u32,
@@ -118,7 +154,8 @@ mod windows_source {
         health: Health,
         next: Instant,
         changed: bool,
-        check: Box<dyn Fn() -> Option<bool> + Send>,
+        check: Box<dyn Fn(u32) -> Option<bool> + Send>,
+        find: Box<dyn Fn() -> Option<u32> + Send>,
         previous_fullscreen: bool,
         attempts: u32,
     }
@@ -129,7 +166,8 @@ mod windows_source {
             fps: u8,
             monitor: bool,
             initial: Box<dyn FrameSource>,
-            check: Box<dyn Fn() -> Option<bool> + Send>,
+            check: Box<dyn Fn(u32) -> Option<bool> + Send>,
+            find: Box<dyn Fn() -> Option<u32> + Send>,
         ) -> Self {
             let now = Instant::now();
             Self {
@@ -143,6 +181,7 @@ mod windows_source {
                 next: now,
                 changed: false,
                 check,
+                find,
                 previous_fullscreen: false,
                 attempts: 0,
             }
@@ -180,6 +219,7 @@ mod windows_source {
             if self.attempts >= 24 {
                 return FramePoll::Closed(reason);
             }
+            if self.monitor && let Some(id) = (self.find)() { self.id = id; }
             let alternate = self.health.lost(Instant::now()) == Action::Alternate;
             tracing::debug!(attempt=self.attempts, %reason,"Reopening capture after display change");
             self.switch(self.desktop ^ alternate);
@@ -211,7 +251,7 @@ mod windows_source {
             let now = Instant::now();
             let interval = Duration::from_micros(1_000_000 / u64::from(self.fps.max(1)));
             self.next = (self.next + interval).max(now);
-            let Some(fullscreen) = (self.check)() else {
+            let Some(fullscreen) = (self.check)(self.id) else {
                 if self.monitor {
                     return self.retry("Selected display is unavailable".into());
                 }
@@ -259,6 +299,10 @@ mod windows_source {
                     .inspect_window(picture, fullscreen, Instant::now())
             };
             match action {
+                Action::Keep if picture.is_none() && self.monitor && self.health.check_quiet(Instant::now()) => {
+                    self.switch(self.desktop);
+                    FramePoll::Idle
+                }
                 Action::Keep => result,
                 Action::Reopen | Action::Alternate => {
                     self.switch(action == Action::Alternate && !self.desktop);
@@ -301,16 +345,57 @@ mod tests {
             60,
             false,
             Box::new(Game),
-            Box::new(move || {
+            Box::new(move |_| {
                 let i = modes.get();
                 modes.set(i + 1);
                 Some(i == 1)
             }),
+            Box::new(|| None),
         );
         for _ in 0..3 {
             assert!(matches!(source.poll_frame(), FramePoll::Frame(_)));
             assert!(!source.take_discontinuity());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_monitor_that_returns_with_another_id_is_followed() {
+        use super::super::{FramePoll, FrameSource};
+        use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
+        struct Gone;
+        impl FrameSource for Gone {
+            fn next_frame(&mut self) -> Result<RawFrame, String> { Err("gone".into()) }
+        }
+        let asked = Arc::new(AtomicU32::new(0));
+        let last = asked.clone();
+        let mut source = RecoveringSource::new(5, 60, true, Box::new(Gone),
+            Box::new(move |id| { last.store(id, Ordering::SeqCst); (id == 9).then_some(false) }),
+            Box::new(|| Some(9)));
+        for _ in 0..3 { assert!(matches!(source.poll_frame(), FramePoll::Idle)); }
+        assert_eq!(asked.load(Ordering::SeqCst), 9);
+    }
+
+    #[test]
+    fn a_silent_monitor_is_checked_and_a_still_one_ever_less_often() {
+        let t = Instant::now();
+        let sec = Duration::from_secs;
+        let mut health = Health::new(t);
+        assert!(!health.check_quiet(t + sec(60)), "nothing captured yet: other rules apply");
+        health.inspect(Some(&picture(90)), false, t);
+        let mut now = t;
+        let mut pauses = Vec::new();
+        for _ in 0..6 {
+            let from = now;
+            while !health.check_quiet(now) { now += sec(1); }
+            pauses.push((now - from).as_secs());
+            // The new session shows the same picture.
+            health.inspect(Some(&picture(90)), false, now);
+        }
+        assert_eq!(pauses, [20, 40, 80, 160, 300, 300]);
+        while !health.check_quiet(now) { now += sec(1); }
+        health.inspect(Some(&picture(120)), false, now);
+        assert!(health.check_quiet(now + sec(20)), "the old session had gone silent, so stay alert");
     }
 
     #[test]
@@ -354,7 +439,8 @@ mod tests {
             30,
             true,
             Box::new(initial),
-            Box::new(move || Some(check.load(Ordering::SeqCst))),
+            Box::new(move |_| Some(check.load(Ordering::SeqCst))),
+            Box::new(|| None),
         );
         for (fullscreen, expected_reset) in [(false, false), (true, true), (false, true)] {
             mode.store(fullscreen, Ordering::SeqCst);

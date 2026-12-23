@@ -43,9 +43,11 @@ pub fn thumbnail_jpeg(frame: &RawFrame, max_width: u32) -> Result<Vec<u8>, Strin
 
 /// Remembers the last preview of every source so a picker that asks every second does not make
 /// the machine capture every second for every tile.
+///
+/// A key is whether the source is a window, its id and the requested width.
 #[derive(Default)]
 pub struct ThumbnailCache {
-    entries: HashMap<(bool, u32), (Instant, Vec<u8>)>,
+    entries: HashMap<(bool, u32, u32), (Instant, Vec<u8>)>,
 }
 
 impl ThumbnailCache {
@@ -53,26 +55,19 @@ impl ThumbnailCache {
         Self::default()
     }
 
-    /// The preview of source (`window`, `id`): the cached one if it is fresh, else `capture()`.
-    pub fn get_or_capture(
-        &mut self,
-        window: bool,
-        id: u32,
-        now: Instant,
-        capture: impl FnOnce() -> Result<Vec<u8>, String>,
-    ) -> Result<Vec<u8>, String> {
-        if let Some((taken, bytes)) = self.entries.get(&(window, id))
-            && now.duration_since(*taken) < MIN_CAPTURE_INTERVAL
-        {
-            return Ok(bytes.clone());
-        }
-        let bytes = capture()?;
-        self.entries.insert((window, id), (now, bytes.clone()));
+    /// The last preview, unless it is time for a new one.
+    pub fn recent(&self, key: (bool, u32, u32), now: Instant) -> Option<Vec<u8>> {
+        self.entries.get(&key)
+            .filter(|(taken, _)| now.saturating_duration_since(*taken) < MIN_CAPTURE_INTERVAL)
+            .map(|(_, bytes)| bytes.clone())
+    }
+
+    pub fn store(&mut self, key: (bool, u32, u32), now: Instant, bytes: &[u8]) {
+        self.entries.insert(key, (now, bytes.to_vec()));
         // Sources come and go; keep the table small.
         if self.entries.len() > 64 {
-            self.entries.retain(|_, (taken, _)| now.duration_since(*taken) < Duration::from_secs(30));
+            self.entries.retain(|_, (taken, _)| now.saturating_duration_since(*taken) < Duration::from_secs(30));
         }
-        Ok(bytes)
     }
 }
 
@@ -125,23 +120,14 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_answers_quick_repeats_and_refreshes_later() {
+    fn the_cache_answers_quick_repeats_of_the_same_request() {
         let mut cache = ThumbnailCache::new();
         let start = Instant::now();
-        let mut captures = 0;
-        let mut take = |n: u8| { captures += 1; Ok(vec![n]) };
-        assert_eq!(cache.get_or_capture(false, 1, start, || take(1)).unwrap(), vec![1]);
-        assert_eq!(cache.get_or_capture(false, 1, start + Duration::from_millis(100), || take(2)).unwrap(), vec![1]);
-        assert_eq!(cache.get_or_capture(true, 1, start + Duration::from_millis(100), || take(3)).unwrap(), vec![3], "a window is not a monitor with the same id");
-        assert_eq!(cache.get_or_capture(false, 1, start + Duration::from_millis(500), || take(4)).unwrap(), vec![4]);
-        assert_eq!(captures, 3);
-    }
-
-    #[test]
-    fn a_failed_capture_is_not_remembered() {
-        let mut cache = ThumbnailCache::new();
-        let now = Instant::now();
-        assert!(cache.get_or_capture(false, 1, now, || Err("gone".to_string())).is_err());
-        assert_eq!(cache.get_or_capture(false, 1, now, || Ok(vec![9])).unwrap(), vec![9]);
+        let soon = start + Duration::from_millis(100);
+        cache.store((false, 1, 320), start, &[1]);
+        assert_eq!(cache.recent((false, 1, 320), soon), Some(vec![1]));
+        assert_eq!(cache.recent((true, 1, 320), soon), None, "a window is not a monitor with the same id");
+        assert_eq!(cache.recent((false, 1, 640), soon), None, "another width is another picture");
+        assert_eq!(cache.recent((false, 1, 320), start + Duration::from_millis(500)), None);
     }
 }

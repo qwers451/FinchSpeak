@@ -15,7 +15,10 @@ use windows_sys::Win32::{
     },
 };
 
-fn game_bounds(x: i32, y: i32, w: i32, h: i32, mw: i32, mh: i32, borderless: bool) -> bool {
+/// Whether a window at this place is a game that owns the whole display. `exclusive` is Windows'
+/// own word for a Direct3D application in full screen mode.
+#[allow(clippy::too_many_arguments)]
+fn game_bounds(x: i32, y: i32, w: i32, h: i32, mw: i32, mh: i32, borderless: bool, exclusive: bool) -> bool {
     if w <= 0 || h <= 0 || mw <= 0 || mh <= 0 {
         return false;
     }
@@ -27,10 +30,49 @@ fn game_bounds(x: i32, y: i32, w: i32, h: i32, mw: i32, mh: i32, borderless: boo
     let aligned = |offset: i32, size: i32, span: i32| {
         offset.abs_diff(0) <= 2 || offset.abs_diff((span - size) / 2) <= 2
     };
+    // A small window like that leaves the desktop around it visible, which is not the game.
+    let fills = i64::from(h) * 4 >= i64::from(mh) * 3;
     borderless
+        && (exclusive || fills)
         && (i64::from(w) * 3 - i64::from(h) * 4).abs() <= 4
         && aligned(x, w, mw)
         && aligned(y, h, mh)
+}
+
+fn exclusive_fullscreen() -> bool {
+    use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    let mut state = 0;
+    // SAFETY: writes one integer.
+    unsafe { SHQueryUserNotificationState(&mut state) >= 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN }
+}
+
+/// A duplicated output that stays silent is opened again: a new one starts with the current
+/// picture. A game that stands still does the same, so the pauses grow.
+struct Silence {
+    since: Instant,
+    limit: Duration,
+}
+
+impl Silence {
+    const FIRST: Duration = Duration::from_secs(4);
+    const LONGEST: Duration = Duration::from_secs(60);
+
+    fn new(now: Instant) -> Self {
+        Self { since: now, limit: Self::FIRST }
+    }
+
+    fn picture(&mut self, now: Instant, reopened: bool) {
+        self.since = now;
+        // The first picture after opening again says nothing about the ones to follow.
+        if !reopened { self.limit = Self::FIRST; }
+    }
+
+    fn reopen(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.since) < self.limit { return false; }
+        self.since = now;
+        self.limit = (self.limit * 2).min(Self::LONGEST);
+        true
+    }
 }
 
 fn same_game_output(display: u32, after: Option<u32>) -> bool {
@@ -45,6 +87,9 @@ struct GameCapture {
     next: Instant,
     interval: Duration,
     failures: u8,
+    silence: Silence,
+    /// The next picture is the one every new session starts with.
+    opened: bool,
 }
 
 pub(super) fn open(id: u32, fps: u8) -> Result<(Box<dyn FrameSource>, u32, u32), String> {
@@ -60,6 +105,8 @@ pub(super) fn open(id: u32, fps: u8) -> Result<(Box<dyn FrameSource>, u32, u32),
         next: Instant::now(),
         interval: Duration::from_secs_f64(1.0 / f64::from(fps.max(1))),
         failures: 0,
+        silence: Silence::new(Instant::now()),
+        opened: false,
     };
     Ok((Box::new(capture), w, h))
 }
@@ -104,6 +151,7 @@ impl GameCapture {
                 rect.right - rect.left,
                 rect.bottom - rect.top,
                 style != 0 && style & WS_CAPTION == 0,
+                exclusive_fullscreen(),
             )
             .then_some(monitor as usize as u32))
         }
@@ -143,6 +191,7 @@ impl FrameSource for GameCapture {
             Err(reason) => return FramePoll::Closed(reason),
             Ok(None) => {
                 self.session = None;
+                self.silence = Silence::new(Instant::now());
                 self.next = Instant::now() + Duration::from_millis(80);
                 return FramePoll::Idle;
             }
@@ -156,6 +205,7 @@ impl FrameSource for GameCapture {
                 Err(reason) => return self.retry(reason),
             }
             self.changed = true;
+            self.opened = true;
         }
         let Some((_, output)) = self.session.as_mut() else {
             return FramePoll::Idle;
@@ -174,9 +224,13 @@ impl FrameSource for GameCapture {
         match result {
             Ok(Some(frame)) => {
                 self.failures = 0;
+                self.silence.picture(Instant::now(), std::mem::take(&mut self.opened));
                 FramePoll::Frame(frame)
             }
-            Ok(None) => FramePoll::Idle,
+            Ok(None) => {
+                if self.silence.reopen(Instant::now()) { self.session = None; }
+                FramePoll::Idle
+            }
             Err(reason) => self.retry(reason),
         }
     }
@@ -188,12 +242,40 @@ mod tests {
 
     #[test]
     fn recognizes_stretched_and_native_4_3_without_accepting_a_normal_window() {
-        assert!(game_bounds(0, 0, 1280, 960, 1920, 1080, true));
-        assert!(game_bounds(0, 0, 1024, 768, 1024, 768, false));
-        assert!(game_bounds(320, 60, 1280, 960, 1920, 1080, true));
-        assert!(!game_bounds(0, 0, 1280, 960, 1920, 1080, false));
-        assert!(!game_bounds(80, 45, 1280, 960, 1920, 1080, true));
-        assert!(!game_bounds(0, 0, 0, 0, 1920, 1080, true));
+        let bounds = |x, y, w, h, mw, mh, borderless| game_bounds(x, y, w, h, mw, mh, borderless, false);
+        assert!(bounds(0, 0, 1280, 960, 1920, 1080, true));
+        assert!(bounds(0, 0, 1024, 768, 1024, 768, false));
+        assert!(bounds(320, 60, 1280, 960, 1920, 1080, true));
+        assert!(!bounds(0, 0, 1280, 960, 1920, 1080, false));
+        assert!(!bounds(80, 45, 1280, 960, 1920, 1080, true));
+        assert!(!bounds(0, 0, 0, 0, 1920, 1080, true));
+    }
+
+    #[test]
+    fn a_small_borderless_4_3_window_is_not_a_fullscreen_game() {
+        for (x, y) in [(0, 0), (640, 300)] {
+            assert!(!game_bounds(x, y, 640, 480, 1920, 1080, true, false));
+            // Exclusive mode with a low render size covers the display whatever the window says.
+            assert!(game_bounds(x, y, 640, 480, 1920, 1080, true, true));
+        }
+    }
+
+    #[test]
+    fn a_silent_output_is_reopened_ever_less_often_until_it_moves() {
+        let t = Instant::now();
+        let sec = Duration::from_secs;
+        let mut silence = Silence::new(t);
+        let mut now = t;
+        let mut pauses = Vec::new();
+        for _ in 0..6 {
+            let from = now;
+            while !silence.reopen(now) { now += sec(1); }
+            pauses.push((now - from).as_secs());
+            silence.picture(now, true);
+        }
+        assert_eq!(pauses, [4, 8, 16, 32, 60, 60]);
+        silence.picture(now, false);
+        assert!(silence.reopen(now + sec(4)));
     }
 
     #[test]
