@@ -14,6 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::core::Interface;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
@@ -25,6 +27,7 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 use crate::capture::{PixelFormat, RawFrame, ScreenCaptureError};
+use crate::readback::Readback;
 
 /// What to capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +82,19 @@ struct FrameHandler {
     shared: Arc<Shared>,
     copy_interval: Option<Duration>,
     next_copy: Option<Instant>,
+    readback: Readback,
+}
+
+/// The texture of a frame. `windows-capture` uses another version of the `windows` crate, but both
+/// wrap the same COM pointer. Its own CPU copy is avoided: it reads memory of a texture that has
+/// already been released, and cannot follow a window that grows beyond 4K.
+fn frame_texture(frame: &Frame) -> Option<ID3D11Texture2D> {
+    // SAFETY: the wrapper is a transparent, non-null interface pointer that stays valid while the
+    // frame is borrowed; cloning the borrowed interface takes a reference of its own.
+    unsafe {
+        let raw: *mut c_void = std::mem::transmute_copy(frame.as_raw_texture());
+        ID3D11Texture2D::from_raw_borrowed(&raw).cloned()
+    }
 }
 
 struct CaptureFlags {
@@ -91,7 +107,7 @@ impl GraphicsCaptureApiHandler for FrameHandler {
     type Error = HandlerError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { shared: ctx.flags.shared, copy_interval: ctx.flags.copy_interval, next_copy: None })
+        Ok(Self { shared: ctx.flags.shared, copy_interval: ctx.flags.copy_interval, next_copy: None, readback: Readback::default() })
     }
 
     fn on_frame_arrived(
@@ -104,23 +120,12 @@ impl GraphicsCaptureApiHandler for FrameHandler {
             let Some(next) = next_copy_at(self.next_copy, Instant::now(), interval) else { return Ok(()) };
             self.next_copy = Some(next);
         }
-        let width = frame.width();
-        let height = frame.height();
-        let expected = (width as usize) * (height as usize) * 4;
-
-        let mut buffer = frame.buffer()?;
-        let pixels = buffer.as_nopadding_buffer()?;
-        if pixels.len() != expected {
-            tracing::warn!(
-                width,
-                height,
-                len = pixels.len(),
-                expected,
-                "WGC frame has unexpected size; dropping it"
-            );
-            return Ok(());
-        }
-        let data = Bytes::copy_from_slice(pixels);
+        let texture = frame_texture(frame).ok_or("WGC frame without a texture")?;
+        // SAFETY: plain queries of a live texture and its device.
+        let context = unsafe { texture.GetDevice()?.GetImmediateContext()? };
+        let copied = self.readback.copy(&context, &texture)?;
+        let (width, height) = (copied.width, copied.height);
+        let data = Bytes::from(copied.read()?);
 
         match lock_slot(&self.shared) {
             Some(mut slot) => {

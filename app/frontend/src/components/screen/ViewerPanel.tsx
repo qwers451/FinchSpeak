@@ -157,7 +157,7 @@ function Viewer(props: { peerId: number; userId: string }) {
     try {
       decoder.configure({ codec, optimizeForLatency: true });
     } catch (err) {
-      console.error('VideoDecoder.configure', codec, err);
+      console.error('Failed to configure VideoDecoder:', codec, err);
       codec = CODEC;
     }
   };
