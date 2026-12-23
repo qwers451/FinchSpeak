@@ -42,4 +42,6 @@ pub use wgc::{WgcCapture, WgcTarget};
 #[cfg(windows)]
 mod duplication;
 #[cfg(windows)]
+mod readback;
+#[cfg(windows)]
 pub use duplication::DesktopDuplication;

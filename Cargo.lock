@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "finch-app"
-version = "1.9.5"
+version = "1.9.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "finch-audio"
-version = "1.9.5"
+version = "1.9.6"
 dependencies = [
  "audiopus",
  "bytes",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "finch-client-core"
-version = "1.9.5"
+version = "1.9.6"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1780,6 +1780,7 @@ dependencies = [
  "finch-server",
  "openh264",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "reqwest 0.12.28",
  "ring",
@@ -1794,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "finch-protocol"
-version = "1.9.5"
+version = "1.9.6"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -1807,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "finch-screen"
-version = "1.9.5"
+version = "1.9.6"
 dependencies = [
  "audiopus",
  "bytes",
@@ -1815,6 +1816,7 @@ dependencies = [
  "finch-protocol",
  "image",
  "openh264",
+ "openh264-sys2",
  "ringbuf",
  "thiserror 2.0.21",
  "tracing",
@@ -1826,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "finch-server"
-version = "1.9.5"
+version = "1.9.6"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1866,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "finch-testbed"
-version = "1.9.5"
+version = "1.9.6"
 dependencies = [
  "anyhow",
  "bytes",

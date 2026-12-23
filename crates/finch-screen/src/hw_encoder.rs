@@ -104,6 +104,10 @@ pub trait FrameEncoder: Send {
     fn prepare_upgrade(&self, _config: VideoEncoderConfig) -> Option<std::sync::mpsc::Receiver<Box<dyn FrameEncoder>>> {
         None
     }
+    /// Go on at `fps` and `bitrate_bps` without interrupting the stream; `false` if this encoder cannot.
+    fn retime(&mut self, _fps: u8, _bitrate_bps: u32) -> bool {
+        false
+    }
     /// Encodes one BGRA picture of [`width`](Self::width) x [`height`](Self::height).
     fn encode_bgra(&mut self, bgra: &[u8]) -> Result<EncodeOutcome, H264EncoderError>;
     /// Shared ownership avoids copying an entire BGRA image for a pipe worker.
@@ -128,6 +132,10 @@ impl FrameEncoder for H264VideoEncoder {
 
     fn force_keyframe(&mut self) {
         H264VideoEncoder::force_keyframe(self)
+    }
+
+    fn retime(&mut self, fps: u8, bitrate_bps: u32) -> bool {
+        self.set_rate(fps, bitrate_bps)
     }
 
     fn width(&self) -> u32 {
@@ -242,6 +250,29 @@ impl H264VideoEncoder {
         if self.is_initialized {
             self.encoder.force_intra_frame();
         }
+    }
+
+    /// Changes the frame and bit rate of the running encoder. References stay valid, so no key
+    /// frame is needed.
+    pub fn set_rate(&mut self, fps: u8, bitrate_bps: u32) -> bool {
+        use openh264_sys2::{ENCODER_OPTION_BITRATE, ENCODER_OPTION_FRAME_RATE, SBitrateInfo, SPATIAL_LAYER_ALL};
+        if self.is_initialized {
+            let mut rate = f32::from(fps.max(1));
+            let mut bits = SBitrateInfo { iLayer: SPATIAL_LAYER_ALL, iBitrate: bitrate_bps as i32 };
+            // SAFETY: both options read exactly the type given, before the call returns.
+            let done = unsafe {
+                let api = self.encoder.raw_api();
+                api.set_option(ENCODER_OPTION_FRAME_RATE, (&raw mut rate).cast()) == 0
+                    && api.set_option(ENCODER_OPTION_BITRATE, (&raw mut bits).cast()) == 0
+            };
+            if !done { return false; }
+        }
+        // Keep the clock of the stream going from where it is.
+        let elapsed = self.frame_count.saturating_mul(1000) / u64::from(self.config.fps.max(1));
+        self.config.fps = fps.max(1);
+        self.config.bitrate_bps = bitrate_bps;
+        self.frame_count = (elapsed * u64::from(self.config.fps)).div_ceil(1000);
+        true
     }
 
     /// Dynamically updates the video dimensions.

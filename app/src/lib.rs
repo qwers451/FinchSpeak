@@ -273,6 +273,7 @@ pub fn run() {
             commands::voice::stop_audio_diagnostics,
             commands::voice::get_audio_diagnostics,
             commands::screen::capture_thumbnail,
+            commands::screen::probe_screen_shares,
             commands::chat::download_thumb,
             // Chat
             commands::chat::list_channels,

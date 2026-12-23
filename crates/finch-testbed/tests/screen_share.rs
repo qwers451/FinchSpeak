@@ -213,3 +213,75 @@ async fn stopping_the_sharer_ends_the_capture_thread_without_a_report() -> anyho
     assert!(rx.try_recv().is_err(), "a requested stop is not an error");
     Ok(())
 }
+
+/// Hangs like a snapshot of a window whose program does not respond.
+struct Hanging(std::sync::mpsc::Receiver<()>);
+
+impl FrameSource for Hanging {
+    fn next_frame(&mut self) -> Result<RawFrame, String> {
+        let _ = self.0.recv_timeout(Duration::from_secs(8));
+        Animation(0).next_frame()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hanging_source_does_not_hold_up_stop() -> anyhow::Result<()> {
+    let server = TestServer::start().await?;
+    let (a, _b, voice_short) = join_voice_pair(&server).await?;
+    let (release, hang) = std::sync::mpsc::channel();
+    let mut sharer = ScreenSharer::start(a.session.connection.clone(), tokio::runtime::Handle::current(),
+        voice_short, a.session.session_peer_id, ShareConfig::default(), Box::new(Hanging(hang)), |_| {});
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let at = Instant::now();
+    tokio::task::spawn_blocking(move || sharer.stop()).await?;
+    assert!(at.elapsed() < Duration::from_secs(2), "stop took {:?}", at.elapsed());
+    drop(release);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_nobody_watches_sends_next_to_nothing() -> anyhow::Result<()> {
+    let server = TestServer::start().await?;
+    let (mut a, mut b, voice_short) = join_voice_pair(&server).await?;
+    let (peer, user) = (a.session.session_peer_id, a.session.user_id);
+    a.send(ClientMessage::StartScreenShare { epoch: 1, codec: VideoCodec::H264, width: WIDTH, height: HEIGHT, fps: 30 }).await?;
+    let hooks = finch_client_core::screen::ShareHooks { epoch: 1, ..Default::default() };
+    let sharer = Arc::new(ScreenSharer::start_with_hooks(a.session.connection.clone(), tokio::runtime::Handle::current(),
+        voice_short, peer, ShareConfig { fps: 30, bitrate_bps: Some(2_000_000) }, Box::new(Animation(0)), hooks, |_| {}));
+    b.expect_control(Duration::from_secs(5), |m| matches!(m, ServerMessage::ScreenShareStarted { .. }).then_some(())).await?;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let datagrams = |c: &quinn::Connection| c.stats().frame_tx.datagram;
+    let connection = a.session.connection.clone();
+    let before = datagrams(&connection);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(datagrams(&connection) - before <= 2, "deltas without a viewer");
+
+    // Asking whether somebody shares does not make the asker a viewer: that is how a client
+    // that has just joined the room learns about running shares.
+    b.send(ClientMessage::SubscribeScreenPeer { target_user_id: user, target_peer_id: peer, attempt_id: 7 }).await?;
+    let epoch = b.expect_control(Duration::from_secs(5), |m| match m {
+        ServerMessage::ScreenSubscriptionResult { attempt_id: 7, epoch, .. } => Some(*epoch),
+        _ => None,
+    }).await?;
+    assert_eq!(epoch, Some(1));
+    let before = datagrams(&connection);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(datagrams(&connection) - before <= 2);
+
+    // The first real viewer brings the stream back.
+    b.send(ClientMessage::ConfirmScreenSubscription { target_user_id: user, target_peer_id: peer, attempt_id: 7, epoch: 1 }).await?;
+    b.send(ClientMessage::RequestKeyframe { loss: false, target_peer_id: peer }).await?;
+    a.expect_control(Duration::from_secs(5), |m| matches!(m, ServerMessage::KeyframeRequested).then_some(())).await?;
+    sharer.request_keyframe();
+    let (mut key, mut deltas) = (false, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while deltas < 10 && Instant::now() < deadline {
+        match b.next_event(Duration::from_millis(100)).await {
+            Ok(SessionEvent::UniStream { .. }) => key = true,
+            Ok(SessionEvent::Datagram(_)) => deltas += 1,
+            _ => {}
+        }
+    }
+    assert!(key && deltas >= 10, "key {key}, {deltas} deltas");
+    Ok(())
+}

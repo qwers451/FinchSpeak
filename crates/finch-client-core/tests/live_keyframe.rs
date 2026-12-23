@@ -68,7 +68,7 @@ async fn a_stalled_key_frame_expires_and_a_refused_one_is_not_retried() {
         let stalled = inbound.accept_uni().await.unwrap();
         (inbound, stalled)
     });
-    assert_eq!(send_live_keyframe(&out, &header(), body.clone(), cuts.subscribe()).await, LiveKeyframe::Done);
+    assert_eq!(send_live_keyframe(&out, &header(), body.clone(), cuts.subscribe()).await, LiveKeyframe::Refused);
     let key = header();
     let sent = tokio::time::timeout(Duration::from_secs(3), send_live_keyframe(&out, &key, body, cuts.subscribe()));
     assert_eq!(sent.await.unwrap(), LiveKeyframe::Lost);

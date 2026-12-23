@@ -21,3 +21,18 @@ export function parseVideoChunk(message: unknown): { isKey: boolean; ticket?: nu
   }
   return { isKey: (bytes[0] & 1) === 1, data: bytes.subarray(1) };
 }
+
+/**
+ * The WebCodecs name of the H.264 profile and level in the first sequence parameter set of an
+ * Annex B access unit. Hardware encoders pick their own profile, and it can change mid-stream.
+ */
+export function h264Codec(data: Uint8Array): string | null {
+  // The set comes first; a picture may follow for a hundred kilobytes.
+  const end = Math.min(data.length - 6, 256);
+  for (let i = 0; i < end; i++) {
+    if (data[i] || data[i + 1] || data[i + 2] !== 1) continue;
+    if ((data[i + 3] & 31) !== 7) continue;
+    return `avc1.${[...data.subarray(i + 4, i + 7)].map((byte) => byte.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+  }
+  return null;
+}

@@ -20,6 +20,7 @@ use tauri::{Emitter, Manager};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::commands::screen::{end_refused_share, is_share_refusal, PROBE_ATTEMPT};
 use crate::state::AppState;
 
 /// How long a quit may take in total; the app exits after this whatever the network does.
@@ -249,7 +250,20 @@ async fn forward_events(
                 play_synchronised(&state.melody, state, app_handle, generation, channel_id, clip, server_ms).await;
                 let _ = app_handle.emit("room-activity", serde_json::json!({ "channel_id": channel_id, "state": activity, "server_ms": server_ms }));
             }
-            SessionEvent::Control(msg) => handle_control(state, msg, |msg| emit_control(msg, app_handle)).await,
+            SessionEvent::Control(msg) => {
+                if let ServerMessage::Error { code, message } = &msg
+                    && is_share_refusal(*code, message)
+                {
+                    // On its own task: the end waits for a room change, which needs this loop.
+                    let (state, app) = (state.clone(), app_handle.clone());
+                    tokio::spawn(async move {
+                        end_refused_share(&state, |generation| {
+                            let _ = app.emit("screen-share-ended", serde_json::json!({ "generation": generation, "reason": "refused" }));
+                        }).await;
+                    });
+                }
+                handle_control(state, msg, |msg| emit_control(msg, app_handle)).await;
+            }
             SessionEvent::Datagram(bytes) => route_datagram(bytes, state, app_handle).await,
             SessionEvent::UniStreamStarted { header } => {
                 let _watch = state.screen_watch.lock().await;
@@ -578,6 +592,9 @@ fn emit_control(msg: ServerMessage, app_handle: &tauri::AppHandle) {
         ServerMessage::ChannelDeleted { channel_id } => {
             let _ = app_handle.emit("channel-deleted", serde_json::json!({ "channel_id": channel_id }));
         }
+        ServerMessage::ScreenSubscriptionResult { target_peer_id, epoch, .. } => {
+            let _ = app_handle.emit("screen-share-state", serde_json::json!({ "peer_id": target_peer_id, "sharing": epoch.is_some() }));
+        }
         ServerMessage::KeyframeRequested | ServerMessage::ScreenLoss => {
             let _ = app_handle.emit("keyframe-requested", ());
         }
@@ -663,6 +680,7 @@ async fn handle_control(state: &AppState, msg: ServerMessage, emit: impl FnOnce(
         state.game_activity.lock().await.set_status(*user_id, *status).await;
     }
     match &msg {
+        ServerMessage::ScreenSubscriptionResult { attempt_id, .. } if *attempt_id >= PROBE_ATTEMPT => {}
         ServerMessage::ScreenSubscriptionResult { attempt_id, target_peer_id, epoch } => {
             crate::commands::screen::prepare_watched_share(state, *attempt_id, *target_peer_id, *epoch).await;
             return;
@@ -719,7 +737,14 @@ pub(crate) struct VideoBacklog {
     ticket: u32,
     waiting: std::collections::VecDeque<(u32, Instant, bool)>,
     needs_key: bool,
+    reported: bool,
 }
+
+/// Frames in flight to the WebView. The assembler can release a whole chain at once when a late key
+/// frame arrives, so this matches its longest one. How far the WebView may lag is limited by age.
+const IPC_BURST: usize = 64;
+/// Not a single message was taken for this long.
+const IPC_STUCK: Duration = Duration::from_secs(3);
 
 impl VideoBacklog {
     pub(crate) fn ack(&mut self, ticket: u32) {
@@ -736,19 +761,28 @@ impl VideoBacklog {
         self.needs_key = true;
     }
 
+    /// Whether the channel is dead, once per channel. Tauri delivers in order, so one message that
+    /// got lost holds back every later one; only a new channel helps.
+    fn stuck(&mut self, now: Instant) -> bool {
+        let stuck = !self.reported && self.waiting.front()
+            .is_some_and(|(_, at, _)| now.saturating_duration_since(*at) >= IPC_STUCK);
+        self.reported |= stuck;
+        stuck
+    }
+
     fn reserve(&mut self, channel: u32, key: bool, now: Instant) -> Option<u32> {
         if self.channel != Some(channel) {
             self.channel = Some(channel);
             self.waiting.clear();
             self.needs_key = true;
+            self.reported = false;
         }
         // Keep old tickets charged to the memory bound, but a new IDR no
         // longer depends on them. Only age the current prediction chain.
-        const BURST: usize = 8;
         let stale = self.waiting.iter().rev().find(|entry| entry.2)
             .or_else(|| self.waiting.front())
             .is_some_and(|(_, at, _)| now.duration_since(*at) >= Duration::from_millis(180));
-        if self.waiting.len() > BURST || (!key && (self.needs_key || self.waiting.len() >= BURST || stale)) {
+        if self.waiting.len() > IPC_BURST || (!key && (self.needs_key || self.waiting.len() >= IPC_BURST || stale)) {
             self.needs_key = true;
             return None;
         }
@@ -812,6 +846,10 @@ async fn screen_viewer_ticker(state: AppState, generation: u64, app_handle: taur
         }
         if peer == 0 {
             continue;
+        }
+        if state.video_backlog.lock().is_ok_and(|mut backlog| backlog.stuck(now)) {
+            warn!("The interface takes no video; asking it to subscribe again");
+            let _ = app_handle.emit("screen-viewer-stuck", serde_json::json!({ "peer_id": peer }));
         }
         let elapsed = now.duration_since(stats_since);
         let (ask, loss, stats) = {
@@ -916,13 +954,42 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_chain_released_at_once_reaches_the_webview() {
+        let now = Instant::now();
+        let mut q = VideoBacklog::default();
+        // A key frame that came 134 ms after its eight deltas at 60 FPS.
+        for n in 0..9 { assert!(q.reserve(1, n == 0, now).is_some(), "frame {n}"); }
+        assert!(q.reserve(1, false, now + Duration::from_millis(16)).is_some());
+        // A WebView that does not keep up is still noticed by age.
+        assert!(q.reserve(1, false, now + Duration::from_millis(181)).is_none());
+    }
+
+    #[test]
+    fn a_lost_message_is_noticed_once_per_channel() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(4);
+        let mut q = VideoBacklog::default();
+        assert!(!q.stuck(later));
+        q.reserve(1, true, now).unwrap();
+        assert!(!q.stuck(now + Duration::from_secs(2)));
+        assert!(q.stuck(later));
+        assert!(!q.stuck(later));
+        // The interface subscribes with a new channel, and that one works from the first frame.
+        let ticket = q.reserve(2, true, later).unwrap();
+        assert!(q.reserve(2, false, later).is_some());
+        q.ack(ticket);
+        assert!(!q.stuck(later + Duration::from_secs(1)));
+        assert!(q.stuck(later + Duration::from_secs(4)));
+    }
+
+    #[test]
     fn bounded_ipc_preserves_a_recovery_slot_and_rejects_late_acks() {
         let now = Instant::now();
         let mut q = VideoBacklog::default();
-        for n in 0..8 { assert!(q.reserve(1, n == 0, now).is_some()); }
+        for n in 0..IPC_BURST { assert!(q.reserve(1, n == 0, now).is_some()); }
         for _ in 0..65 { assert!(q.reserve(1, false, now).is_none()); }
         assert!(q.reserve(1, true, now).is_some());
-        assert_eq!(q.waiting.len(), 9);
+        assert_eq!(q.waiting.len(), IPC_BURST + 1);
         let id = q.reserve(2, true, now).unwrap();
         q.ack(1);
         assert!(q.reserve(2, false, now + Duration::from_millis(181)).is_none());

@@ -3,13 +3,23 @@ use super::{
     EncodeOutcome, EncodedFrame, FrameEncoder, H264EncoderError, H264VideoEncoder,
     VideoEncoderConfig,
 };
+use crate::yuv::bgra_to_nv12;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
-type Selection = (PathBuf, &'static str);
+/// How a codec provides key frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keys {
+    /// Exactly where this side asks for them, without restarting the process.
+    OnDemand,
+    /// Only every [`gop`] frames; an earlier one needs a new process.
+    Periodic,
+}
+
+type Selection = (PathBuf, &'static str, Keys);
 static SELECTED: std::sync::OnceLock<Option<Selection>> = std::sync::OnceLock::new();
 
 fn candidates(vendors: &[u32], preference: Option<&str>) -> Vec<&'static str> {
@@ -61,31 +71,37 @@ fn select(
     names.iter().copied().find(|name| probe(name))
 }
 
-fn probe_codec(path: &Path, codec: &str) -> bool {
+/// Frames of the probe at which a key frame is requested.
+const PROBE_KEY: usize = 3;
+
+/// Whether `codec` encodes on this machine and, if so, how it provides key frames. A driver or
+/// FFmpeg build that ignores the request falls back to a short fixed interval.
+fn probe_codec(path: &Path, codec: &str) -> Option<Keys> {
+    [Keys::OnDemand, Keys::Periodic].into_iter().find(|&keys| probe_mode(path, codec, keys).is_some())
+}
+
+fn probe_mode(path: &Path, codec: &str, keys: Keys) -> Option<()> {
     let config = VideoEncoderConfig {
         width: 640,
         height: 360,
         fps: 30,
         bitrate_bps: 1_000_000,
     };
-    let Ok(worker) = Worker::start(path, codec, config) else {
-        return false;
-    };
-    let Ok(mut decoder) = openh264::decoder::Decoder::new() else {
-        return false;
-    };
-    for color in [32, 96] {
-        if worker.input.try_send(vec![color; 640 * 360 * 4].into()).is_err() {
-            return false;
-        }
-        let Ok(packet) = worker.output.recv_timeout(Duration::from_secs(3)) else {
-            return false;
-        };
+    let worker = Worker::start(path, codec, config, keys).ok()?;
+    let mut decoder = openh264::decoder::Decoder::new().ok()?;
+    let frames = if keys == Keys::OnDemand { PROBE_KEY + 2 } else { 2 };
+    for index in 0..frames {
+        let picture = vec![32 + index as u8 * 24; 640 * 360 * 3 / 2];
+        worker.input.try_send((picture, index == PROBE_KEY)).ok()?;
+        let packet = worker.output.recv_timeout(Duration::from_secs(3)).ok()?;
         if !matches!(decoder.decode(&packet), Ok(Some(_))) {
-            return false;
+            return None;
+        }
+        if keys == Keys::OnDemand && keyframe(&packet) != Some(index == 0 || index == PROBE_KEY) {
+            return None;
         }
     }
-    true
+    Some(())
 }
 
 /// Call off the UI and media threads, after verification of the managed FFmpeg file.
@@ -95,10 +111,13 @@ pub fn prepare_encoder(path: PathBuf, names: &[&'static str]) -> Option<&'static
             if !path.is_absolute() || !path.is_file() {
                 return None;
             }
-            select(names, |name| probe_codec(&path, name)).map(|name| (path, name))
+            let mut keys = Keys::Periodic;
+            let codec = select(names, |name| probe_codec(&path, name).map(|mode| keys = mode).is_some())?;
+            tracing::info!(codec, ?keys, "Hardware encoder probed");
+            Some((path, codec, keys))
         })
         .as_ref()
-        .map(|(_, name)| *name)
+        .map(|(_, name, _)| *name)
 }
 
 /// The automatic setup publishes a working encoder only once per process.
@@ -117,24 +136,19 @@ fn configured_encoder() -> Option<Selection> {
     }
     let pref = std::env::var("FINCH_H264_ENCODER").ok();
     let codec = candidates(&[0x10de], pref.as_deref()).first().copied()?;
-    Some((path, codec))
+    static MANUAL: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
+    let keys = *MANUAL.get_or_init(|| probe_codec(&path, codec).unwrap_or(Keys::Periodic));
+    Some((path, codec, keys))
 }
 
 pub fn preferred_encoder(
     config: VideoEncoderConfig,
 ) -> Result<Box<dyn FrameEncoder>, H264EncoderError> {
     let software = H264VideoEncoder::with_config(config)?;
-    let Some((path, codec)) = configured_encoder() else {
+    let Some((path, codec, keys)) = configured_encoder() else {
         return Ok(Box::new(software));
     };
-    Ok(Box::new(Accelerated {
-        path,
-        codec,
-        software,
-        worker: None,
-        failed: false,
-        id: 0,
-    }))
+    Ok(Box::new(Accelerated::new(path, codec, keys, software)))
 }
 
 pub(super) fn keyframe(data: &[u8]) -> Option<bool> {
@@ -154,9 +168,89 @@ fn gop(fps: u8) -> u8 {
     fps.clamp(4, 60).div_ceil(4).min(10)
 }
 
+/// Longest interval between key frames on demand, in seconds of video. Each one costs several
+/// ordinary frames, so on a clean link detail grows with this interval.
+const CALM_KEY_SECONDS: u32 = 2;
+
+/// Frames until the next key frame when they come on demand. A lossy link keeps the short
+/// interval, which repairs the picture without waiting for a round trip; it widens again once
+/// nobody has asked for a refresh for a while.
+fn key_interval(fps: u8, since_refresh: Option<u32>) -> u32 {
+    let rate = u32::from(fps.max(1));
+    match since_refresh {
+        Some(frames) if frames < 5 * rate => u32::from(gop(fps)),
+        Some(frames) if frames < 20 * rate => rate.div_ceil(2),
+        _ => CALM_KEY_SECONDS * rate,
+    }
+}
+
+/// A raw Matroska stream carries a time stamp per picture. FFmpeg turns the ones marked here into
+/// key frames; there is no other way to ask a running process for one.
+mod marked {
+    /// The marked picture is this many microseconds late; ordinary ones are multiples of ten.
+    const MARK: u64 = 5;
+    /// `-force_key_frames` for that mark. Rounding the double leaves at most one unit of error.
+    pub const FORCE: &str = "expr:gte(mod(round(t*1000000),10),4)";
+
+    fn element(out: &mut Vec<u8>, id: &[u8], body: &[u8]) {
+        size(out, id, body.len());
+        out.extend_from_slice(body);
+    }
+
+    fn size(out: &mut Vec<u8>, id: &[u8], len: usize) {
+        out.extend_from_slice(id);
+        // Eight byte form: 1 << 56 marks the length of the length.
+        out.extend_from_slice(&(len as u64 | 1 << 56).to_be_bytes());
+    }
+
+    fn number(out: &mut Vec<u8>, id: &[u8], value: u64) {
+        element(out, id, &value.to_be_bytes());
+    }
+
+    /// The part before the first picture: one NV12 track of unknown duration, in microseconds.
+    pub fn header(width: u32, height: u32, fps: u8) -> Vec<u8> {
+        let (mut ebml, mut info, mut video, mut track, mut tracks) = (vec![], vec![], vec![], vec![], vec![]);
+        element(&mut ebml, &[0x42, 0x82], b"matroska");
+        number(&mut ebml, &[0x42, 0x87], 4);
+        number(&mut ebml, &[0x42, 0x85], 2);
+        number(&mut info, &[0x2a, 0xd7, 0xb1], 1_000);
+        element(&mut info, &[0x4d, 0x80], b"finch");
+        element(&mut info, &[0x57, 0x41], b"finch");
+        number(&mut video, &[0xb0], width.into());
+        number(&mut video, &[0xba], height.into());
+        element(&mut video, &[0x2e, 0xb5, 0x24], b"NV12");
+        for id in [&[0xd7][..], &[0x73, 0xc5], &[0x83]] { number(&mut track, id, 1); }
+        number(&mut track, &[0x23, 0xe3, 0x83], 1_000_000_000 / u64::from(fps.max(1)));
+        element(&mut track, &[0x86], b"V_UNCOMPRESSED");
+        element(&mut track, &[0xe0], &video);
+        element(&mut tracks, &[0xae], &track);
+        let mut out = vec![];
+        element(&mut out, &[0x1a, 0x45, 0xdf, 0xa3], &ebml);
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        element(&mut out, &[0x15, 0x49, 0xa9, 0x66], &info);
+        element(&mut out, &[0x16, 0x54, 0xae, 0x6b], &tracks);
+        out
+    }
+
+    /// What precedes the `len` bytes of picture `index`. The first one is a key frame anyway and
+    /// must not be marked: FFmpeg counts time from it.
+    pub fn prefix(index: u64, fps: u8, key: bool, len: usize) -> Vec<u8> {
+        let time = index * 100_000 / u64::from(fps.max(1)) * 10 + if key && index > 0 { MARK } else { 0 };
+        let mut out = vec![];
+        let mut stamp = vec![];
+        number(&mut stamp, &[0xe7], time);
+        size(&mut out, &[0x1f, 0x43, 0xb6, 0x75], stamp.len() + 9 + 4 + len);
+        out.extend_from_slice(&stamp);
+        size(&mut out, &[0xa3], 4 + len);
+        out.extend_from_slice(&[0x81, 0, 0, 0x80]);
+        out
+    }
+}
+
 struct Worker {
     child: Child,
-    input: SyncSender<bytes::Bytes>,
+    /// An NV12 picture and whether it must become a key frame.
+    input: SyncSender<(Vec<u8>, bool)>,
     output: Receiver<Vec<u8>>,
     until_idr: u8,
     require_idr: bool,
@@ -170,7 +264,7 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn start(path: &Path, codec: &str, config: VideoEncoderConfig) -> std::io::Result<Self> {
+    fn start(path: &Path, codec: &str, config: VideoEncoderConfig, keys: Keys) -> std::io::Result<Self> {
         let mut cmd = Command::new(path);
         #[cfg(windows)]
         {
@@ -183,18 +277,21 @@ impl Worker {
         // A second of VBV credit lets a single IDR monopolize the relay and
         // decoder. Allow three frame budgets, even at the lowest preset.
         let buffer = config.bitrate_bps.div_ceil(u32::from(config.fps.max(3)) / 3).to_string();
+        cmd.args(["-nostdin", "-loglevel", "quiet"]);
+        match keys {
+            Keys::OnDemand => cmd.args(["-f", "matroska"]),
+            Keys::Periodic => cmd.args([
+                "-f", "rawvideo", "-pixel_format", "nv12", "-video_size", &size, "-framerate", &fps,
+            ]),
+        };
+        let interval = match keys {
+            // Every key frame is requested; this is only a distant upper bound.
+            Keys::OnDemand => "1000".to_string(),
+            // Bound recovery after an unrecoverable delta to ten frames at
+            // 60 Hz, retaining the existing cadence at 30 Hz and below.
+            Keys::Periodic => gop(config.fps).to_string(),
+        };
         cmd.args([
-            "-nostdin",
-            "-loglevel",
-            "quiet",
-            "-f",
-            "rawvideo",
-            "-pixel_format",
-            "bgra",
-            "-video_size",
-            &size,
-            "-framerate",
-            &fps,
             "-probesize",
             "32",
             "-analyzeduration",
@@ -215,11 +312,16 @@ impl Worker {
             &rate,
             "-bufsize",
             &buffer,
-            // Bound recovery after an unrecoverable delta to ten frames at
-            // 60 Hz, retaining the existing cadence at 30 Hz and below.
             "-g",
-            &gop(config.fps).to_string(),
+            &interval,
         ]);
+        if keys == Keys::OnDemand {
+            cmd.args([
+                "-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
+                "-force_key_frames", marked::FORCE,
+                if codec == "h264_nvenc" { "-forced-idr" } else { "-forced_idr" }, "1",
+            ]);
+        }
         match codec {
             "h264_nvenc" => cmd.args([
                 "-rc",
@@ -257,7 +359,7 @@ impl Worker {
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let (input, frames) = mpsc::sync_channel::<bytes::Bytes>(1);
+        let (input, frames) = mpsc::sync_channel::<(Vec<u8>, bool)>(1);
         let (packets, output) = mpsc::sync_channel(1);
         let worker = Self {
             child,
@@ -269,7 +371,18 @@ impl Worker {
         std::thread::Builder::new()
             .name("finch-h264".into())
             .spawn(move || {
-                while let Ok(frame) = frames.recv() {
+                if keys == Keys::OnDemand
+                    && stdin.write_all(&marked::header(config.width, config.height, config.fps)).is_err()
+                {
+                    return;
+                }
+                let mut index = 0;
+                while let Ok((frame, key)) = frames.recv() {
+                    if keys == Keys::OnDemand {
+                        let prefix = marked::prefix(index, config.fps, key, frame.len());
+                        if stdin.write_all(&prefix).is_err() { break; }
+                        index += 1;
+                    }
                     if stdin.write_all(&frame).is_err() {
                         break;
                     }
@@ -295,21 +408,36 @@ impl Worker {
 struct Accelerated {
     path: PathBuf,
     codec: &'static str,
+    keys: Keys,
     software: H264VideoEncoder,
     worker: Option<Worker>,
     failed: bool,
     id: u16,
+    /// The next picture must be a key frame (on demand only).
+    key_next: bool,
+    since_key: u32,
+    /// Frames since a viewer last asked for a refresh.
+    since_refresh: Option<u32>,
 }
 
 impl Accelerated {
-    fn packet(&mut self, pixels: bytes::Bytes) -> Option<EncodedFrame> {
+    fn new(path: PathBuf, codec: &'static str, keys: Keys, software: H264VideoEncoder) -> Self {
+        Self {
+            path, codec, keys, software, worker: None, failed: false, id: 0,
+            key_next: false, since_key: 0, since_refresh: None,
+        }
+    }
+
+    fn packet(&mut self, picture: Vec<u8>) -> Option<EncodedFrame> {
+        let config = *self.software.config();
         let first = self.worker.is_none();
         if first {
-            self.worker =
-                Some(Worker::start(&self.path, self.codec, *self.software.config()).ok()?);
+            self.worker = Some(Worker::start(&self.path, self.codec, config, self.keys).ok()?);
         }
         let worker = self.worker.as_mut()?;
-        worker.input.try_send(pixels).ok()?;
+        let key = std::mem::take(&mut self.key_next)
+            || self.since_key + 1 >= key_interval(config.fps, self.since_refresh);
+        worker.input.try_send((picture, key)).ok()?;
         let timeout = Duration::from_millis(if first { 1500 } else { 350 });
         let data = worker.output.recv_timeout(timeout).ok()?;
         let is_keyframe = keyframe(&data)?;
@@ -317,8 +445,10 @@ impl Accelerated {
             return None;
         }
         worker.require_idr = false;
+        self.since_key = if is_keyframe { 0 } else { self.since_key + 1 };
+        self.since_refresh = self.since_refresh.map(|frames| frames.saturating_add(1));
         worker.until_idr = if is_keyframe {
-            gop(self.software.config().fps) - 1
+            gop(config.fps) - 1
         } else {
             worker.until_idr.saturating_sub(1)
         };
@@ -327,6 +457,24 @@ impl Accelerated {
             data: data.into(),
             frame_id: self.id,
         })
+    }
+
+    /// Encode pictures nobody will see, until the next one comes out as a key frame.
+    fn run_to_key(&mut self, mut frames: u8) -> Option<()> {
+        if self.keys == Keys::OnDemand {
+            // One picture proves that the session works. A new one starts with a key frame.
+            frames = u8::from(self.worker.is_none());
+        }
+        let config = *self.software.config();
+        let pixels = config.width as usize * config.height as usize;
+        for _ in 0..frames {
+            let mut black = vec![16; pixels + pixels / 2];
+            black[pixels..].fill(128);
+            self.packet(black)?;
+        }
+        self.key_next = true;
+        self.worker.as_mut()?.require_idr = true;
+        Some(())
     }
 }
 
@@ -337,14 +485,7 @@ impl FrameEncoder for Accelerated {
         // Reuse the session we already own. Finish just its partial GOP off
         // the send thread so a rollback never references discarded frames.
         std::thread::Builder::new().name("screen-rollback".into()).spawn(move || {
-            if remaining > 0 {
-                let blank = bytes::Bytes::from(vec![0; self.width() as usize * self.height() as usize * 4]);
-                for _ in 0..remaining {
-                    if self.packet(blank.clone()).is_none() { return; }
-                }
-            }
-            if let Some(worker) = self.worker.as_mut() {
-                worker.require_idr = true;
+            if self.run_to_key(remaining).is_some() {
                 let _ = tx.send(self as Box<dyn FrameEncoder>);
             }
         }).ok()?;
@@ -354,20 +495,20 @@ impl FrameEncoder for Accelerated {
     fn prepare_upgrade(&self, config: VideoEncoderConfig) -> Option<Receiver<Box<dyn FrameEncoder>>> {
         if self.failed || self.worker.is_none() { return None; }
         let (tx, rx) = mpsc::sync_channel(1);
-        let path = self.path.clone();
-        let codec = self.codec;
+        let (path, codec, keys) = (self.path.clone(), self.codec, self.keys);
+        // A link that needed refreshes a moment ago still does.
+        let since_refresh = self.since_refresh;
         // Keep the current encoder until the other GPU session has actually
         // initialized. A driver limiting concurrent sessions can refuse this.
         let _ = std::thread::Builder::new().name("screen-upgrade".into()).spawn(move || {
             let Ok(software) = H264VideoEncoder::with_config(config) else { return };
-            let mut candidate = Accelerated { path, codec, software, worker: None, failed: false, id: 0 };
-            // Consume exactly one GOP off the wire. No desktop pixels enter
+            let mut candidate = Accelerated::new(path, codec, keys, software);
+            candidate.since_refresh = since_refresh;
+            // Periodic: consume exactly one GOP off the wire. No desktop pixels enter
             // this thread. The caller checks the first real frame for an IDR.
-            let blank = bytes::Bytes::from(vec![0; config.width as usize * config.height as usize * 4]);
-            for _ in 0..gop(config.fps) {
-                if candidate.packet(blank.clone()).is_none() { return; }
+            if candidate.run_to_key(gop(config.fps)).is_some() {
+                let _ = tx.send(Box::new(candidate) as Box<dyn FrameEncoder>);
             }
-            let _ = tx.send(Box::new(candidate) as Box<dyn FrameEncoder>);
         });
         Some(rx)
     }
@@ -379,10 +520,16 @@ impl FrameEncoder for Accelerated {
         self.software.height()
     }
     fn force_keyframe(&mut self) {
-        self.worker = None;
+        match self.keys {
+            Keys::OnDemand => self.key_next = true,
+            Keys::Periodic => self.worker = None,
+        }
         self.software.force_keyframe();
     }
     fn request_refresh(&mut self) {
+        // The picture on its way may already answer several viewers at once.
+        self.key_next |= self.since_key >= u32::from(gop(self.software.config().fps)) / 2;
+        self.since_refresh = Some(0);
         if self.failed {
             self.software.force_keyframe();
         }
@@ -401,7 +548,8 @@ impl FrameEncoder for Accelerated {
             });
         }
         if !self.failed {
-            if let Some(frame) = self.packet(pixels.clone()) {
+            let picture = bgra_to_nv12(&pixels, self.width() as usize, self.height() as usize);
+            if let Some(frame) = self.packet(picture) {
                 self.id = self.id.wrapping_add(1);
                 return Ok(EncodeOutcome::Frame(frame));
             }
@@ -435,7 +583,7 @@ mod tests {
             bitrate_bps: 8_000_000,
         };
         let path = PathBuf::from(std::env::var_os("FINCH_FFMPEG").unwrap());
-        let worker = Worker::start(&path, "h264_nvenc", config).unwrap();
+        let worker = Worker::start(&path, "h264_nvenc", config, Keys::Periodic).unwrap();
         let mut sizes = vec![];
         for frame in 0..46u32 {
             let mut pixels = Vec::with_capacity(1920 * 1080 * 4);
@@ -449,7 +597,7 @@ mod tests {
                     pixels.extend_from_slice(&[v, v, v, 255]);
                 }
             }
-            worker.input.send(pixels.into()).unwrap();
+            worker.input.send((bgra_to_nv12(&pixels, 1920, 1080), false)).unwrap();
             let packet = worker.output.recv_timeout(Duration::from_secs(2)).unwrap();
             if keyframe(&packet) == Some(true) {
                 assert!(frame <= sizes.len() as u32 * 10, "late recovery IDR at frame {frame}");
@@ -475,6 +623,60 @@ mod tests {
         let mut previous = back.recv_timeout(Duration::from_secs(2)).unwrap();
         let output = previous.encode_shared_bgra(bgra).unwrap();
         assert!(matches!(output, EncodeOutcome::Frame(frame) if frame.is_keyframe));
+    }
+
+    /// Frames at which `encoder` produced key frames, over `count` changing pictures.
+    fn keys_of(encoder: &mut Accelerated, count: u32, mut before: impl FnMut(u32, &mut Accelerated)) -> Vec<u32> {
+        let (w, h) = (encoder.width() as usize, encoder.height() as usize);
+        (0..count).filter(|&n| {
+            before(n, encoder);
+            let bgra = bytes::Bytes::from(vec![(n * 7 % 200) as u8; w * h * 4]);
+            let Ok(EncodeOutcome::Frame(frame)) = encoder.encode_shared_bgra(bgra) else { panic!("frame {n}") };
+            assert!(!encoder.failed, "fell back to software at {n}");
+            frame.is_keyframe
+        }).collect()
+    }
+
+    /// Runs with any encoder: `FINCH_FFMPEG` may be a wrapper that maps h264_nvenc to libx264.
+    #[test]
+    #[ignore = "requires FINCH_FFMPEG that can encode h264_nvenc"]
+    fn key_frames_come_on_demand_without_a_new_process() {
+        let path = PathBuf::from(std::env::var_os("FINCH_FFMPEG").unwrap());
+        assert_eq!(probe_codec(&path, "h264_nvenc"), Some(Keys::OnDemand));
+        let config = VideoEncoderConfig { width: 640, height: 360, fps: 60, bitrate_bps: 1_000_000 };
+        let software = H264VideoEncoder::with_config(config).unwrap();
+        let mut encoder = Accelerated::new(path, "h264_nvenc", Keys::OnDemand, software);
+        let mut process = None;
+        let keys = keys_of(&mut encoder, 1700, |n, encoder| {
+            if n == 1 { process = encoder.worker.as_ref().map(|w| w.child.id()); }
+            if n == 150 { encoder.request_refresh(); }
+            if n == 152 { encoder.request_refresh(); }
+        });
+        assert_eq!(encoder.worker.as_ref().map(|w| w.child.id()), process, "the process was replaced");
+        assert_eq!(keys[..5], [0, 120, 150, 160, 170], "{keys:?}");
+        // Five seconds of short intervals, fifteen of half a second, then calm again.
+        assert!(keys.windows(2).any(|k| k[1] - k[0] == 30), "{keys:?}");
+        assert_eq!(keys[keys.len() - 1] - keys[keys.len() - 2], 120, "{keys:?}");
+
+        // Both hand-over paths start with a key frame of real pixels.
+        let next = encoder.prepare_upgrade(VideoEncoderConfig { bitrate_bps: 2_000_000, ..config }).unwrap();
+        let mut next = next.recv_timeout(Duration::from_secs(5)).unwrap();
+        let picture = bytes::Bytes::from(vec![90; 640 * 360 * 4]);
+        assert!(matches!(next.encode_shared_bgra(picture.clone()), Ok(EncodeOutcome::Frame(f)) if f.is_keyframe));
+        let back = Box::new(encoder).prepare_rollback().unwrap();
+        let mut back = back.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(back.encode_shared_bgra(picture), Ok(EncodeOutcome::Frame(f)) if f.is_keyframe));
+    }
+
+    #[test]
+    fn key_interval_is_short_only_after_a_refresh() {
+        assert_eq!(key_interval(60, None), 120);
+        assert_eq!(key_interval(60, Some(0)), 10);
+        assert_eq!(key_interval(60, Some(299)), 10);
+        assert_eq!(key_interval(60, Some(300)), 30);
+        assert_eq!(key_interval(60, Some(1200)), 120);
+        assert_eq!(key_interval(30, Some(0)), 8);
+        assert_eq!(key_interval(0, None), 2);
     }
 
     #[test]
@@ -508,10 +710,10 @@ mod tests {
             fps: 30,
             bitrate_bps: 3_000_000,
         };
-        let worker = Worker::start(&path, "h264_nvenc", config).unwrap();
+        let worker = Worker::start(&path, "h264_nvenc", config, Keys::Periodic).unwrap();
         let mut decoder = openh264::decoder::Decoder::new().unwrap();
         for index in 0..30 {
-            worker.input.send(vec![index; 1280 * 720 * 4].into()).unwrap();
+            worker.input.send((vec![index; 1280 * 720 * 3 / 2], false)).unwrap();
             let packet = worker.output.recv_timeout(Duration::from_secs(2)).unwrap();
             if index % 8 == 0 {
                 assert_eq!(

@@ -1,10 +1,10 @@
 import { api } from '../services/api';
-import type { SessionEvents, ShareBitrate } from '../types';
-import { beginWatch, currentWatchAttempt, pendingScreenStart, setPendingScreenStart, setViewerStats, viewerTarget } from './screenState';
+import type { SessionEvents, ShareAudioScope, ShareBitrate } from '../types';
+import { announcedShares, beginWatch, currentWatchAttempt, pendingScreenStart, setPendingScreenStart, setViewerStats, viewerTarget } from './screenState';
 import { nativeSessionGeneration, sessionGuard } from './sessionOwner';
 import { setAppError } from './notificationStore';
 import { t } from '../i18n';
-import { screenShareGeneration, setScreenShareGeneration, lastEndedScreenShareGeneration, setLastEndedScreenShareGeneration, endLocalScreenShare, screenShareEpoch, setScreenAudioSource, endedShare, isSharing, resetScreenState, setEndedShare, setIsSharing, setScreenSources, setSharingInfo, setShareStats, setWatching, sharingInfo, watching } from './screenState';
+import { screenShareGeneration, setScreenShareGeneration, lastEndedScreenShareGeneration, setLastEndedScreenShareGeneration, endLocalScreenShare, screenShareEpoch, setScreenAudioSource, endedShare, isSharing, resetScreenState, setEndedShare, setIsSharing, setSoundExclusionFailed, setStoppingShare, stoppingShare, setScreenSources, setSharingInfo, setShareStats, setWatching, sharingInfo, watching } from './screenState';
 import { pushToast } from '../ui/toastStore';
 import { allVoiceParticipants, setVoiceParticipants } from './voiceStore';
 import { endReasonFromServer } from '../components/screen/viewerState';
@@ -28,13 +28,6 @@ export async function loadScreenSources() {
   }
 }
 
-let shareStartedAt = 0;
-
-/** When the last share was started (ms since epoch). A refusal right after it means the share did not stand. */
-export function lastShareStartedAt(): number {
-  return shareStartedAt;
-}
-
 // A reloaded webview can talk to the same native process.
 let nextAttempt = Date.now() * 1000;
 type AudioEvent = SessionEvents['screen-audio-failed'] | SessionEvents['screen-audio-source'];
@@ -46,9 +39,12 @@ function applyAudio(event: AudioEvent) {
   }
   setScreenAudioSource(null);
   setSharingInfo(info => info && { ...info, audio: false });
-  setAppError(event.reason === 'window-audio-unavailable'
-    ? t('Screen sound is not shared: the selected window is no longer available.')
-    : t('Screen sound is not shared: {reason}', { reason: event.reason }));
+  if (event.reason === 'sound-exclusion-unavailable') setSoundExclusionFailed(true);
+  setAppError(({
+    'window-audio-unavailable': t('Screen sound is not shared: the selected window is no longer available.'),
+    'sound-exclusion-unavailable': t('Screen sound is not shared: Windows could not leave FinchSpeak out of it. The picture goes on.'),
+    'sound-source-lost': t('Screen sound has stopped: its source was disconnected. The picture goes on.'),
+  } as Record<string, string>)[event.reason] ?? t('Screen sound is not shared: {reason}', { reason: event.reason }));
 }
 
 function receiveAudio(event: AudioEvent) {
@@ -60,7 +56,7 @@ function receiveAudio(event: AudioEvent) {
 }
 
 /** Start sharing; returns the reason when it did not work (the picker shows it), else `null`. */
-export async function startSharing(kind: 'monitor' | 'window' | 'game', id: number, withAudio = false, label = '', audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps?: ShareBitrate, controller = new AbortController()): Promise<string | null> {
+export async function startSharing(kind: 'monitor' | 'window' | 'game', id: number, withAudio = false, label = '', audioScope: ShareAudioScope = 'system', fps: 30 | 60 = 30, bitrateKbps?: ShareBitrate, controller = new AbortController(), pid?: number): Promise<string | null> {
   pendingScreenStart?.abort();
   const attempt = ++nextAttempt;
   const epoch = screenShareEpoch();
@@ -78,7 +74,7 @@ export async function startSharing(kind: 'monitor' | 'window' | 'game', id: numb
   controller.signal.addEventListener('abort', cancel, { once: true });
   setScreenAudioSource(null);
   try {
-    const generation = await api.startScreenShare(kind, id, withAudio, audioScope, fps, bitrateKbps, attempt, nativeSessionGeneration());
+    const generation = await api.startScreenShare(kind, id, withAudio, audioScope, fps, bitrateKbps, attempt, nativeSessionGeneration(), pid);
     if (pendingScreenStart !== controller || !current() || screenShareEpoch() !== epoch || (typeof generation === 'number' && generation <= lastEndedScreenShareGeneration())) {
       controller.abort();
       return stopped;
@@ -88,7 +84,6 @@ export async function startSharing(kind: 'monitor' | 'window' | 'game', id: numb
     setIsSharing(true);
     setSharingInfo({ label, audio: withAudio && !(audio && 'reason' in audio), fps });
     if (audio) applyAudio(audio);
-    shareStartedAt = Date.now();
     return null;
   } catch (err) {
     if (pendingScreenStart !== controller || !current()) return stopped;
@@ -101,13 +96,31 @@ export async function startSharing(kind: 'monitor' | 'window' | 'game', id: numb
   }
 }
 
+/** Stop our share. It counts as running until the native side confirms: until then something may still be sent. */
 export async function stopSharing() {
-  endLocalScreenShare();
+  if (!isSharing()) {
+    endLocalScreenShare();
+    await api.stopScreenShare().catch(err => setAppError(describeError(err)));
+    return;
+  }
+  if (stoppingShare()) return;
+  setStoppingShare(true);
+  const generation = screenShareGeneration();
   try {
     await api.stopScreenShare();
+    // It may have ended by itself meanwhile, and another one may have started.
+    if (screenShareGeneration() === generation) endLocalScreenShare();
   } catch (err) {
-    setAppError(describeError(err));
+    setAppError(t('Could not stop sharing: {error}', { error: describeError(err) }));
+  } finally {
+    setStoppingShare(false);
   }
+}
+
+/** The server refused our share, now or before the start command returned. Nobody ever saw it. */
+export function dropRefusedShare() {
+  endLocalScreenShare();
+  void api.stopScreenShare().catch(err => setAppError(describeError(err)));
 }
 
 /** Start watching someone's screen. Only one share is watched at a time. */
@@ -190,12 +203,22 @@ function showFpsFallback(fps: number) {
 }
 
 export const screenHandlers: Pick<{ [K in keyof SessionEvents]: (payload: SessionEvents[K]) => void },
-  'screen-share-started' | 'screen-share-stopped' | 'screen-share-ended' | 'screen-audio-failed' | 'screen-audio-source' | 'screen-share-stats' | 'screen-share-fps-fallback' | 'screen-viewer-stats'> = {
+  'screen-share-state' | 'screen-viewer-stuck' | 'screen-share-started' | 'screen-share-stopped' | 'screen-share-ended' | 'screen-audio-failed' | 'screen-audio-source' | 'screen-share-stats' | 'screen-share-fps-fallback' | 'screen-viewer-stats'> = {
   'screen-viewer-stats': (stats) => {
     if (stats.peer_id === watching()?.peer_id) setViewerStats(stats);
   },
-  'screen-share-started': (data) => markSharing(data.peer_id, true),
+  'screen-share-started': (data) => {
+    announcedShares.add(data.peer_id);
+    markSharing(data.peer_id, true);
+  },
+  'screen-share-state': (data) => {
+    if (!announcedShares.has(data.peer_id)) markSharing(data.peer_id, data.sharing);
+  },
+  'screen-viewer-stuck': (data) => {
+    if (watching()?.peer_id === data.peer_id) void resumeWatching();
+  },
   'screen-share-stopped': (data) => {
+    announcedShares.add(data.peer_id);
     noteEnded(data.peer_id, data.reason);
     markSharing(data.peer_id, false);
   },
@@ -218,7 +241,8 @@ export const screenHandlers: Pick<{ [K in keyof SessionEvents]: (payload: Sessio
     const reason = typeof data === 'string' ? data : data.reason;
     endLocalScreenShare();
     // A room switch ends our share on purpose: the user did not lose it to an error.
-    if (reason !== 'room-changed') setAppError(t('Screen sharing stopped: {reason}', { reason }));
+    // The server's refusal has its own message.
+    if (reason !== 'room-changed' && reason !== 'refused') setAppError(t('Screen sharing stopped: {reason}', { reason }));
   },
 };
 

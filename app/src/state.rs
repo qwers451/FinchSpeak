@@ -337,6 +337,14 @@ impl AppState {
         action()
     }
 
+    /// Stop sending a running share now, whatever else holds its orderly end up.
+    pub(crate) fn halt_screen_share(&self, generation: u64) {
+        let Ok(lifecycle) = self.screen_share_lifecycle.lock() else { return };
+        if !lifecycle.active || lifecycle.generation != generation { return; }
+        if let Ok(audio) = self.screen_audio.lock() && let Some(audio) = audio.as_ref() { audio.halt(); }
+        if let Ok(sharer) = self.screen_sharer.lock() && let Some(sharer) = sharer.as_ref() { sharer.halt(); }
+    }
+
     pub(crate) fn stop_screen_share_generation(&self, generation: u64) -> bool {
         self.stop_screen_share_inner(Some(generation))
     }

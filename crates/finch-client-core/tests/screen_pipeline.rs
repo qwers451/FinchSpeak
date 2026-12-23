@@ -166,7 +166,10 @@ fn a_resolution_change_restarts_with_a_keyframe_of_the_new_size() {
     let mut p = packetizer();
     p.push_frame(&test_frame(320, 180, 0), 0, MAX_DATAGRAM_SIZE).unwrap();
     assert!(!is_key(&p.push_frame(&test_frame(320, 180, 1), 33, MAX_DATAGRAM_SIZE).unwrap()));
-    let out = p.push_frame(&test_frame(480, 270, 2), 66, MAX_DATAGRAM_SIZE).unwrap();
+    let new_size = test_frame(480, 270, 2);
+    p.push_frame(&new_size, 66, MAX_DATAGRAM_SIZE).unwrap();
+    assert_eq!(p.dimensions(), Some((320, 180)), "the size may still be changing");
+    let out = p.push_frame(&new_size, 320, MAX_DATAGRAM_SIZE).unwrap();
     assert!(is_key(&out), "a new size needs a new key frame");
     assert_eq!(p.dimensions(), Some((480, 270)));
 }
@@ -451,15 +454,73 @@ fn repeated_loss_reduces_resolution_and_calm_restores_it_without_rewinding_ids()
 }
 
 #[test]
-fn viewer_counts_only_pending_deltas_superseded_by_a_new_keyframe() {
+fn a_steady_loss_of_a_third_is_reported_after_three_seconds() {
+    // Two of six deltas in every group are gone for good: watchable, but far from smooth.
+    let reports = loss_reports(8, |i| i < 360 && i % 10 >= 7);
+    assert_eq!(reports[..3], [0, 0, 0], "{reports:?}");
+    assert!(reports[3] + reports[4] >= 2, "{reports:?}");
+    assert_eq!(reports[7], 0, "healthy again: {reports:?}");
+}
+
+#[test]
+fn a_dead_media_path_is_a_network_problem() {
+    let mut v = ScreenViewer::new();
+    let t = Instant::now();
+    v.on_keyframe(&key_header(1), payload(), t);
+    // A still picture comes once a second.
+    v.on_delta_fragment(&delta_header(2), payload(), t + Duration::from_secs(1));
+    v.tick(t + Duration::from_millis(3_400));
+    assert!(!v.has_network_gap());
+    v.tick(t + Duration::from_millis(3_600));
+    assert!(v.has_network_gap());
+    // The player notices the stall first and starts over; the cause must not get lost.
+    assert!(v.reset_decoder());
+    assert!(!v.reset_decoder());
+}
+
+#[test]
+fn an_overtaken_picture_is_replaced_without_the_full_wait() {
+    let mut v = ScreenViewer::new();
+    let t = Instant::now();
+    v.on_keyframe(&key_header(10), payload(), t);
+    let part = MediaHeader::new_video_delta(CHANNEL, SENDER, 11, 0, 11, 0, 2, false);
+    let mut late_key = ScreenViewer::new();
+    late_key.on_keyframe(&key_header(10), payload(), t);
+    v.on_delta_fragment(&part, payload(), t);
+    for (id, ms) in [(12, 0), (13, 17), (14, 34)] {
+        for viewer in [&mut v, &mut late_key] {
+            viewer.on_delta_fragment(&delta_header(id), payload(), t + Duration::from_millis(ms));
+        }
+    }
+    let (early, due) = (t + Duration::from_millis(45), t + Duration::from_millis(55));
+    v.tick(early);
+    assert!(!v.take_keyframe_request(early));
+    v.tick(due);
+    late_key.tick(due);
+    assert!(v.take_keyframe_request(due));
+    assert!(!v.has_network_gap(), "one lost picture says nothing about the capacity");
+    assert!(!late_key.take_keyframe_request(due), "picture 11 may be a key frame still on its way");
+}
+
+#[test]
+fn pictures_that_never_arrived_count_as_dropped() {
+    let mut v = ScreenViewer::new();
+    let t = Instant::now();
+    v.on_keyframe(&key_header(1), payload(), t);
+    v.on_keyframe(&key_header(11), payload(), t);
+    assert_eq!(v.take_stats().dropped_frames, 9);
+}
+
+#[test]
+fn viewer_counts_every_picture_a_new_keyframe_supersedes() {
     let mut v = ScreenViewer::new();
     let now = Instant::now();
     v.on_keyframe(&key_header(1), payload(), now);
-    // Delta 2 was lost, 3 waits for it, 5 belongs to the next GOP.
+    // Delta 2 was lost, 3 cannot be shown without it, 5 belongs to the next GOP.
     v.on_delta_fragment(&delta_header(3), payload(), now);
     v.on_delta_fragment(&delta_header(5), payload(), now);
     assert_eq!(v.on_keyframe(&key_header(4), payload(), now).len(), 2);
-    assert_eq!(v.take_stats().dropped_frames, 1);
+    assert_eq!(v.take_stats().dropped_frames, 2);
 }
 
 #[test]

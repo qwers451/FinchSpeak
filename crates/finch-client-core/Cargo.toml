@@ -12,6 +12,8 @@ finch-screen = { workspace = true }
 # Async & QUIC
 tokio = { workspace = true }
 quinn = { workspace = true }
+# Names a type in the congestion controller interface that quinn does not export.
+quinn-proto = { version = "0.11", default-features = false }
 rustls = { workspace = true }
 ring = "0.17"
 

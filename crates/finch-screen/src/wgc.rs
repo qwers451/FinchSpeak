@@ -14,6 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::core::Interface;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
@@ -25,6 +27,7 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 use crate::capture::{PixelFormat, RawFrame, ScreenCaptureError};
+use crate::readback::Readback;
 
 /// What to capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +82,19 @@ struct FrameHandler {
     shared: Arc<Shared>,
     copy_interval: Option<Duration>,
     next_copy: Option<Instant>,
+    readback: Readback,
+}
+
+/// The texture of a frame. `windows-capture` uses another version of the `windows` crate, but both
+/// wrap the same COM pointer. Its own CPU copy is avoided: it reads memory of a texture that has
+/// already been released, and cannot follow a window that grows beyond 4K.
+fn frame_texture(frame: &Frame) -> Option<ID3D11Texture2D> {
+    // SAFETY: the wrapper is a transparent, non-null interface pointer that stays valid while the
+    // frame is borrowed; cloning the borrowed interface takes a reference of its own.
+    unsafe {
+        let raw: *mut c_void = std::mem::transmute_copy(frame.as_raw_texture());
+        ID3D11Texture2D::from_raw_borrowed(&raw).cloned()
+    }
 }
 
 struct CaptureFlags {
@@ -91,7 +107,7 @@ impl GraphicsCaptureApiHandler for FrameHandler {
     type Error = HandlerError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { shared: ctx.flags.shared, copy_interval: ctx.flags.copy_interval, next_copy: None })
+        Ok(Self { shared: ctx.flags.shared, copy_interval: ctx.flags.copy_interval, next_copy: None, readback: Readback::default() })
     }
 
     fn on_frame_arrived(
@@ -104,23 +120,12 @@ impl GraphicsCaptureApiHandler for FrameHandler {
             let Some(next) = next_copy_at(self.next_copy, Instant::now(), interval) else { return Ok(()) };
             self.next_copy = Some(next);
         }
-        let width = frame.width();
-        let height = frame.height();
-        let expected = (width as usize) * (height as usize) * 4;
-
-        let mut buffer = frame.buffer()?;
-        let pixels = buffer.as_nopadding_buffer()?;
-        if pixels.len() != expected {
-            tracing::warn!(
-                width,
-                height,
-                len = pixels.len(),
-                expected,
-                "WGC frame has unexpected size; dropping it"
-            );
-            return Ok(());
-        }
-        let data = Bytes::copy_from_slice(pixels);
+        let texture = frame_texture(frame).ok_or("WGC frame without a texture")?;
+        // SAFETY: plain queries of a live texture and its device.
+        let context = unsafe { texture.GetDevice()?.GetImmediateContext()? };
+        let copied = self.readback.copy(&context, &texture)?;
+        let (width, height) = (copied.width, copied.height);
+        let data = Bytes::from(copied.read()?);
 
         match lock_slot(&self.shared) {
             Some(mut slot) => {
@@ -187,16 +192,16 @@ impl WgcCapture {
         let control = match target {
             WgcTarget::Monitor(id) => {
                 let handle = find_monitor_handle(id)?;
-                start_with_border_retry(|border| {
+                start_with_retries(|border, cursor| {
                     let monitor = Monitor::from_raw_hmonitor(handle);
-                    FrameHandler::start_free_threaded(settings(monitor, border, shared.clone(), intervals))
+                    FrameHandler::start_free_threaded(settings(monitor, border, cursor, shared.clone(), intervals))
                 })?
             }
             WgcTarget::Window(id) => {
                 let handle = find_window_handle(id)?;
-                start_with_border_retry(|border| {
+                start_with_retries(|border, cursor| {
                     let window = Window::from_raw_hwnd(handle);
-                    FrameHandler::start_free_threaded(settings(window, border, shared.clone(), intervals))
+                    FrameHandler::start_free_threaded(settings(window, border, cursor, shared.clone(), intervals))
                 })?
             }
         };
@@ -268,6 +273,7 @@ impl Drop for WgcCapture {
 fn settings<T>(
     item: T,
     border: DrawBorderSettings,
+    cursor: CursorCaptureSettings,
     shared: Arc<Shared>,
     intervals: (MinimumUpdateIntervalSettings, Option<Duration>),
 ) -> Settings<CaptureFlags, T>
@@ -276,7 +282,7 @@ where
 {
     Settings::new(
         item,
-        CursorCaptureSettings::WithCursor,
+        cursor,
         border,
         SecondaryWindowSettings::Default,
         intervals.0,
@@ -286,24 +292,30 @@ where
     )
 }
 
-/// Starts a session without the yellow border; if the OS refuses that, retries once with the default border.
-fn start_with_border_retry<E, F>(mut attempt: F) -> Result<Control, ScreenCaptureError>
+/// Starts a session without the yellow border and with the pointer. Older versions of Windows refuse
+/// to change either, so both fall back to the default, one at a time: it draws the pointer, too.
+fn start_with_retries<T, E, F>(mut attempt: F) -> Result<T, ScreenCaptureError>
 where
     E: Display,
-    F: FnMut(DrawBorderSettings) -> Result<Control, E>,
+    F: FnMut(DrawBorderSettings, CursorCaptureSettings) -> Result<T, E>,
 {
-    match attempt(DrawBorderSettings::WithoutBorder) {
-        Ok(control) => Ok(control),
-        Err(e) => {
-            tracing::warn!(error = %e, "WGC refused capture without border; retrying with default border");
-            attempt(DrawBorderSettings::Default).map_err(|e| {
-                tracing::warn!(error = %e, "WGC session could not be started");
-                ScreenCaptureError::XCap(xcap::XCapError::new(format!(
-                    "Windows Graphics Capture session could not be started: {e}"
-                )))
-            })
+    let mut last = None;
+    for (border, cursor) in [
+        (DrawBorderSettings::WithoutBorder, CursorCaptureSettings::WithCursor),
+        (DrawBorderSettings::Default, CursorCaptureSettings::WithCursor),
+        (DrawBorderSettings::Default, CursorCaptureSettings::Default),
+    ] {
+        match attempt(border, cursor) {
+            Ok(control) => return Ok(control),
+            Err(e) => {
+                tracing::warn!(error = %e, ?border, ?cursor, "WGC refused a session with these settings");
+                last = Some(e.to_string());
+            }
         }
     }
+    Err(ScreenCaptureError::XCap(xcap::XCapError::new(format!(
+        "Windows Graphics Capture session could not be started: {}", last.unwrap_or_default()
+    ))))
 }
 
 /// Maps a monitor id from `xcap` (`HMONITOR` truncated to u32, see xcap `impl_monitor.rs`) back to its handle.
@@ -372,6 +384,18 @@ mod tests {
         assert_eq!(next_copy_at(Some(second), first + Duration::from_millis(19), interval), Some(second + interval));
         let resumed = first + Duration::from_secs(2);
         assert_eq!(next_copy_at(Some(second), resumed, interval), Some(resumed + interval));
+    }
+
+    #[test]
+    fn a_refused_pointer_setting_does_not_cost_the_session() {
+        let mut tried = Vec::new();
+        let started = start_with_retries(|border, cursor| {
+            tried.push((border, cursor));
+            if cursor == CursorCaptureSettings::Default { Ok(7) } else { Err("not supported") }
+        });
+        assert_eq!(started.unwrap(), 7);
+        assert_eq!(tried.len(), 3);
+        assert!(start_with_retries(|_, _| Err::<(), _>("refused")).is_err());
     }
 
     #[test]

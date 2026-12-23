@@ -113,7 +113,10 @@ pub struct ScreenPacketizer {
     sender_peer_id: u32,
     factory: EncoderFactory,
     encoder: Option<Box<dyn FrameEncoder>>,
-    upgrade: Option<std::sync::mpsc::Receiver<Box<dyn FrameEncoder>>>,
+    /// A raise being prepared while the current encoder keeps playing.
+    upgrade: Option<PendingEncoder>,
+    /// The same picture quality for a new source size or pace, prepared the same way.
+    replacement: Option<(PendingEncoder, VideoEncoderConfig)>,
     rollback: Option<std::sync::mpsc::Receiver<Box<dyn FrameEncoder>>>,
     sequence: u16,
     // Encoders restart their local counter on each quality change.
@@ -131,6 +134,10 @@ pub struct ScreenPacketizer {
     last_event_ms: u32,
     last_congestion_cut: Option<u32>,
     last_viewer_stall: Option<u32>,
+    /// When somebody started to watch a share that nobody watched.
+    audience_since: Option<u32>,
+    /// Loss reports that followed each other closely enough to be one stall.
+    stall_reports: u32,
     /// The last reduction below a rate that had been playing, not the undoing of a failed raise.
     last_reduction: Option<u32>,
     /// The last upward step, while it may still turn out to be too much.
@@ -143,7 +150,35 @@ pub struct ScreenPacketizer {
     size_limit: (u32, u32),
     /// The bitrate was picked from the picture size (not given in the config).
     auto_bitrate: bool,
+    /// The automatic bitrate for the current source size.
+    auto_target: Option<u32>,
+    /// Pictures per second actually encoded; an overloaded computer halves them.
+    pace: u8,
+    encoder_pace: u8,
+    /// Size of the last captured picture and when it last changed.
+    source: Option<((u32, u32), u32)>,
+    /// When the current encoder started to stretch a source of another size.
+    stretched_since: Option<u32>,
+    /// The settled size an encoder is being prepared for.
+    resize_to: Option<(u32, u32)>,
+    /// Preparing a second encoder failed: replace the first one instead of trying that forever.
+    single_session: bool,
+    /// The last picture came from an encoder that was started for it.
+    started_encoder: bool,
+    /// Raises in a row that held.
+    climb: u32,
 }
+
+type PendingEncoder = std::sync::mpsc::Receiver<Box<dyn FrameEncoder>>;
+
+/// A window being resized changes size with every picture. Its old encoder stretches them until
+/// the size has settled for this long, but not longer than [`MAX_STRETCH_MS`].
+const RESIZE_SETTLE_MS: u32 = 250;
+const MAX_STRETCH_MS: u32 = 2_000;
+/// A stall this soon after the first viewer came is about the link, not a passing disturbance.
+const NEW_AUDIENCE_MS: u32 = 5_000;
+/// Calm before the next raise once one has held.
+const CALM_WHILE_CLIMBING_MS: u32 = 6_000;
 
 /// This many reports within [`LOSS_WINDOW_MS`] lower the bitrate.
 const LOSSES_TO_DEGRADE: usize = 3;
@@ -160,6 +195,7 @@ const CALM_AFTER_ISOLATED_LOSS_MS: u32 = 4_000;
 const CONTINUED_STALL_MS: u32 = 10_000;
 /// Reports this soon after a reduction still describe the old queue.
 const QUEUE_DRAIN_MS: u32 = 1_800;
+const SLOW_QUEUE_DRAIN_MS: u32 = 3_000;
 const MIN_BITRATE_BPS: u32 = 500_000;
 /// Sustained overload moves faster streams to this rate and 720p.
 const CONGESTED_BITRATE_BPS: u32 = 3_000_000;
@@ -167,6 +203,19 @@ const CONGESTED_BITRATE_BPS: u32 = 3_000_000;
 const FULL_HD_60_RETURN_BPS: u32 = 5_000_000;
 /// 720p returns at this rate, or at half of the start rate if that is lower.
 const HD_RETURN_BPS: u32 = 1_500_000;
+
+/// The relay charges a key frame together with its header against a budget of one maximum body.
+const MAX_SENT_KEYFRAME: usize = MAX_KEYFRAME_BYTES - MEDIA_HEADER_SIZE;
+
+/// What the encoder may spend so that the share stays within `target` on the wire: every datagram
+/// has a header, and with `repair` each picture has one extra datagram.
+fn encoder_bitrate(target: u32, fps: u8, repair: bool) -> u32 {
+    const DATAGRAM: f64 = 1140.0;
+    let picture = f64::from(target) / 8.0 / f64::from(fps.max(1));
+    let repair = if repair && picture > DATAGRAM { DATAGRAM } else { 0.0 };
+    let payload = (picture - repair) * (1.0 - MEDIA_HEADER_SIZE as f64 / DATAGRAM);
+    ((payload * 8.0 * f64::from(fps.max(1))) as u32).max(target / 20 * 17)
+}
 
 /// What to go back to when an upward step fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +244,7 @@ impl ScreenPacketizer {
             factory,
             encoder: None,
             upgrade: None,
+            replacement: None,
             rollback: None,
             sequence: 0,
             next_frame_id: 0,
@@ -207,6 +257,8 @@ impl ScreenPacketizer {
             last_event_ms: 0,
             last_congestion_cut: None,
             last_viewer_stall: None,
+            audience_since: None,
+            stall_reports: 0,
             last_reduction: None,
             recovery_trial: None,
             recovery_wait_ms: CALM_BEFORE_RECOVERY_MS,
@@ -214,6 +266,15 @@ impl ScreenPacketizer {
             failed_raises: 0,
             size_limit: config.size_limit(),
             auto_bitrate: config.bitrate_bps.is_none(),
+            auto_target: None,
+            pace: config.fps,
+            encoder_pace: config.fps,
+            source: None,
+            stretched_since: None,
+            resize_to: None,
+            single_session: false,
+            started_encoder: false,
+            climb: 0,
         }
     }
 
@@ -225,27 +286,141 @@ impl ScreenPacketizer {
     /// Change the frame rate of the share. The next frame starts a new encoder (with a key
     /// frame); an automatically chosen bitrate is picked again for the new rate.
     pub fn set_fps(&mut self, fps: u8) {
+        self.forget_pending();
+        self.config.fps = fps;
+        self.pace = fps;
+        self.encoder = None;
+    }
+
+    /// Encode at most `fps` pictures per second from now on. The bitrate stays, so each picture
+    /// gets a larger share of it once the encoder knows. That happens without a restart.
+    pub fn set_pace(&mut self, fps: u8) {
+        self.pace = fps.max(1);
+        self.replacement = None;
+    }
+
+    fn forget_pending(&mut self) {
         self.upgrade = None;
+        self.replacement = None;
         self.rollback = None;
         self.recovery_trial = None;
-        self.config.fps = fps;
-        if self.auto_bitrate {
-            // Base the new frame rate on the pre-fallback dimensions. Reducing the
-            // pixel count for CPU pressure must not also starve the encoder of bits.
-            let target = self.dimensions().map(|(w, h)| default_bitrate(w, h, fps));
-            self.bitrate_bps = match (self.bitrate_bps, self.start_bitrate_bps, target) {
-                (Some(rate), Some(start), Some(new)) if rate < start => Some(rate.min(new)),
-                _ => target,
-            };
-            self.start_bitrate_bps = target;
+    }
+
+    /// The limit this share had before any reduction.
+    fn full_limit(&self) -> (u32, u32) {
+        self.previous_limits.first().copied().unwrap_or(self.size_limit)
+    }
+
+    /// Keep an automatic bitrate suited to the source: a window that grows from a corner to the
+    /// whole screen needs the bits of the whole screen, and a reduction in force stays in proportion.
+    fn follow_source(&mut self, frame: &RawFrame) {
+        if !self.auto_bitrate { return; }
+        let limit = self.full_limit();
+        let (w, h) = encoded_size_within(frame.width, frame.height, limit.0, limit.1);
+        let target = default_bitrate(w, h, self.config.fps);
+        if self.auto_target == Some(target) { return; }
+        self.auto_target = Some(target);
+        self.bitrate_bps = Some(match (self.bitrate_bps, self.start_bitrate_bps) {
+            (Some(rate), Some(start)) if rate < start => {
+                ((u64::from(rate) * u64::from(target) / u64::from(start)) as u32).clamp(MIN_BITRATE_BPS, target)
+            }
+            _ => target,
+        });
+        self.start_bitrate_bps = Some(target);
+        self.forget_pending();
+    }
+
+    fn encoder_config(&self, (width, height): (u32, u32), rate: u32) -> VideoEncoderConfig {
+        VideoEncoderConfig {
+            width, height, fps: self.pace,
+            bitrate_bps: encoder_bitrate(rate, self.pace, self.config.fps == 60),
         }
-        self.encoder = None;
+    }
+
+    /// The size to encode a `source` picture at now. A size change of the source is held back
+    /// while it may still go on; one asked for by the packetizer itself is not.
+    fn settled_size(&mut self, source: (u32, u32), now: u32) -> (u32, u32) {
+        let wanted = encoded_size_within(source.0, source.1, self.size_limit.0, self.size_limit.1);
+        let changed_at = match self.source {
+            Some((size, at)) if size == source => at,
+            known => {
+                self.source = Some((source, now));
+                if known.is_none() { return wanted; }
+                now
+            }
+        };
+        let Some(current) = self.dimensions() else {
+            (self.stretched_since, self.resize_to) = (None, None);
+            return wanted;
+        };
+        if let Some(size) = self.resize_to {
+            // Finish one change before the next, or a long drag never gets a new encoder.
+            if size != current { return size; }
+            (self.stretched_since, self.resize_to) = (None, None);
+        }
+        if current == wanted {
+            self.stretched_since = None;
+            return wanted;
+        }
+        let since = *self.stretched_since.get_or_insert(now);
+        if now.wrapping_sub(changed_at) < RESIZE_SETTLE_MS && now.wrapping_sub(since) < MAX_STRETCH_MS {
+            return current;
+        }
+        self.resize_to = Some(wanted);
+        wanted
+    }
+
+    /// Swap in an encoder for a new size or pace once it is ready. `Err` when that needs a restart.
+    fn replace_encoder(&mut self, frame: &RawFrame, size: (u32, u32)) -> Result<Option<finch_screen::EncodedFrame>, ()> {
+        let rate = self.bitrate_bps.ok_or(())?;
+        let config = self.encoder_config(size, rate);
+        let encoder = self.encoder.as_mut().ok_or(())?;
+        let resized = (encoder.width(), encoder.height()) != size;
+        if !resized && self.encoder_pace == self.pace {
+            self.replacement = None;
+            return Ok(None);
+        }
+        if !resized && encoder.retime(self.pace, config.bitrate_bps) {
+            self.encoder_pace = self.pace;
+            return Ok(None);
+        }
+        if self.replacement.as_ref().is_none_or(|(_, prepared)| *prepared != config) {
+            // The pace alone is not worth interrupting the picture for.
+            let refused = if resized { Err(()) } else { Ok(None) };
+            if self.single_session { return refused; }
+            let Some(rx) = encoder.prepare_upgrade(config) else { return refused };
+            self.replacement = Some((rx, config));
+        }
+        let Some((rx, _)) = self.replacement.as_ref() else { return Ok(None) };
+        let result = rx.try_recv();
+        if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) { return Ok(None); }
+        self.replacement = None;
+        let idr = result.ok().and_then(|next| self.adopt(next, frame, size));
+        if idr.is_some() {
+            self.encoder_pace = self.pace;
+            self.rollback = None;
+        } else {
+            self.single_session = true;
+            if !resized { self.encoder_pace = self.pace; }
+        }
+        Ok(idr)
+    }
+
+    /// Switch to `next` if it starts this picture with a key frame that can be sent.
+    fn adopt(&mut self, mut next: Box<dyn FrameEncoder>, frame: &RawFrame, size: (u32, u32)) -> Option<finch_screen::EncodedFrame> {
+        if (next.width(), next.height()) != size { return None; }
+        let Ok(EncodeOutcome::Frame(idr)) = next.encode_shared_bgra(frame_pixels(frame, size.0, size.1)) else { return None };
+        if !idr.is_keyframe || idr.data.len() > MAX_SENT_KEYFRAME { return None; }
+        self.rollback = self.encoder.replace(next).and_then(|previous| previous.prepare_rollback());
+        self.force_key = false;
+        Some(idr)
     }
 
     /// A viewer reported that it lost part of the stream (`at_ms` on the share's clock).
     /// Repeated reports mean the link cannot carry the bitrate: lower it.
     pub fn report_loss(&mut self, at_ms: u32) {
         self.upgrade = None;
+        self.climb = 0;
         self.losses_ms.push_back(at_ms);
         self.last_event_ms = at_ms;
         while self.losses_ms.front().is_some_and(|&t| at_ms.wrapping_sub(t) > LOSS_WINDOW_MS) {
@@ -269,19 +444,32 @@ impl ScreenPacketizer {
         }
     }
 
+    /// The first viewer has just come. Nothing is known about its link yet.
+    fn audience_joined(&mut self, now: u32) {
+        self.audience_since = Some(now);
+    }
+
     /// Requests from one stalled viewer are at least 500 ms apart. Collapse
     /// simultaneous reports and distinguish a sustained stall from a single
     /// dropped frame. A long sequence of small cuts restarts FFmpeg each time.
     fn report_viewer_loss(&mut self, now: u32) {
-        if self.last_congestion_cut.is_some_and(|t| now.wrapping_sub(t) < QUEUE_DRAIN_MS) {
-            return;
-        }
         self.upgrade = None;
         let since = self.last_viewer_stall.map(|t| now.wrapping_sub(t));
         if since.is_some_and(|ms| ms < 450) { return; }
         self.last_viewer_stall = Some(now);
+        self.stall_reports = if since.is_some_and(|ms| ms <= 1_600) { self.stall_reports + 1 } else { 1 };
+        // The old queue still has to drain. If the reports go on all that time, the next one counts.
         let Some(rate) = self.bitrate_bps else { return };
-        if !since.is_some_and(|ms| ms <= 1_600) {
+        // A link this slow needs longer for the same queue.
+        let drain = if rate <= CONGESTED_BITRATE_BPS / 3 { SLOW_QUEUE_DRAIN_MS } else { QUEUE_DRAIN_MS };
+        if self.last_congestion_cut.is_some_and(|t| now.wrapping_sub(t) < drain) { return; }
+        // Reports do not say who sent them. Two in a row can be a single loss at each of two
+        // viewers, so a rate that has been playing is only given up at the third.
+        // A viewer that could not even start has a link far below the rate.
+        let joined = self.audience_since.is_some_and(|t| now.wrapping_sub(t) <= NEW_AUDIENCE_MS);
+        let continuing = joined || self.last_reduction.is_some_and(|t| now.wrapping_sub(t) <= CONTINUED_STALL_MS);
+        let trying = self.recovery_trial.is_some_and(|t| now.wrapping_sub(t.at_ms) <= LOSS_WINDOW_MS);
+        if self.stall_reports < if continuing || trying { 2 } else { 3 } {
             // Scattered packet loss does not imply a sustained capacity change.
             // Ask for a short calm, without restarting the whole recovery wait.
             let credit = self.recovery_wait_ms.saturating_sub(CALM_AFTER_ISOLATED_LOSS_MS);
@@ -290,8 +478,7 @@ impl ScreenPacketizer {
             }
             return;
         }
-        let continuing = self.last_reduction.is_some_and(|t| now.wrapping_sub(t) <= CONTINUED_STALL_MS);
-        self.last_viewer_stall = None;
+        (self.last_viewer_stall, self.stall_reports) = (None, 0);
         self.losses_ms.clear();
         self.last_congestion_cut = Some(now);
         self.last_event_ms = now;
@@ -333,6 +520,7 @@ impl ScreenPacketizer {
     /// Quality goes down at `now`. Returns the upward step it undoes, if that was recent, and
     /// makes the next attempt wait longer each time, so a limited link does not oscillate.
     fn failed_trial(&mut self, now: u32) -> Option<RecoveryTrial> {
+        self.climb = 0;
         if let Some(raised) = self.last_raise.take() {
             if now.wrapping_sub(raised) <= RAISE_PROVEN_MS {
                 self.failed_raises += 1;
@@ -378,7 +566,9 @@ impl ScreenPacketizer {
         {
             return None;
         }
-        let next = rate.saturating_add(rate / 4).min(start);
+        // Feel the way with the first step. When it holds, the congestion has passed.
+        let step = if self.climb == 0 { rate / 4 } else { rate / 2 };
+        let next = rate.saturating_add(step).min(start);
         let limit = self.previous_limits.last().copied()
             .filter(|&(width, _)| {
                 let full_hd_60 = self.config.fps > 30 && width >= MAX_WIDTH_60;
@@ -399,7 +589,8 @@ impl ScreenPacketizer {
             at_ms: now, prior_bps, prior_limit: self.size_limit,
         });
         self.last_raise = Some(now);
-        self.recovery_wait_ms = CALM_BEFORE_RECOVERY_MS;
+        self.recovery_wait_ms = CALM_WHILE_CLIMBING_MS;
+        self.climb += 1;
         if limit != self.size_limit {
             self.previous_limits.pop();
             self.size_limit = limit;
@@ -416,10 +607,9 @@ impl ScreenPacketizer {
         let (rate, limit) = self.recovery_step(now)?;
         let (width, height) = encoded_size_within(frame.width, frame.height, limit.0, limit.1);
         if width == 0 || height == 0 { return None; }
-        if self.upgrade.is_none() {
-            self.upgrade = self.encoder.as_ref().and_then(|active| active.prepare_upgrade(VideoEncoderConfig {
-                width, height, fps: self.config.fps, bitrate_bps: rate,
-            }));
+        if self.upgrade.is_none() && !self.single_session {
+            let config = self.encoder_config((width, height), rate);
+            self.upgrade = self.encoder.as_ref().and_then(|active| active.prepare_upgrade(config));
         }
         let Some(rx) = self.upgrade.as_ref() else {
             self.maybe_recover(now);
@@ -428,18 +618,16 @@ impl ScreenPacketizer {
         let result = rx.try_recv();
         if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) { return None; }
         self.upgrade = None;
-        if let Ok(mut next) = result
-            && (next.width(), next.height()) == (width, height)
-            && let Ok(EncodeOutcome::Frame(idr)) = next.encode_shared_bgra(frame_pixels(frame, width, height))
-            && idr.is_keyframe && idr.data.len() <= MAX_KEYFRAME_BYTES
-        {
-            self.rollback = self.encoder.take().and_then(|previous| previous.prepare_rollback());
+        if let Some(idr) = result.ok().and_then(|next| self.adopt(next, frame, (width, height))) {
+            let previous = self.encoder.take();
             self.maybe_recover(now);
-            self.encoder = Some(next);
-            self.force_key = false;
+            self.encoder = previous;
+            self.encoder_pace = self.pace;
             return Some(idr);
         }
         // Unsupported encoder, busy GPU or changed source. Keep playing.
+        // The next attempt may find the same refusal, so it replaces the encoder in place.
+        self.single_session = true;
         self.last_event_ms = now;
         self.recovery_wait_ms = 4 * CALM_BEFORE_RECOVERY_MS;
         None
@@ -463,13 +651,34 @@ impl ScreenPacketizer {
         timestamp: u32,
         max_datagram: usize,
     ) -> Result<OutgoingVideo, ScreenError> {
-        let upgraded = self.try_upgrade(frame, timestamp);
+        self.started_encoder = false;
         // H.264 4:2:0 needs even dimensions, and the encoder has an upper limit.
-        let (w, h) = encoded_size_within(frame.width, frame.height, self.size_limit.0, self.size_limit.1);
+        let (w, h) = self.settled_size((frame.width, frame.height), timestamp);
         if w == 0 || h == 0 {
             return Err(ScreenError::FrameTooSmall(frame.width, frame.height));
         }
-        if self.dimensions() != Some((w, h)) || self.encoder.is_none() {
+        // While a window is still being resized neither the size nor the bitrate follows it.
+        if self.stretched_since.is_none() || self.resize_to.is_some() { self.follow_source(frame); }
+        let mut upgraded = if self.dimensions() == Some((w, h)) { self.try_upgrade(frame, timestamp) } else { None };
+        let mut size = match self.dimensions() {
+            Some(raised) if upgraded.is_some() => raised,
+            // A raise in place changed the limit and dropped the encoder.
+            None => encoded_size_within(frame.width, frame.height, self.size_limit.0, self.size_limit.1),
+            Some(_) => (w, h),
+        };
+        if upgraded.is_none() && self.upgrade.is_none() && self.encoder.is_some() {
+            match self.replace_encoder(frame, size) {
+                Ok(idr) => {
+                    upgraded = idr;
+                    // Still preparing: the running encoder stretches the picture a little longer.
+                    if let Some(running) = self.dimensions() { size = running; }
+                }
+                Err(()) => self.encoder = None,
+            }
+        }
+        let (w, h) = size;
+        if self.encoder.is_none() {
+            self.replacement = None;
             let bitrate = match self.bitrate_bps {
                 Some(rate) => rate,
                 None => {
@@ -480,12 +689,9 @@ impl ScreenPacketizer {
                     rate
                 }
             };
-            self.encoder = Some((self.factory)(VideoEncoderConfig {
-                width: w,
-                height: h,
-                fps: self.config.fps,
-                bitrate_bps: bitrate,
-            })?);
+            self.encoder = Some((self.factory)(self.encoder_config((w, h), bitrate))?);
+            self.encoder_pace = self.pace;
+            self.started_encoder = true;
             self.force_key = true;
         }
         let Some(encoder) = self.encoder.as_mut() else {
@@ -507,7 +713,7 @@ impl ScreenPacketizer {
         let frame_id = self.next_frame_id;
         self.next_frame_id = frame_id.wrapping_add(1);
         if encoded.is_keyframe {
-            if encoded.data.len() > MAX_KEYFRAME_BYTES {
+            if encoded.data.len() > MAX_SENT_KEYFRAME {
                 self.force_key = true;
                 return Ok(OutgoingVideo::Dropped);
             }
@@ -647,18 +853,32 @@ fn fit_to_bgra(frame: &RawFrame, w: u32, h: u32) -> Cow<'_, [u8]> {
     }
     let x_map: Vec<_> = (0..w).map(|x| sample_pair(x, src_w, w)).collect();
     let pixels = bgra.as_chunks::<4>().0;
-    let mut out = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        let (y0, y1, wy) = sample_pair(y, src_h, h);
-        let top = &pixels[y0 * src_w..][..src_w];
-        let bottom = &pixels[y1 * src_w..][..src_w];
-        for &(x0, x1, wx) in &x_map {
-            let sample = |row: &[[u8; 4]]| {
-                blend_bgra(u32::from_le_bytes(row[x0]), u32::from_le_bytes(row[x1]), wx)
-            };
-            out.extend_from_slice(&blend_bgra(sample(top), sample(bottom), wy).to_le_bytes());
+    let mut out = vec![0; w * h * 4];
+    // A 1440p or 4K monitor is scaled for every frame, so share the rows between threads.
+    let bands = (w * h / (256 * 1024)).clamp(1, 4);
+    let rows = h.div_ceil(bands);
+    let scale = |first: usize, band: &mut [u8]| {
+        for (row, line) in band.chunks_exact_mut(w * 4).enumerate() {
+            let (y0, y1, wy) = sample_pair(first + row, src_h, h);
+            let top = &pixels[y0 * src_w..][..src_w];
+            let bottom = &pixels[y1 * src_w..][..src_w];
+            for (&(x0, x1, wx), px) in x_map.iter().zip(line.as_chunks_mut::<4>().0) {
+                let sample = |row: &[[u8; 4]]| {
+                    blend_bgra(u32::from_le_bytes(row[x0]), u32::from_le_bytes(row[x1]), wx)
+                };
+                *px = blend_bgra(sample(top), sample(bottom), wy).to_le_bytes();
+            }
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        let mut parts = out.chunks_mut(rows * w * 4).enumerate();
+        let own = parts.next();
+        for (i, band) in parts {
+            let scale = &scale;
+            scope.spawn(move || scale(i * rows, band));
+        }
+        if let Some((_, band)) = own { scale(0, band); }
+    });
     Cow::Owned(out)
 }
 
@@ -751,6 +971,12 @@ pub struct ScreenViewer {
     stats: ViewerStats,
     health: Option<HealthWindow>,
     congested: bool,
+    /// Windows in a row that lost a good part of the pictures.
+    poor_windows: u32,
+    /// Pictures counted as dropped since the last one shown.
+    discarded: u32,
+    /// When any media of the share last arrived.
+    last_media: Option<Instant>,
 }
 
 /// Frames the sender produced against frames that could be shown.
@@ -766,6 +992,10 @@ struct HealthWindow {
 const HEALTH_WINDOW: Duration = Duration::from_secs(1);
 /// Fewer missing frames than this in a window are ordinary packet loss.
 const CONGESTED_MISSING: u32 = 12;
+/// A sharer repeats a still picture every second, so this long without any means a dead path.
+const SILENT_PATH: Duration = Duration::from_millis(2_500);
+/// Pictures completed after a missing one that prove it lost rather than late.
+const OVERTAKEN: usize = 3;
 
 impl ScreenViewer {
     pub fn new() -> Self {
@@ -783,21 +1013,36 @@ impl ScreenViewer {
         self.epoch.is_none_or(|epoch| header.screen_epoch() == epoch)
     }
 
-    pub fn reset_decoder(&mut self) {
+    /// Start over from the next key frame. Returns whether the network, not the player, is
+    /// behind the interruption.
+    pub fn reset_decoder(&mut self) -> bool {
+        let network = self.has_network_gap();
         self.lose_sync();
         self.gap = false;
         self.health = None;
         self.congested = false;
+        self.poor_windows = 0;
+        network
     }
 
     pub fn has_network_gap(&self) -> bool { self.gap || self.congested }
+
+    /// Later pictures are complete while the next one lacks a part. It is lost, not late. A
+    /// picture without any part may be a key frame, which travels separately and takes longer.
+    fn is_overtaken(&self, now: Instant) -> bool {
+        self.last.is_some_and(|last| {
+            self.pending.get(&last.frame_id.wrapping_add(1)).is_some_and(|next| {
+                next.complete.is_none() && now.duration_since(next.since) >= REORDER_TIMEOUT / 3
+            })
+        }) && self.pending.values().filter(|entry| entry.complete.is_some()).count() >= OVERTAKEN
+    }
 
     pub fn take_stats(&mut self) -> ViewerStats {
         std::mem::take(&mut self.stats)
     }
 
     pub fn take_keyframe_request(&mut self, now: Instant) -> bool {
-        let gap = self.has_network_gap();
+        let gap = self.has_network_gap() || self.is_overtaken(now);
         let retry = if gap { Duration::from_millis(525) } else { KEYFRAME_REQUEST_INTERVAL };
         if !gap && (self.synced || self.stream.is_some())
             || self.last_request.is_some_and(|at| now.duration_since(at) < retry)
@@ -826,17 +1071,26 @@ impl ScreenViewer {
             return Vec::new();
         }
         // A later stream may still be in flight. Its header must not stall a completed IDR.
+        self.last_media = Some(now);
+        if let Some(last) = self.last {
+            // Pictures that never arrived at all leave no trace but the jump in the numbers.
+            let skipped = header.frame_id.wrapping_sub(last.frame_id).saturating_sub(1);
+            if skipped <= 1_000 {
+                self.stats.dropped_frames += u32::from(skipped).saturating_sub(self.discarded);
+            }
+        } else {
+            self.stats.dropped_frames += self.pending.values().filter(|d| !newer(&d.header, header)).count() as u32;
+        }
+        self.discarded = 0;
         self.stream = self.stream.filter(|(key, _)| newer(key, header))
             .map(|(key, _)| (key, now));
         self.gap = false;
         self.synced = true;
         self.last = Some(*header);
-        let queued = self.pending.len();
         self.pending.retain(|_, entry| {
             entry.since = now;
             newer(&entry.header, header)
         });
-        self.stats.dropped_frames += (queued - self.pending.len()) as u32;
         let mut frames = vec![AssembledFrame {
             frame_id: header.frame_id,
             is_keyframe: true,
@@ -855,6 +1109,7 @@ impl ScreenViewer {
         {
             return frames;
         }
+        self.last_media = Some(now);
         let id = header.frame_id;
         if (self.pending.len() >= MAX_PENDING_FRAMES && !self.pending.contains_key(&id))
             || self.pending.values().map(|d| d.bytes).sum::<usize>() + payload.len() > MAX_PENDING_BYTES
@@ -904,13 +1159,19 @@ impl ScreenViewer {
             let sent = u32::from(last_id.wrapping_sub(health.first_id));
             // Older senders restart their frame IDs; such a window says nothing.
             let missing = if sent <= 1_000 { sent.saturating_sub(health.released) } else { 0 };
-            self.congested = missing >= CONGESTED_MISSING && missing > health.released;
+            let poor = missing >= CONGESTED_MISSING && missing * 5 >= sent;
+            self.poor_windows = if poor { self.poor_windows + 1 } else { 0 };
+            // Mostly losses at once, or a steady loss that single repairs do not cure.
+            self.congested = (poor && missing > health.released) || self.poor_windows >= 3;
         }
         self.health = Some(HealthWindow { since: now, first_id: last_id, released: 0 });
     }
 
     pub fn tick(&mut self, now: Instant) {
         self.update_health(now);
+        if self.synced && self.last_media.is_some_and(|at| now.duration_since(at) >= SILENT_PATH) {
+            self.gap = true;
+        }
         if let Some((_, started)) = self.stream {
             let age = now.duration_since(started);
             if age >= KEYFRAME_STREAM_TIMEOUT {
@@ -938,7 +1199,9 @@ impl ScreenViewer {
         // A stalled key stream or a full reorder queue can happen before the
         // first IDR. Signal congestion even when there is no previous frame.
         self.gap = true;
-        self.stats.dropped_frames += self.pending.len() as u32 + u32::from(self.stream.is_some());
+        self.stats.dropped_frames += self.pending.len() as u32;
+        // The next key frame adds the ones of which nothing had arrived.
+        self.discarded += self.pending.len() as u32;
         self.synced = false;
         self.stream = None;
         self.pending.clear();
@@ -992,6 +1255,22 @@ pub struct ShareStats {
     pub bitrate_kbps: u32,
     /// Current capture rate, including temporary throttling and recovery.
     pub target_fps: u8,
+    /// Captured pictures replaced by a newer one before the encoder was free.
+    pub replaced_frames: u32,
+    /// Somebody watches. Without viewers no video is sent.
+    pub watched: bool,
+    pub picture: PictureState,
+}
+
+/// What the capture delivers, so a share that shows nothing useful does not look healthy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PictureState {
+    /// Nothing has been captured yet.
+    #[default]
+    Waiting,
+    /// Every picture has been black for a while.
+    Black,
+    Live,
 }
 
 /// Optional callbacks of a share; both run on the encoder thread and must return quickly.
@@ -1084,6 +1363,9 @@ struct StatsWindow {
     target_bitrate_kbps: u32,
     sent_bytes: usize,
     encode_total: Duration,
+    replaced: u32,
+    watched: bool,
+    picture: PictureState,
 }
 
 impl StatsWindow {
@@ -1129,6 +1411,9 @@ impl StatsWindow {
                 0
             },
             target_fps,
+            replaced_frames: self.replaced,
+            watched: self.watched,
+            picture: self.picture,
         };
         *self = Self::default();
         stats
@@ -1257,6 +1542,75 @@ fn next_encode_deadline(next: Instant, now: Instant, interval: Duration) -> Inst
     if now.saturating_duration_since(due) >= interval { now } else { due }
 }
 
+/// How many bytes may wait for the uplink with a picture of a share at `rate`: about 120 ms of it.
+/// Older video is of no use. Beyond its buffer Quinn makes room by discarding the oldest datagrams,
+/// which would include the voice of the person who shares.
+fn queue_limit(rate: u32) -> usize {
+    (rate as usize / 8 * 12 / 100).clamp(48 * 1024, crate::tofu::DATAGRAM_SEND_BUFFER - 32 * 1024)
+}
+/// How often the server is asked whether anybody watches: seldom while somebody does, because it
+/// then briefly keeps a place for the body of the key frame.
+const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const PROBE_INTERVAL_WATCHED: Duration = Duration::from_secs(6);
+/// Pictures must be black for this long before the sharer is told.
+const BLACK_FOR: Duration = Duration::from_secs(3);
+
+/// Whether a sparse grid of samples is black, ignoring alpha.
+fn is_black(frame: &RawFrame) -> bool {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    w > 0 && h > 0 && (0..16).all(|y| (0..24).all(|x| {
+        let offset = 4 * ((2 * y + 1) * h / 32 * w + (2 * x + 1) * w / 48);
+        frame.data.get(offset..offset + 3).is_some_and(|p| p.iter().all(|&c| c <= 3))
+    }))
+}
+
+/// Whether anybody receives the share, judged by what the server does with its key frames: it
+/// refuses one that nobody watches, and a viewer asks for one as soon as it subscribes.
+struct Audience {
+    watched: AtomicBool,
+    requests: AtomicU32,
+}
+
+impl Audience {
+    fn requested(&self) {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.watched.store(true, Ordering::SeqCst);
+    }
+
+    fn answered(&self, refused: bool, requests: u32) {
+        if !refused {
+            self.watched.store(true, Ordering::SeqCst);
+        } else if self.requests.load(Ordering::SeqCst) == requests {
+            self.watched.store(false, Ordering::SeqCst);
+            // A request may have slipped in between the two lines above.
+            if self.requests.load(Ordering::SeqCst) != requests { self.watched.store(true, Ordering::SeqCst); }
+        }
+    }
+}
+
+/// Reports the end of a share exactly once, also when its thread panics or never starts.
+struct EndGuard {
+    stop: Arc<AtomicBool>,
+    on_end: Option<Box<dyn FnOnce(String) + Send>>,
+}
+
+impl EndGuard {
+    fn end(&mut self, reason: String) {
+        // Not after `stop`: whoever called it knows.
+        if let Some(on_end) = self.on_end.take()
+            && !self.stop.swap(true, Ordering::SeqCst)
+        {
+            on_end(reason);
+        }
+    }
+}
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        self.end("internal error".into());
+    }
+}
+
 /// The newest captured frame, handed from the capture thread to the encoder thread.
 #[derive(Default)]
 struct FrameSlot {
@@ -1264,9 +1618,32 @@ struct FrameSlot {
     frame: Option<RawFrame>,
     /// Set by the capture thread when it gave up.
     failed: Option<String>,
+    /// Pictures the encoder never saw.
+    replaced: u32,
 }
 
 type SharedSlot = Arc<(Mutex<FrameSlot>, Condvar)>;
+
+/// Wakes the encoder thread with a reason when the capture thread ends in any way.
+struct CaptureGuard {
+    slot: SharedSlot,
+    reason: Option<String>,
+}
+
+impl CaptureGuard {
+    // Takes the whole guard, so a closure using it owns it until the thread ends.
+    fn finish(mut self, reason: String) {
+        self.reason = Some(reason);
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        let reason = self.reason.take().unwrap_or_else(|| "screen capture failed".into());
+        self.slot.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed = Some(reason);
+        self.slot.1.notify_all();
+    }
+}
 
 /// A running screen share: one thread captures, another encodes and sends.
 ///
@@ -1276,8 +1653,15 @@ pub struct ScreenSharer {
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     loss: Arc<AtomicBool>,
+    audience: Arc<Audience>,
+    slot: SharedSlot,
+    /// The encoder thread and the capture thread, in this order.
     threads: Vec<std::thread::JoinHandle<()>>,
 }
+
+/// How long [`ScreenSharer::stop`] waits for a source that does not return, such as a snapshot of
+/// a window whose program hangs. Its picture cannot reach anybody any more.
+const CAPTURE_STOP_WAIT: Duration = Duration::from_millis(500);
 
 impl ScreenSharer {
     /// Start sharing on `connection`. `on_end` runs (on the encoder thread) with the reason if
@@ -1319,8 +1703,10 @@ impl ScreenSharer {
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe = Arc::new(AtomicBool::new(true));
         let loss = Arc::new(AtomicBool::new(false));
+        let audience = Arc::new(Audience { watched: AtomicBool::new(true), requests: AtomicU32::new(0) });
         let slot: SharedSlot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
         let mut threads = Vec::new();
+        let mut ended = EndGuard { stop: stop.clone(), on_end: Some(Box::new(on_end)) };
         // Frames captured so far (counted by the capture thread, read by the encoder for stats).
         let captured = Arc::new(AtomicU32::new(0));
         let capture_rate = Arc::new(std::sync::atomic::AtomicU8::new(config.fps));
@@ -1328,8 +1714,9 @@ impl ScreenSharer {
 
         // Capture thread: as fast as the source delivers, keeping only the newest frame.
         let (capture_stop, capture_slot, capture_count) = (stop.clone(), slot.clone(), captured.clone());
-        threads.extend(
-            std::thread::Builder::new()
+        let capture_guard = CaptureGuard { slot: slot.clone(), reason: None };
+        // A thread that cannot start drops its closure, and with it the guard that ends the share.
+        let capture = std::thread::Builder::new()
                 .name("screen-capture".into())
                 .spawn(move || {
                     let mut active_rate = config.fps;
@@ -1352,7 +1739,7 @@ impl ScreenSharer {
                                 capture_count.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut guard) = capture_slot.0.lock() {
                                     guard.discontinuity |= source.take_discontinuity();
-                                    guard.frame = Some(frame);
+                                    guard.replaced += u32::from(guard.frame.replace(frame).is_some());
                                 }
                                 capture_slot.1.notify_one();
                             }
@@ -1366,20 +1753,18 @@ impl ScreenSharer {
                             }
                         }
                     };
-                    if let Ok(mut guard) = capture_slot.0.lock() {
-                        guard.failed = Some(reason);
-                    }
-                    capture_slot.1.notify_one();
+                    capture_guard.finish(reason);
                 })
-                .ok(),
-        );
+                .ok();
 
         // Encoder thread: paced to the frame rate.
         let (stop_flag, key_flag, loss_flag) = (stop.clone(), keyframe.clone(), loss.clone());
+        let (slot_in, viewers) = (slot.clone(), audience.clone());
         threads.extend(
             std::thread::Builder::new()
                 .name("screen-encode".into())
                 .spawn(move || {
+                    let slot = slot_in;
                     let mut packetizer = ScreenPacketizer::with_encoder_factory(
                         config,
                         channel_id,
@@ -1403,6 +1788,11 @@ impl ScreenSharer {
                     // Track encoding cost separately from the reported frame and bitrate statistics.
                     let mut load = EncodeLoad::default();
                     let (key_done, writes) = std::sync::mpsc::channel::<Result<usize, ()>>();
+                    // Deltas are useless to viewers from a discarded one to the next key frame.
+                    let mut broken = false;
+                    let mut last_probe = Instant::now();
+                    let mut had_viewers = false;
+                    let mut black_since: Option<Instant> = None;
                     let quality_cuts = tokio::sync::watch::Sender::new(0u32);
                     let mut fallback_since = Instant::now();
                     let reason = loop {
@@ -1420,6 +1810,13 @@ impl ScreenSharer {
                                     if stop_flag.load(Ordering::Relaxed) {
                                         return;
                                     }
+                                    // Say that nothing has been captured yet instead of staying silent.
+                                    if stats_since.elapsed() >= Duration::from_secs(2) {
+                                        let waited = std::mem::replace(&mut stats_since, Instant::now()).elapsed();
+                                        if let Some(on_stats) = &hooks.on_stats {
+                                            on_stats(StatsWindow::default().take(0, waited, target_fps));
+                                        }
+                                    }
                                     guard = match slot.1.wait_timeout(guard, Duration::from_millis(100)) {
                                         Ok((guard, _)) => guard,
                                         Err(_) => return,
@@ -1434,6 +1831,7 @@ impl ScreenSharer {
                                     Err(_) => return,
                                 };
                             }
+                            stats.replaced += std::mem::take(&mut guard.replaced);
                             match guard.frame.take() {
                                 Some(frame) => (Some(frame), std::mem::take(&mut guard.discontinuity)),
                                 None => match guard.failed.take() {
@@ -1443,7 +1841,11 @@ impl ScreenSharer {
                             }
                         };
                         for result in writes.try_iter() {
-                            if result.is_err() { key_flag.store(true, Ordering::Relaxed); }
+                            if result.is_err() {
+                                key_flag.store(true, Ordering::Relaxed);
+                                // Not delivered within its deadline: the uplink is behind.
+                                packetizer.report_loss(started.elapsed().as_millis() as u32);
+                            }
                             stats.record_key_result(result);
                         }
                         let key_requested = key_flag.swap(false, Ordering::Relaxed);
@@ -1454,6 +1856,7 @@ impl ScreenSharer {
                             load.fresh += 1;
                         }
                         if let Some(frame) = fresh {
+                            if is_black(&frame) { black_since.get_or_insert_with(Instant::now); } else { black_since = None; }
                             last_frame = Some(frame);
                         }
                         let to_send = if send { last_frame.as_ref() } else { None };
@@ -1468,6 +1871,9 @@ impl ScreenSharer {
                                 break "the connection does not support datagrams".to_string();
                             };
                             let timestamp = started.elapsed().as_millis() as u32;
+                            let has_viewers = viewers.watched.load(Ordering::SeqCst);
+                            if has_viewers && !had_viewers { packetizer.audience_joined(timestamp); }
+                            had_viewers = has_viewers;
                             if loss_flag.swap(false, Ordering::Relaxed) {
                                 let before = packetizer.bitrate_bps();
                                 packetizer.report_viewer_loss(timestamp);
@@ -1484,16 +1890,13 @@ impl ScreenSharer {
                                 load = EncodeLoad::default();
                                 fallback_since = Instant::now();
                             }
-                            let starting_encoder = packetizer.encoder.is_none() || packetizer.dimensions() != Some(
-                                encoded_size_within(frame.width, frame.height, packetizer.size_limit.0, packetizer.size_limit.1)
-                            );
                             let encode_start = Instant::now();
                             let outcome = packetizer.push_frame(frame, timestamp, max_datagram);
                             let encode_time = encode_start.elapsed();
                             capture_clock.finish(changed, Instant::now());
                             // A cold GPU worker can take hundreds of milliseconds. Its
                             // first IDR is not representative of steady encoding cost.
-                            if !(starting_encoder || restart) || !matches!(outcome, Ok(OutgoingVideo::KeyFrame { .. })) {
+                            if !(packetizer.started_encoder || restart) || !matches!(outcome, Ok(OutgoingVideo::KeyFrame { .. })) {
                                 load.total += encode_time;
                             }
                             load.attempts += 1;
@@ -1502,21 +1905,44 @@ impl ScreenSharer {
                                 stats.record_encoded(encode_time);
                             }
                             match outcome {
+                                // Nobody watches. The next viewer asks for a key frame of its own.
+                                Ok(OutgoingVideo::KeyFrame { .. } | OutgoingVideo::Delta(_)) if !has_viewers => {
+                                    last_sent = Instant::now();
+                                }
                                 Ok(OutgoingVideo::KeyFrame { header, data }) => {
                                     let done = key_done.clone();
+                                    broken = false;
                                     last_sent = Instant::now();
+                                    let (audience, requests) = (viewers.clone(), viewers.requests.load(Ordering::SeqCst));
                                     let connection = connection.clone();
                                     let obsolete = quality_cuts.subscribe();
                                     runtime.spawn(async move {
                                         let len = data.len();
                                         let sent = crate::session::send_live_keyframe(&connection, &header, data, obsolete).await;
+                                        if matches!(sent, LiveKeyframe::Done | LiveKeyframe::Refused) {
+                                            audience.answered(sent == LiveKeyframe::Refused, requests);
+                                        }
                                         let _ = match sent {
                                             LiveKeyframe::Done => done.send(Ok(len)),
+                                            // Nobody needs it: neither traffic nor a loss.
+                                            LiveKeyframe::Refused => Ok(()),
                                             LiveKeyframe::Lost => done.send(Err(())),
                                             // Its replacement is already on the way; do not ask for another.
                                             LiveKeyframe::Superseded => Ok(()),
                                         };
                                     });
+                                }
+                                Ok(OutgoingVideo::Delta(_)) if broken => stats.dropped += 1,
+                                Ok(OutgoingVideo::Delta(datagrams)) if crate::tofu::DATAGRAM_SEND_BUFFER
+                                    .saturating_sub(connection.datagram_send_buffer_space())
+                                    + datagrams.iter().map(Bytes::len).sum::<usize>()
+                                    > queue_limit(packetizer.bitrate_bps().unwrap_or_default()) =>
+                                {
+                                    // Better no picture than one that pushes out queued voice.
+                                    stats.dropped += 1;
+                                    broken = true;
+                                    if let Some(encoder) = packetizer.encoder.as_mut() { encoder.request_refresh(); }
+                                    packetizer.report_loss(timestamp);
                                 }
                                 Ok(OutgoingVideo::Delta(datagrams)) => {
                                     last_sent = Instant::now();
@@ -1551,6 +1977,20 @@ impl ScreenSharer {
                         if connection.close_reason().is_some() {
                             break "connection closed".to_string();
                         }
+                        let watched = viewers.watched.load(Ordering::SeqCst);
+                        let confirmed = watched && viewers.requests.load(Ordering::SeqCst) > 0;
+                        if last_probe.elapsed() >= if confirmed { PROBE_INTERVAL_WATCHED } else { PROBE_INTERVAL } {
+                            last_probe = Instant::now();
+                            let (audience, connection) = (viewers.clone(), connection.clone());
+                            let requests = audience.requests.load(Ordering::SeqCst);
+                            let mut header = MediaHeader::new_video_key(channel_id, sender_peer_id, 0, 0, 0, false);
+                            header.set_screen_epoch(hooks.epoch);
+                            runtime.spawn(async move {
+                                if let Some(watched) = crate::session::probe_audience(&connection, &header).await {
+                                    audience.answered(!watched, requests);
+                                }
+                            });
+                        }
 
                         // Separate rate-control skips from sustained CPU overload.
                         let fallback_elapsed = fallback_since.elapsed();
@@ -1563,10 +2003,11 @@ impl ScreenSharer {
                             {
                                 packetizer.lower_resolution(limit, started.elapsed().as_millis() as u32);
                             } else if pace != target_fps {
-                                // Only change the admission clock. Restarting the codec
-                                // here stalls FFmpeg and invalidates the viewer's references.
+                                // Change the admission clock now. The encoder follows without a
+                                // restart, which would stall FFmpeg and the viewer.
                                 target_fps = pace;
                                 interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
+                                packetizer.set_pace(target_fps);
                                 capture_rate.store(target_fps, Ordering::Relaxed);
                                 tracing::info!(target_fps, "Updated screen capture pacing");
                                 if let Some(on_fallback) = &hooks.on_fps_fallback {
@@ -1600,6 +2041,10 @@ impl ScreenSharer {
                             let captured_now = captured.swap(0, Ordering::Relaxed);
                             stats.dimensions = packetizer.dimensions().unwrap_or_default();
                             stats.target_bitrate_kbps = packetizer.bitrate_bps().unwrap_or_default() / 1000;
+                            stats.watched = viewers.watched.load(Ordering::SeqCst);
+                            stats.picture = if black_since.is_some_and(|at| at.elapsed() >= BLACK_FOR) {
+                                PictureState::Black
+                            } else { PictureState::Live };
                             let snapshot = stats.take(captured_now, stats_elapsed, target_fps);
                             if let Some(on_stats) = &hooks.on_stats {
                                 on_stats(snapshot);
@@ -1620,21 +2065,20 @@ impl ScreenSharer {
                         next = next_encode_deadline(next, now, interval);
                         std::thread::sleep(next.saturating_duration_since(now));
                     };
-                    // Tell the capture thread to stop too, then report.
-                    let ended_by_stop = stop_flag.swap(true, Ordering::Relaxed);
-                    if !ended_by_stop {
-                        on_end(reason);
-                    }
+                    // Tells the capture thread to stop too.
+                    ended.end(reason);
                 })
                 .ok(),
         );
+        threads.extend(capture);
 
-        Self { stop, keyframe, loss, threads }
+        Self { stop, keyframe, loss, audience, slot, threads }
     }
 
     /// A viewer lost part of the stream and needs a key frame. Repeated requests also lower
     /// the bitrate.
     pub fn request_keyframe(&self) {
+        self.audience.requested();
         self.keyframe.store(true, Ordering::Relaxed);
     }
 
@@ -1648,11 +2092,28 @@ impl ScreenSharer {
         !self.stop.load(Ordering::Relaxed) && self.threads.iter().all(|t| !t.is_finished())
     }
 
-    /// Stop sharing and wait for both threads.
+    /// Stop sending at once, without waiting for the threads. [`stop`](Self::stop) still has to follow.
+    pub fn halt(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.slot.1.notify_all();
+    }
+
+    /// Stop sharing. Nothing is sent once this returns. A source that is stuck in the system is
+    /// left behind after a moment; its thread ends when the call returns.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        self.halt();
+        let mut threads = self.threads.drain(..);
+        if let Some(encoder) = threads.next() { let _ = encoder.join(); }
+        for capture in threads {
+            let deadline = Instant::now() + CAPTURE_STOP_WAIT;
+            while !capture.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if capture.is_finished() {
+                let _ = capture.join();
+            } else {
+                tracing::warn!("The capture source does not respond; leaving it behind");
+            }
         }
     }
 }
@@ -1722,6 +2183,17 @@ impl ScreenAudioForwarder {
         epoch: u8,
         make_source: impl FnOnce() -> Result<Box<dyn AudioPacketSource>, String> + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_with_end(connection, epoch, make_source, || {})
+    }
+
+    /// [`start_with_epoch`](Self::start_with_epoch); `on_lost` runs when the source ends by itself
+    /// later on (the device is gone), but not after [`stop`](Self::stop).
+    pub fn start_with_end(
+        connection: quinn::Connection,
+        epoch: u8,
+        make_source: impl FnOnce() -> Result<Box<dyn AudioPacketSource>, String> + Send + 'static,
+        on_lost: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -1746,7 +2218,10 @@ impl ScreenAudioForwarder {
                             let _ = connection.send_datagram(packet.encode());
                         }
                         AudioPoll::Idle => {}
-                        AudioPoll::Closed => return,
+                        AudioPoll::Closed => {
+                            if !stop_flag.load(Ordering::SeqCst) { on_lost(); }
+                            return;
+                        }
                     }
                     if connection.close_reason().is_some() {
                         return;
@@ -1764,8 +2239,13 @@ impl ScreenAudioForwarder {
         }
     }
 
+    /// Send nothing more, without waiting for the thread.
+    pub fn halt(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.halt();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -1962,26 +2442,223 @@ mod tests {
         let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }, 1, 2);
         for t in [1_000, 4_000, 7_000] { p.report_viewer_loss(t); }
         assert_eq!(p.bitrate_bps(), Some(8_000_000));
+        p.report_viewer_loss(9_800);
+        p.report_viewer_loss(9_820);
         p.report_viewer_loss(10_400);
-        p.report_viewer_loss(10_420);
-        assert_eq!(p.bitrate_bps(), Some(8_000_000), "concurrent viewers are one loss event");
+        assert_eq!(p.bitrate_bps(), Some(8_000_000), "one loss at each of two viewers is no stall");
         p.report_viewer_loss(11_450);
         assert_eq!(p.bitrate_bps(), Some(6_000_000));
         assert_eq!(p.size_limit, (1920, 1080));
         p.report_viewer_loss(12_450);
         assert_eq!(p.bitrate_bps(), Some(6_000_000), "allow the old queue time to drain");
         p.report_viewer_loss(13_450);
-        p.report_viewer_loss(14_450);
         assert_eq!(p.bitrate_bps(), Some(3_000_000));
         assert_eq!(p.size_limit, (1280, 720));
-        for i in 1..=5 { p.maybe_recover(14_450 + i * 12_000); }
+        for at in [26_450, 32_450, 38_450, 44_450] { p.maybe_recover(at); }
         assert_eq!(p.bitrate_bps(), Some(8_000_000));
         assert_eq!(p.size_limit, (1920, 1080));
+    }
+
+    /// Encoder that records its configuration; a second one can be refused, as some drivers do.
+    struct Fake {
+        config: VideoEncoderConfig,
+        built: Arc<Mutex<Vec<VideoEncoderConfig>>>,
+        prepared: Option<Arc<Mutex<Vec<VideoEncoderConfig>>>>,
+        key: bool,
+    }
+
+    impl FrameEncoder for Fake {
+        fn encode_bgra(&mut self, _bgra: &[u8]) -> Result<EncodeOutcome, H264EncoderError> {
+            Ok(EncodeOutcome::Frame(EncodedFrame {
+                is_keyframe: std::mem::take(&mut self.key), data: Bytes::from_static(&[1; 64]), frame_id: 0,
+            }))
+        }
+        fn prepare_upgrade(&self, config: VideoEncoderConfig) -> Option<std::sync::mpsc::Receiver<Box<dyn FrameEncoder>>> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Some(prepared) = &self.prepared {
+                prepared.lock().unwrap().push(config);
+                let next = Fake { config, built: self.built.clone(), prepared: self.prepared.clone(), key: true };
+                tx.send(Box::new(next) as Box<dyn FrameEncoder>).unwrap();
+            }
+            Some(rx)
+        }
+        fn force_keyframe(&mut self) { self.key = true; }
+        fn width(&self) -> u32 { self.config.width }
+        fn height(&self) -> u32 { self.config.height }
+    }
+
+    type Configs = Arc<Mutex<Vec<VideoEncoderConfig>>>;
+
+    /// A packetizer with [`Fake`] encoders, the ones it started and the ones it prepared aside.
+    fn fake(config: ShareConfig, second_session: bool) -> (ScreenPacketizer, Configs, Configs) {
+        let (built, prepared) = (Configs::default(), Configs::default());
+        let (list, aside) = (built.clone(), prepared.clone());
+        let p = ScreenPacketizer::with_encoder_factory(config, 1, 2, Box::new(move |config| {
+            list.lock().unwrap().push(config);
+            Ok(Box::new(Fake { config, built: list.clone(), prepared: second_session.then(|| aside.clone()), key: true }))
+        }));
+        (p, built, prepared)
+    }
+
+    fn blank(width: u32, height: u32) -> RawFrame {
+        RawFrame::new(width, height, PixelFormat::Bgra, Bytes::from(vec![0; (width * height * 4) as usize]))
+    }
+
+    const AUTO_60: ShareConfig = ShareConfig { fps: 60, bitrate_bps: None };
+
+    #[test]
+    fn an_automatic_bitrate_follows_the_size_of_the_source() {
+        let (mut p, _, prepared) = fake(AUTO_60, true);
+        let (small, large) = (blank(640, 360), blank(1920, 1080));
+        p.push_frame(&small, 0, 1200).unwrap();
+        assert_eq!(p.bitrate_bps(), Some(1_000_000));
+        for t in [100, 200, 300, 400, 500] { p.push_frame(&large, t, 1200).unwrap(); }
+        assert_eq!((p.bitrate_bps(), p.dimensions()), (Some(6_000_000), Some((1920, 1080))));
+        assert!(prepared.lock().unwrap().last().unwrap().bitrate_bps > 5_000_000);
+        for t in [600, 700, 800, 900, 1000] { p.push_frame(&small, t, 1200).unwrap(); }
+        assert_eq!((p.bitrate_bps(), p.dimensions()), (Some(1_000_000), Some((640, 360))));
+        // A reduction in force stays in proportion.
+        for t in [1_100, 1_200, 1_300, 1_400, 1_500] { p.push_frame(&large, t, 1200).unwrap(); }
+        stall(&mut p, 3_000);
+        assert_eq!(p.bitrate_bps(), Some(4_500_000));
+        for t in [5_000, 5_100, 5_200, 5_300, 5_400] { p.push_frame(&small, t, 1200).unwrap(); }
+        assert_eq!(p.bitrate_bps(), Some(750_000));
+        // A chosen bitrate is a promise and does not follow anything.
+        let (mut fixed, ..) = fake(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }, true);
+        fixed.push_frame(&small, 0, 1200).unwrap();
+        for t in [100, 200, 300, 400] { fixed.push_frame(&large, t, 1200).unwrap(); }
+        assert_eq!(fixed.bitrate_bps(), Some(8_000_000));
+    }
+
+    #[test]
+    fn dragging_a_window_border_starts_few_encoders() {
+        let (mut p, built, prepared) = fake(AUTO_60, true);
+        for i in 0..600u32 {
+            // Ten seconds; every picture has another size.
+            let out = p.push_frame(&blank(640 + 2 * (i % 200), 400), i * 16, 1200).unwrap();
+            assert!(!matches!(out, OutgoingVideo::Dropped | OutgoingVideo::Skipped));
+        }
+        assert_eq!(built.lock().unwrap().len(), 1);
+        assert!(prepared.lock().unwrap().len() <= 6, "{}", prepared.lock().unwrap().len());
+        for i in 600..640u32 { p.push_frame(&blank(800, 450), i * 16, 1200).unwrap(); }
+        assert_eq!(p.dimensions(), Some((800, 450)), "the final size counts");
+    }
+
+    #[test]
+    fn a_lower_pace_gives_each_picture_its_share_of_the_bitrate() {
+        let (mut p, built, prepared) = fake(ShareConfig { fps: 60, bitrate_bps: Some(6_000_000) }, true);
+        let frame = blank(1920, 1080);
+        p.push_frame(&frame, 0, 1200).unwrap();
+        for pace in [30, 60] {
+            p.set_pace(pace);
+            p.push_frame(&frame, 33, 1200).unwrap();
+            assert_eq!(prepared.lock().unwrap().last().unwrap().fps, pace);
+            assert_eq!(p.dimensions(), Some((1920, 1080)));
+        }
+        assert_eq!(built.lock().unwrap().len(), 1, "no restart");
+    }
+
+    #[test]
+    fn a_refused_second_session_does_not_block_recovery_forever() {
+        let (mut p, built, _) = fake(ShareConfig { fps: 60, bitrate_bps: Some(6_000_000) }, false);
+        let frame = blank(1920, 1080);
+        p.push_frame(&frame, 0, 1200).unwrap();
+        stall(&mut p, 1_000);
+        assert_eq!(p.bitrate_bps(), Some(4_500_000));
+        let mut returned = None;
+        for t in (3_000..120_000).step_by(100) {
+            p.push_frame(&frame, t, 1200).unwrap();
+            if p.bitrate_bps() == Some(6_000_000) { returned.get_or_insert(t); }
+        }
+        assert!(returned.is_some_and(|t| t < 80_000), "{returned:?} {:?}", built.lock().unwrap());
+    }
+
+    #[test]
+    fn full_hd_returns_soon_after_a_passing_bottleneck() {
+        let (mut p, ..) = fake(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }, true);
+        for at in [1_000, 4_000, 7_000] { stall(&mut p, at); }
+        assert_eq!((p.bitrate_bps(), p.size_limit), (Some(1_000_000), (1280, 720)));
+        let mut full_hd = None;
+        for t in (8_200..200_000).step_by(100) {
+            p.maybe_recover(t);
+            if p.size_limit == (1920, 1080) { full_hd.get_or_insert(t - 8_200); }
+        }
+        assert!(full_hd.is_some_and(|ms| ms <= 40_000), "{full_hd:?}");
+        assert_eq!(p.bitrate_bps(), Some(8_000_000));
+    }
+
+    #[test]
+    fn the_wire_rate_fits_the_target_and_the_relay_limit() {
+        for target in [500_000, 2_000_000, 4_000_000, 6_000_000, 8_000_000, 12_000_000u32] {
+            let encoder = encoder_bitrate(target, 60, true);
+            assert!(encoder < target && encoder >= target / 20 * 17, "{target}: {encoder}");
+        }
+        // The relay admits 1.5 MB of datagrams a second, voice and screen sound included.
+        let mut p = ScreenPacketizer::with_encoder_factory(
+            ShareConfig { fps: 60, bitrate_bps: Some(12_000_000) }, 1, 2,
+            Box::new(|config| Ok(Box::new(Steady { config, first: true }))),
+        );
+        let frame = blank(16, 16);
+        let sent: usize = (0..60).map(|i| match p.push_frame(&frame, i * 16, 1200).unwrap() {
+            OutgoingVideo::Delta(datagrams) => datagrams.iter().map(Bytes::len).sum(),
+            _ => 0,
+        }).sum();
+        assert!(sent < 1_500_000 && sent > 1_350_000, "{sent}");
+    }
+
+    /// Spends exactly its bitrate.
+    struct Steady { config: VideoEncoderConfig, first: bool }
+    impl FrameEncoder for Steady {
+        fn encode_bgra(&mut self, _bgra: &[u8]) -> Result<EncodeOutcome, H264EncoderError> {
+            let len = self.config.bitrate_bps as usize / 8 / usize::from(self.config.fps);
+            Ok(EncodeOutcome::Frame(EncodedFrame {
+                is_keyframe: std::mem::take(&mut self.first), data: Bytes::from(vec![1; len]), frame_id: 0,
+            }))
+        }
+        fn force_keyframe(&mut self) {}
+        fn width(&self) -> u32 { self.config.width }
+        fn height(&self) -> u32 { self.config.height }
+    }
+
+    #[test]
+    fn a_refused_key_frame_means_no_audience_unless_someone_has_asked_since() {
+        let audience = Audience { watched: AtomicBool::new(true), requests: AtomicU32::new(0) };
+        let watched = || audience.watched.load(Ordering::SeqCst);
+        audience.answered(true, 0);
+        assert!(!watched());
+        audience.requested();
+        assert!(watched());
+        audience.answered(true, 0);
+        assert!(watched(), "sent before the request");
+        audience.answered(true, 1);
+        assert!(!watched());
+        audience.answered(false, 1);
+        assert!(watched());
+    }
+
+    #[test]
+    fn a_share_ends_once_however_its_thread_goes() {
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let guard = |stopped| {
+            let ends = ends.clone();
+            EndGuard {
+                stop: Arc::new(AtomicBool::new(stopped)),
+                on_end: Some(Box::new(move |reason| ends.lock().unwrap().push(reason))),
+            }
+        };
+        let mut normal = guard(false);
+        normal.end("closed".into());
+        drop(normal);
+        drop(guard(true));
+        let panicking = guard(false);
+        let _ = std::thread::spawn(move || { let _guard = panicking; panic!("test panic") }).join();
+        assert_eq!(*ends.lock().unwrap(), ["closed", "internal error"]);
     }
 
     fn stall(p: &mut ScreenPacketizer, at: u32) {
         p.report_viewer_loss(at);
         p.report_viewer_loss(at + 600);
+        p.report_viewer_loss(at + 1_200);
     }
 
     #[test]
@@ -1994,6 +2671,19 @@ mod tests {
         }
         assert_eq!(rates, [6_000_000, 3_000_000, 1_000_000, 500_000, 500_000]);
         assert_eq!(p.size_limit, (960, 540));
+    }
+
+    #[test]
+    fn a_first_viewer_that_cannot_start_does_not_wait_for_small_steps() {
+        let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(8_000_000) }, 1, 2);
+        p.audience_joined(60_000);
+        let mut cuts = Vec::new();
+        for i in 1..=8 {
+            let before = p.bitrate_bps();
+            p.report_viewer_loss(60_000 + i * 540);
+            if p.bitrate_bps() != before { cuts.push((i * 540, p.bitrate_bps().unwrap())); }
+        }
+        assert_eq!(cuts, [(1_080, 3_000_000), (3_240, 1_000_000)]);
     }
 
     #[test]
@@ -2034,7 +2724,7 @@ mod tests {
         stall(&mut p, 1_000);
         stall(&mut p, 12_000);
         assert_eq!(p.bitrate_bps(), Some(1_500_000));
-        p.maybe_recover(25_000);
+        p.maybe_recover(25_300);
         assert_eq!(p.bitrate_bps(), Some(1_875_000));
         stall(&mut p, 27_000);
         assert_eq!(p.bitrate_bps(), Some(1_500_000));
@@ -2057,8 +2747,7 @@ mod tests {
     #[test]
     fn pending_or_failed_upgrade_keeps_the_live_encoder() {
         let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(2_000_000) }, 1, 2);
-        p.report_viewer_loss(500);
-        p.report_viewer_loss(1100);
+        stall(&mut p, 500);
         let frame = filled(16, 16, PixelFormat::Bgra, [10, 20, 30, 255]);
         p.push_frame(&frame, 2_000, 1200).unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FrameEncoder>>();
@@ -2077,8 +2766,7 @@ mod tests {
     #[test]
     fn a_failed_quality_increase_keeps_the_last_playable_rate() {
         let mut p = ScreenPacketizer::new(ShareConfig { fps: 60, bitrate_bps: Some(2_000_000) }, 1, 2);
-        p.report_viewer_loss(500);
-        p.report_viewer_loss(1100);
+        stall(&mut p, 500);
         p.maybe_recover(32_000);
         assert_eq!(p.bitrate_bps(), Some(1_250_000));
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FrameEncoder>>();

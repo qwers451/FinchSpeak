@@ -32,8 +32,7 @@ pub fn packed_to_i420(packed: &[u8], width: usize, height: usize, order: PixelOr
 
     // Bands are whole pairs of rows, so every chroma sample has all four of its pixels in one band.
     let pairs = height / 2;
-    let threads = (y_len / MIN_PIXELS_PER_THREAD).clamp(1, MAX_THREADS).min(pairs.max(1));
-    let pairs_per_band = pairs.div_ceil(threads);
+    let pairs_per_band = pairs.div_ceil(bands(y_len, pairs));
 
     thread::scope(|scope| {
         let (mut y_rest, mut u_rest, mut v_rest) = (y_plane, u_plane, v_plane);
@@ -49,6 +48,55 @@ pub fn packed_to_i420(packed: &[u8], width: usize, height: usize, order: PixelOr
             first_pair += band_pairs;
         }
     });
+}
+
+/// Convert a `width`x`height` BGRA frame into NV12 (`Y`, then interleaved `UV`), the native input
+/// of the hardware encoders. Same matrix and rounding as [`packed_to_i420`].
+pub fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let y_len = width * height;
+    let mut out = vec![0; y_len + y_len / 2];
+    if width == 0 || height == 0 || bgra.len() < y_len * 4 {
+        return out;
+    }
+    let (y_plane, uv_plane) = out.split_at_mut(y_len);
+    let pairs = height / 2;
+    let pairs_per_band = pairs.div_ceil(bands(y_len, pairs));
+    thread::scope(|scope| {
+        let rows = y_plane.chunks_mut(pairs_per_band * 2 * width)
+            .zip(uv_plane.chunks_mut(pairs_per_band * width))
+            .zip(bgra.chunks(pairs_per_band * 2 * width * 4));
+        let mut own = None;
+        for ((y, uv), src) in rows {
+            // The calling thread takes one band itself.
+            if own.is_none() { own = Some((src, y, uv)); continue; }
+            scope.spawn(move || convert_band_nv12(src, width, y, uv));
+        }
+        if let Some((src, y, uv)) = own { convert_band_nv12(src, width, y, uv); }
+    });
+    out
+}
+
+fn bands(pixels: usize, rows: usize) -> usize {
+    (pixels / MIN_PIXELS_PER_THREAD).clamp(1, MAX_THREADS).min(rows.max(1))
+}
+
+fn convert_band_nv12(src: &[u8], width: usize, y: &mut [u8], uv: &mut [u8]) {
+    let row_bytes = width * 4;
+    let luma = |px: &[u8; 4]| (((66 * i32::from(px[2]) + 129 * i32::from(px[1]) + 25 * i32::from(px[0]) + 128) >> 8) + 16) as u8;
+    for (pair, uv_row) in uv.chunks_exact_mut(width).enumerate() {
+        let top = src[pair * 2 * row_bytes..][..row_bytes].as_chunks::<4>().0;
+        let bottom = src[(pair * 2 + 1) * row_bytes..][..row_bytes].as_chunks::<4>().0;
+        let (y_top, y_bottom) = y[pair * 2 * width..(pair * 2 + 2) * width].split_at_mut(width);
+        for (out, px) in y_top.iter_mut().zip(top) { *out = luma(px); }
+        for (out, px) in y_bottom.iter_mut().zip(bottom) { *out = luma(px); }
+        let blocks = top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0);
+        for (out, (a, c)) in uv_row.as_chunks_mut::<2>().0.iter_mut().zip(blocks) {
+            let mean = |i: usize| (i32::from(a[0][i]) + i32::from(a[1][i]) + i32::from(c[0][i]) + i32::from(c[1][i]) + 2) >> 2;
+            let (b, g, r) = (mean(0), mean(1), mean(2));
+            out[0] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+            out[1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+        }
+    }
 }
 
 fn convert_band(src: &[u8], width: usize, order: PixelOrder, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
@@ -128,6 +176,21 @@ mod tests {
         packed_to_i420(&rgba, w, h, PixelOrder::Rgba, &mut a);
         packed_to_i420(&bgra, w, h, PixelOrder::Bgra, &mut b);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn nv12_holds_the_same_picture_as_i420() {
+        for (w, h) in [(4, 4), (322, 182), (1920, 1080)] {
+            let bgra = picture(w, h);
+            let mut i420 = Vec::new();
+            packed_to_i420(&bgra, w, h, PixelOrder::Bgra, &mut i420);
+            let nv12 = bgra_to_nv12(&bgra, w, h);
+            let (y, uv) = (w * h, w * h / 4);
+            assert!(nv12[..y] == i420[..y], "luma {w}x{h}");
+            for i in 0..uv {
+                assert_eq!((nv12[y + 2 * i], nv12[y + 2 * i + 1]), (i420[y + i], i420[y + uv + i]), "{w}x{h} chroma {i}");
+            }
+        }
     }
 
     #[test]
