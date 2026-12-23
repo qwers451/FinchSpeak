@@ -1,4 +1,5 @@
-//! Desktop Duplication for unrotated monitors. Reopen after any capture error.
+//! Desktop Duplication, including rotated monitors. Reopen after any capture error.
+use crate::readback::Readback;
 use crate::{PixelFormat, RawFrame};
 use windows::Win32::Foundation::{E_FAIL, HMODULE};
 use windows::Win32::Graphics::{
@@ -12,10 +13,54 @@ use windows::core::{Error, Interface, Result as WinResult};
 pub struct DesktopDuplication {
     output: IDXGIOutputDuplication,
     context: ID3D11DeviceContext,
-    staging: ID3D11Texture2D,
-    width: u32,
-    height: u32,
+    readback: Readback,
+    turn: Turn,
     pointer: Pointer,
+}
+
+/// How the desktop is turned against the panel, clockwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    None,
+    Quarter,
+    Half,
+    ThreeQuarters,
+}
+
+impl Turn {
+    fn new(rotation: DXGI_MODE_ROTATION) -> Self {
+        match rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => Self::Quarter,
+            DXGI_MODE_ROTATION_ROTATE180 => Self::Half,
+            DXGI_MODE_ROTATION_ROTATE270 => Self::ThreeQuarters,
+            _ => Self::None,
+        }
+    }
+
+    fn swaps_sides(self) -> bool {
+        matches!(self, Self::Quarter | Self::ThreeQuarters)
+    }
+}
+
+/// Turn the panel's picture into the desktop as people see it. Returns the new size as well.
+fn turned(pixels: Vec<u8>, width: usize, height: usize, turn: Turn) -> (Vec<u8>, usize, usize) {
+    if turn == Turn::None { return (pixels, width, height); }
+    let source = pixels.as_chunks::<4>().0;
+    let (w, h) = if turn.swaps_sides() { (height, width) } else { (width, height) };
+    let mut out = vec![0; pixels.len()];
+    for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            // Where this desktop pixel lies in the panel's picture.
+            let (sx, sy) = match turn {
+                Turn::Quarter => (y, height - 1 - x),
+                Turn::Half => (width - 1 - x, height - 1 - y),
+                Turn::ThreeQuarters => (width - 1 - y, x),
+                Turn::None => (x, y),
+            };
+            *pixel = source[sy * width + sx];
+        }
+    }
+    (out, w, h)
 }
 
 fn find_output(id: u32) -> WinResult<(IDXGIAdapter1, IDXGIOutput1)> {
@@ -67,45 +112,17 @@ impl DesktopDuplication {
             let rotation = output.GetDesc()?.Rotation;
             let output = output.DuplicateOutput(&device)?;
             let desc = output.GetDesc();
-            let mode = desc.ModeDesc;
             let effective_rotation = if desc.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED {
                 rotation
             } else {
                 desc.Rotation
             };
-            if effective_rotation != DXGI_MODE_ROTATION_IDENTITY {
-                return Err(Error::new(
-                    DXGI_ERROR_UNSUPPORTED,
-                    "Unsupported desktop rotation",
-                ));
-            }
-            // DuplicateOutput supplies BGRA textures even if the desktop mode
-            // reports another format (e.g. RGBA). Verify before CopyResource.
-            let mut staging = None;
-            device.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: mode.Width,
-                    Height: mode.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_STAGING,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut staging),
-            )?;
+            let turn = Turn::new(effective_rotation);
             Ok(Self {
                 output,
                 context,
-                staging: staging.ok_or_else(|| Error::from_hresult(E_FAIL))?,
-                width: mode.Width,
-                height: mode.Height,
+                readback: Readback::default(),
+                turn,
                 pointer: Pointer::default(),
             })
         }
@@ -133,40 +150,18 @@ impl DesktopDuplication {
             let texture: ID3D11Texture2D = resource
                 .ok_or_else(|| Error::from_hresult(E_FAIL))?
                 .cast()?;
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            texture.GetDesc(&mut desc);
-            if desc.Width != self.width
-                || desc.Height != self.height
-                || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
-            {
-                return Err(Error::new(
-                    DXGI_ERROR_UNSUPPORTED,
-                    format!(
-                        "Unexpected DXGI texture {}x{} {:?}",
-                        desc.Width, desc.Height, desc.Format
-                    ),
-                ));
-            }
-            self.context.CopyResource(&self.staging, &texture);
+            let copied = self.readback.copy(&self.context, &texture)?;
             frame.0.take();
             self.output.ReleaseFrame()?;
-
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let guard = Mapped(&self.context, &self.staging);
-            let mut data = read_bgra(
-                mapped.pData.cast(),
-                mapped.RowPitch as usize,
-                self.width,
-                self.height,
-            )?;
-            drop(guard);
-            self.pointer
-                .draw(&mut data, self.width as usize, self.height as usize);
+            // The texture is never turned, whatever the desktop looks like.
+            let (width, height) = (copied.width as usize, copied.height as usize);
+            let data = copied.read()?;
+            // The pointer is reported in desktop coordinates, so turn the picture first.
+            let (mut data, width, height) = turned(data, width, height, self.turn);
+            self.pointer.draw(&mut data, width, height);
             Ok(Some(RawFrame::new(
-                self.width,
-                self.height,
+                width as u32,
+                height as u32,
                 PixelFormat::Bgra,
                 data.into(),
             )))
@@ -185,36 +180,6 @@ impl Drop for Acquired<'_> {
         }
     }
 }
-struct Mapped<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
-impl Drop for Mapped<'_> {
-    fn drop(&mut self) {
-        unsafe { self.0.Unmap(self.1, 0) }
-    }
-}
-
-/// Safety: src must reference a live mapped BGRA texture of the given dimensions.
-unsafe fn read_bgra(src: *const u8, pitch: usize, width: u32, height: u32) -> WinResult<Vec<u8>> {
-    let row = width as usize * 4;
-    let height = height as usize;
-    if src.is_null()
-        || pitch < row
-        || row == 0
-        || height == 0
-        || pitch > isize::MAX as usize / height
-    {
-        return Err(Error::new(E_FAIL, "Invalid DXGI readback layout"));
-    }
-    if row == pitch {
-        return Ok(unsafe { std::slice::from_raw_parts(src, row * height) }.to_vec());
-    }
-    let mut pixels = Vec::with_capacity(row * height);
-    for y in 0..height {
-        // Padding can be uninitialized, so only expose each row's pixel bytes.
-        pixels.extend_from_slice(unsafe { std::slice::from_raw_parts(src.add(y * pitch), row) });
-    }
-    Ok(pixels)
-}
-
 // Drivers may embed the cursor or report its position and shape independently.
 #[derive(Default)]
 struct Pointer {
@@ -314,12 +279,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn padded_bgra_skips_padding_without_changing_channels() {
-        let data = [1u8, 2, 3, 4, 99, 99, 99, 99, 5, 6, 7, 8];
-        let frame = unsafe { read_bgra(data.as_ptr(), 8, 1, 2) }.unwrap();
-
-        assert_eq!(&frame[..], &[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert!(unsafe { read_bgra(data.as_ptr(), 3, 1, 2) }.is_err());
+    fn a_turned_panel_gives_an_upright_desktop() {
+        // The panel shows 3x2 pixels: 1 2 3 / 4 5 6.
+        let panel: Vec<u8> = (1..=6).flat_map(|n| [n, 0, 0, 255]).collect();
+        let desktop = |turn| {
+            let (data, w, h) = turned(panel.clone(), 3, 2, turn);
+            (data.as_chunks::<4>().0.iter().map(|p| p[0]).collect::<Vec<_>>(), w, h)
+        };
+        assert_eq!(desktop(Turn::None), (vec![1, 2, 3, 4, 5, 6], 3, 2));
+        assert_eq!(desktop(Turn::Quarter), (vec![4, 1, 5, 2, 6, 3], 2, 3));
+        assert_eq!(desktop(Turn::Half), (vec![6, 5, 4, 3, 2, 1], 3, 2));
+        assert_eq!(desktop(Turn::ThreeQuarters), (vec![3, 6, 2, 5, 1, 4], 2, 3));
     }
 
     #[test]

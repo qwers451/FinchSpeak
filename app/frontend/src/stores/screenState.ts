@@ -12,6 +12,12 @@ export const [lastEndedScreenShareGeneration, setLastEndedScreenShareGeneration]
 
 /** We are sharing our screen. */
 export const [isSharing, setIsSharing] = createSignal<boolean>(false);
+/** The person asked to stop; pictures may still go out until the native side has confirmed. */
+export const [stoppingShare, setStoppingShare] = createSignal(false);
+/** Sound without FinchSpeak failed on this computer although Windows claims to support it. */
+export const [soundExclusionFailed, setSoundExclusionFailed] = createSignal(false);
+/** Shares announced since we last asked who is sharing: such news is fresher than the answer. */
+export const announcedShares = new Set<number>();
 /** What our own share shows, for the "You are sharing" plate. */
 export const [sharingInfo, setSharingInfo] = createSignal<{ label: string; audio: boolean; fps: 30 | 60 } | null>(null);
 /** Live statistics of our own share; null until the first report and when sharing ends. */
@@ -63,6 +69,7 @@ export function endLocalScreenShare() {
   pendingScreenStart?.abort();
   setScreenShareEpoch((epoch) => epoch + 1);
   setIsSharing(false);
+  setStoppingShare(false);
   setScreenShareGeneration(null);
   setScreenAudioSource(null);
   setSharingInfo(null);

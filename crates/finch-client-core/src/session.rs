@@ -134,12 +134,36 @@ const LIVE_KEYFRAME_DEADLINE: Duration = Duration::from_millis(950);
 /// What became of a key frame sent with [`send_live_keyframe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveKeyframe {
-    /// The server has it, or answered that nobody needs it.
+    /// The server has it.
     Done,
+    /// The server answered that nobody watches this share.
+    Refused,
     /// Withdrawn because `obsolete` changed.
     Superseded,
     /// Not delivered in time, or the connection failed.
     Lost,
+}
+
+/// Ask the server whether anybody watches our share: it refuses a key frame of an unwatched one as
+/// soon as it has the header. Only the header is sent and then withdrawn, so viewers never see it.
+/// `None` when the connection could not tell.
+pub async fn probe_audience(connection: &Connection, header: &MediaHeader) -> Option<bool> {
+    let wait = connection.rtt() * 2 + Duration::from_millis(100);
+    let mut stream = tokio::time::timeout(wait, connection.open_uni()).await.ok()?.ok()?;
+    let _ = stream.set_priority(1);
+    let answer = match stream.write_all(&header.to_bytes()).await {
+        Ok(()) => tokio::time::timeout(wait, stream.stopped()).await,
+        Err(quinn::WriteError::Stopped(_)) => return Some(false),
+        Err(_) => return None,
+    };
+    match answer {
+        Ok(Ok(Some(_))) => Some(false),
+        Ok(_) => None,
+        Err(_) => {
+            let _ = stream.reset(0u32.into());
+            Some(true)
+        }
+    }
 }
 
 /// [`send_keyframe_on`] for a running share. Quinn accepts a whole key frame into its buffers at
@@ -160,18 +184,22 @@ pub async fn send_live_keyframe(
         let stopped = |e: &quinn::WriteError| matches!(e, quinn::WriteError::Stopped(_));
         for part in [bytes::Bytes::copy_from_slice(&header.to_bytes()), data] {
             if let Err(e) = stream.write_chunk(part).await {
-                return if stopped(&e) { LiveKeyframe::Done } else { LiveKeyframe::Lost };
+                return if stopped(&e) { LiveKeyframe::Refused } else { LiveKeyframe::Lost };
             }
         }
         let _ = stream.finish();
         // Resolves once everything is acknowledged, or the server stops the stream.
-        if stream.stopped().await.is_ok() { LiveKeyframe::Done } else { LiveKeyframe::Lost }
+        match stream.stopped().await {
+            Ok(None) => LiveKeyframe::Done,
+            Ok(Some(_)) => LiveKeyframe::Refused,
+            Err(_) => LiveKeyframe::Lost,
+        }
     };
     let outcome = tokio::select! {
         result = tokio::time::timeout_at(deadline, delivery) => result.unwrap_or(LiveKeyframe::Lost),
         Ok(()) = obsolete.changed() => LiveKeyframe::Superseded,
     };
-    if outcome != LiveKeyframe::Done {
+    if !matches!(outcome, LiveKeyframe::Done | LiveKeyframe::Refused) {
         // Dropping the stream would finish it and keep retransmitting.
         let _ = stream.reset(0u32.into());
     }

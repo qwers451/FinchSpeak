@@ -16,7 +16,7 @@ import { clearTyping, isMentioned, noteIncoming, noteTyping, resetActivity, setU
 import { handleMessageDeleted, handleMessageEdited, handleReactionChanged, renameAuthor } from './chatStore';
 import { currentUser, setCurrentUser } from './authStore';
 import { resetScreenState, resetScreenStateOnDisconnect, setWatching, viewerTarget, watching } from './screenState';
-import { endWatching, lastShareStartedAt, resumeWatching, screenHandlers, stopSharing } from './screenStore';
+import { dropRefusedShare, endWatching, resumeWatching, screenHandlers } from './screenStore';
 import { describeError } from '../i18n/errors';
 import { applySavedVolume } from './volumeStore';
 import { pushToast } from '../ui/toastStore';
@@ -82,9 +82,6 @@ export function resetSessionState() {
   setAppError(null);
 }
 
-/** A refused share was started just now: the server never had it, so only our share is stopped. */
-const SHARE_REFUSAL_WINDOW_MS = 3000;
-
 /** The server limits joins and shares. Each refusal names its action, so each one undoes only its own local state. */
 function handleVoiceRefusal(error: { code: number; message: string }): boolean {
   if (error.code !== 429) return false;
@@ -92,7 +89,8 @@ function handleVoiceRefusal(error: { code: number; message: string }): boolean {
   const share = /^Wait \d+ s; too many screen shares/.test(error.message);
   if (!join && !share) return false;
   setAppError(describeError(`${error.code}: ${error.message}`));
-  if (share && Date.now() - lastShareStartedAt() < SHARE_REFUSAL_WINDOW_MS) void stopSharing();
+  // Only a start is ever refused, however late the answer comes on a slow connection.
+  if (share) dropRefusedShare();
   return true;
 }
 

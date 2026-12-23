@@ -5,7 +5,7 @@ mod game;
 
 use std::sync::atomic::Ordering;
 
-use finch_client_core::screen::{encoded_size_within, AudioPacketSource, ScreenAudioForwarder, FirstFrame, FrameSource, MonitorSource, ScreenSharer, ShareConfig, ShareHooks, ShareStats, WindowSource};
+use finch_client_core::screen::{encoded_size_within, AudioPacketSource, ScreenAudioForwarder, FirstFrame, FrameSource, MonitorSource, ScreenSharer, ShareConfig, PictureState, ShareHooks, ShareStats, WindowSource};
 #[cfg(windows)]
 use finch_client_core::screen::WgcSource;
 use finch_protocol::messages::ClientMessage;
@@ -108,6 +108,24 @@ fn owner(id: u32) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
+/// The name of a display output, such as `\\\\.\\DISPLAY1`. It outlives the handle, which changes when
+/// displays are connected, disconnected or rearranged.
+#[cfg(windows)]
+fn monitor_device(handle: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<[u16; 32]> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: the size tells Windows that the extended structure follows; the handle is only queried.
+    (unsafe { GetMonitorInfoW(handle, (&raw mut info).cast()) } != 0).then_some(info.szDevice)
+}
+
+/// The current id of the display output `device`, once it is connected again.
+#[cfg(windows)]
+fn find_monitor(device: &[u16; 32]) -> Option<u32> {
+    list_monitors().ok()?.into_iter().map(|monitor| monitor.id)
+        .find(|&id| monitor_device(id as usize as _).as_ref() == Some(device))
+}
+
 #[cfg(windows)]
 fn fullscreen(monitor: bool, id: u32, pid: Option<u32>) -> Option<bool> {
     use windows_sys::Win32::{
@@ -139,12 +157,30 @@ fn fullscreen(monitor: bool, id: u32, pid: Option<u32>) -> Option<bool> {
     }
 }
 
+/// Which program a window belongs to now, where that can be told.
+fn window_owner(id: u32) -> Option<u32> {
+    #[cfg(windows)]
+    { owner(id) }
+    #[cfg(not(windows))]
+    { let _ = id; None }
+}
+
+fn still_owned(expected: Option<u32>, actual: Option<u32>) -> Result<(), String> {
+    match (expected, actual) {
+        (Some(expected), Some(actual)) if expected != actual => {
+            Err("The selected window is gone. Refresh the list and choose again.".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn open_source(kind: &str, id: u32, fps: u8) -> Result<(Box<dyn FrameSource>, u32, u32), String> {
     #[cfg(windows)]
     {
         if kind == "game" { return game::open(id, fps); }
         let monitor = kind == "monitor";
         let pid = if monitor { None } else { owner(id) };
+        let device = if monitor { monitor_device(id as usize as _) } else { None };
         let active = fullscreen(monitor, id, pid).ok_or("The selected source disappeared")?;
         // Exclusive mode may not yield even a first WGC/snapshot picture. Start
         // directly from the selected output's dimensions in that case.
@@ -156,7 +192,8 @@ fn open_source(kind: &str, id: u32, fps: u8) -> Result<(Box<dyn FrameSource>, u3
             open_source_with(kind, id, fps, window_restore_size)?
         };
         let source = finch_client_core::screen::RecoveringSource::new(id, fps, monitor, initial,
-            Box::new(move || fullscreen(monitor, id, pid)));
+            Box::new(move |id| fullscreen(monitor, id, pid)),
+            Box::new(move || find_monitor(device.as_ref()?)));
         Ok((Box::new(source), width, height))
     }
     #[cfg(not(windows))]
@@ -215,6 +252,8 @@ pub struct WindowDto {
     pub width: u32,
     pub height: u32,
     pub is_minimized: bool,
+    /// Sent back when the share starts, so a reused window handle is noticed.
+    pub pid: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -237,7 +276,7 @@ pub async fn list_screen_sources() -> Result<ScreenSourcesDto, String> {
             .unwrap_or_default()
             .into_iter()
             .filter(shareable)
-            .map(|w| WindowDto { id: w.id, title: w.title, app_name: w.app_name, width: w.width, height: w.height, is_minimized: w.is_minimized })
+            .map(|w| WindowDto { id: w.id, title: w.title, app_name: w.app_name, width: w.width, height: w.height, is_minimized: w.is_minimized, pid: window_owner(w.id) })
             .collect();
         Ok(ScreenSourcesDto { monitors, windows })
     })
@@ -263,6 +302,8 @@ pub async fn process_loopback_supported() -> bool {
 fn scope_to_source(scope: Option<&str>, kind: &str, window_pid: Option<u32>) -> AudioSourceKind {
     match (scope, kind, window_pid) {
         (Some("window"), "window", Some(pid)) => AudioSourceKind::OnlyProcess(pid),
+        // The person was told that this includes the voices of the room.
+        (Some("device"), ..) => AudioSourceKind::Device,
         _ => AudioSourceKind::AllExceptSelf,
     }
 }
@@ -272,6 +313,15 @@ fn requested_audio_source(scope: Option<&str>, kind: &str, window_pid: Option<u3
         return Err("window-audio-unavailable".into());
     }
     Ok(scope_to_source(scope, kind, window_pid))
+}
+
+/// The reason the interface shows for sound that did not start.
+fn audio_failure(source: &AudioSourceKind, error: String) -> String {
+    if *source == AudioSourceKind::AllExceptSelf {
+        tracing::warn!("Screen sound without FinchSpeak is unavailable: {error}");
+        return "sound-exclusion-unavailable".into();
+    }
+    error
 }
 
 /// Reserve before any await, including membership reads and the first frame.
@@ -310,22 +360,30 @@ async fn announce_screen_share(
 
 /// Keep the control transition locked through joining, Stop, and the end event.
 /// A newer generation may reserve preflight meanwhile, but cannot publish Start.
-async fn finish_screen_share(state: &AppState, generation: Option<u64>, on_stopped: impl FnOnce(u64)) -> bool {
+///
+/// A room change can hold the transition for seconds, so pictures and sound stop before waiting for it.
+pub(crate) async fn finish_screen_share(state: &AppState, generation: Option<u64>, on_stopped: impl FnOnce(u64)) -> bool {
+    let Some(generation) = generation.or_else(|| state.screen_share_generation().ok()) else { return false };
+    state.halt_screen_share(generation);
     let _transition = state.voice_transition.lock().await;
     let tx = state.control_tx.read().await.clone();
-    let ended_generation = match generation {
-        Some(generation) => generation,
-        None => match state.screen_share_generation() { Ok(generation) => generation, Err(_) => return false },
-    };
-    let stopped = match generation {
-        Some(generation) => state.stop_screen_share_generation(generation),
-        None => state.stop_screen_share(),
-    };
+    // Joining the workers waits for the encoder, and briefly for a source that hangs.
+    let worker = state.clone();
+    let stopped = tokio::task::spawn_blocking(move || worker.stop_screen_share_generation(generation)).await.unwrap_or(false);
     if stopped {
         if let Some(tx) = tx { let _ = tx.send(ClientMessage::StopScreenShare).await; }
-        on_stopped(ended_generation);
+        on_stopped(generation);
     }
     stopped
+}
+
+/// The server refused our share: it never existed for anybody else, so it ends here as well.
+pub(crate) async fn end_refused_share(state: &AppState, on_stopped: impl FnOnce(u64)) {
+    finish_screen_share(state, None, on_stopped).await;
+}
+
+pub(crate) fn is_share_refusal(code: u16, message: &str) -> bool {
+    code == 429 && message.contains("too many screen shares")
 }
 
 /// Start sharing a monitor or window. The returned generation also tags its end
@@ -341,6 +399,7 @@ pub async fn start_screen_share(
     audio_scope: Option<String>,
     fps: Option<u8>,
     bitrate_kbps: Option<u32>,
+    expected_pid: Option<u32>,
     state: State<'_, AppState>,
     app_handle: AppHandle,
 ) -> Result<u64, String> {
@@ -361,7 +420,11 @@ pub async fn start_screen_share(
                 let connection = preflight_state.quic_connection.read().await.clone().ok_or_else(|| "Not connected via QUIC".to_string())?;
                 (short_id, tx, connection, preflight_state.session_peer_id.load(Ordering::SeqCst), preflight_state.session_generation.load(Ordering::SeqCst))
             };
-            let (source, width, height) = tokio::task::spawn_blocking(move || open_source(&source_kind, id, fps))
+            let (source, width, height) = tokio::task::spawn_blocking(move || {
+                // Windows reuses handles: the one from the list may belong to another program by now.
+                if source_kind != "monitor" { still_owned(expected_pid, window_owner(id))?; }
+                open_source(&source_kind, id, fps)
+            })
                 .await.map_err(|e| e.to_string())?
                 .map_err(|e| format!("Could not capture the screen: {e}"))?;
             let (max_w, max_h) = ShareConfig { fps, bitrate_bps: share_bitrate(bitrate_kbps) }.size_limit();
@@ -406,6 +469,13 @@ pub async fn start_screen_share(
                         "encode_ms": round1(stats.encode_ms),
                         "bitrate_kbps": stats.bitrate_kbps,
                         "target_fps": stats.target_fps,
+                        "replaced_frames": stats.replaced_frames,
+                        "watched": stats.watched,
+                        "picture": match stats.picture {
+                            PictureState::Waiting => "waiting",
+                            PictureState::Black => "black",
+                            PictureState::Live => "live",
+                        },
                     }));
                 })),
                 on_fps_fallback: Some(Box::new(move |fallback_fps: u8| {
@@ -424,11 +494,13 @@ pub async fn start_screen_share(
             tokio::task::spawn_blocking(move || window_process_id(id)).await.unwrap_or(None)
         } else { None };
         let audio_source = requested_audio_source(audio_scope.as_deref(), audio_kind, window_pid);
+        let (lost_state, lost_app_handle) = ((*state).clone(), audio_app_handle.clone());
         let source_app_handle = audio_app_handle.clone();
         let source_state = (*state).clone();
-        let started = ScreenAudioForwarder::start_with_epoch(audio_connection, epoch, move || {
-            let config = ScreenAudioConfig { source: audio_source?, channel_id: short_id, sender_peer_id, ..ScreenAudioConfig::default() };
-            ScreenAudioCapturer::start(config).map_err(|e| e.to_string())
+        let started = ScreenAudioForwarder::start_with_end(audio_connection, epoch, move || {
+            let source = audio_source?;
+            let config = ScreenAudioConfig { source: source.clone(), channel_id: short_id, sender_peer_id, ..ScreenAudioConfig::default() };
+            ScreenAudioCapturer::start(config).map_err(|e| audio_failure(&source, e.to_string()))
                 .and_then(|capturer| source_state.with_screen_share(generation, || {
                     let source = match capturer.source() {
                         AudioSourceKind::AllExceptSelf => "all-except-self",
@@ -438,6 +510,11 @@ pub async fn start_screen_share(
                     let _ = source_app_handle.emit("screen-audio-source", serde_json::json!({ "generation": generation, "source": source }));
                     Ok(Box::new(capturer) as Box<dyn AudioPacketSource>)
                 }))
+        }, move || {
+            let _ = lost_state.with_screen_share(generation, || {
+                let _ = lost_app_handle.emit("screen-audio-failed", serde_json::json!({ "generation": generation, "reason": "sound-source-lost" }));
+                Ok(())
+            });
         });
         match started {
             Ok(forwarder) => state.with_screen_share(generation, || {
@@ -603,6 +680,28 @@ async fn unsubscribe_watched_share(state: &AppState, user_id: Uuid, peer_id: u32
     send_unsubscribe(&tx, peer_id).await
 }
 
+/// Attempt numbers from here on belong to [`probe_screen_shares`], not to a person watching.
+pub(crate) const PROBE_ATTEMPT: u64 = 1 << 62;
+
+/// Ask who shares a screen in the room we have just entered. The server announces starts and ends
+/// only to the people inside, so what we knew before may be wrong. A subscription that is never
+/// confirmed answers exactly that and forwards nothing. The replies become `screen-share-state` events.
+#[tauri::command]
+pub async fn probe_screen_shares(peers: Vec<(Uuid, u32)>, state: State<'_, AppState>) -> Result<(), String> {
+    probe_shares(&state, peers).await
+}
+
+async fn probe_shares(state: &AppState, peers: Vec<(Uuid, u32)>) -> Result<(), String> {
+    if !state.screen_peer_supported.load(Ordering::SeqCst) { return Ok(()); }
+    let tx = state.control_tx.read().await.clone().ok_or("Not connected via QUIC")?;
+    for (target_user_id, target_peer_id) in peers.into_iter().take(64) {
+        let attempt_id = PROBE_ATTEMPT | u64::from(target_peer_id);
+        tx.send(ClientMessage::SubscribeScreenPeer { target_user_id, target_peer_id, attempt_id }).await
+            .map_err(|_| "Not connected via QUIC".to_string())?;
+    }
+    Ok(())
+}
+
 async fn send_unsubscribe(tx: &tokio::sync::mpsc::Sender<ClientMessage>, peer_id: u32) -> Result<(), String> {
     tokio::time::timeout(SUBSCRIPTION_TIMEOUT, tx.send(ClientMessage::UnsubscribeScreenPeer { target_peer_id: peer_id }))
         .await.map_err(|_| "Could not stop forwarding this screen share".to_string())?
@@ -622,13 +721,15 @@ pub async fn request_idr_keyframe(
     let tx_opt = state.control_tx.read().await.clone();
     let tx = tx_opt.ok_or_else(|| "Not connected via QUIC".to_string())?;
 
+    // The interface sees only that the picture stopped. Whether the link is behind it is known here.
+    let loss;
     {
         let mut viewer = state.screen_viewer.lock().await;
         if state.viewing_peer.load(Ordering::SeqCst) != target_peer_id { return Ok(()); }
-        viewer.reset_decoder();
+        loss = viewer.reset_decoder();
         if !viewer.take_keyframe_request(std::time::Instant::now()) { return Ok(()); }
     }
-    tx.send(ClientMessage::RequestKeyframe { target_peer_id, loss: false })
+    tx.send(ClientMessage::RequestKeyframe { target_peer_id, loss })
         .await
         .map_err(|e| format!("Failed to send keyframe request: {}", e))?;
 
@@ -679,6 +780,24 @@ mod watch_tests {
 
         confirm_watched_share(&state, 1, 5, true).await;
         assert!(watch.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn asking_who_shares_does_not_touch_the_watched_share() {
+        let state = AppState::new();
+        let (control, mut sent) = mpsc::channel(8);
+        *state.control_tx.write().await = Some(control);
+        let peers = vec![(Uuid::new_v4(), 5), (Uuid::new_v4(), 6)];
+        probe_shares(&state, peers.clone()).await.unwrap();
+        assert!(sent.try_recv().is_err(), "an old server cannot answer");
+        state.screen_peer_supported.store(true, Ordering::SeqCst);
+        probe_shares(&state, peers).await.unwrap();
+        for peer in [5, 6] {
+            assert!(matches!(sent.recv().await, Some(ClientMessage::SubscribeScreenPeer { target_peer_id, attempt_id, .. })
+                if target_peer_id == peer && attempt_id >= PROBE_ATTEMPT));
+        }
+        assert!(state.screen_watch.lock().await.current.is_none());
+        assert_eq!(state.screen_watch.lock().await.last_attempt, 0);
     }
 
     #[tokio::test]
@@ -733,12 +852,15 @@ pub async fn capture_thumbnail(kind: String, id: u32, max_width: Option<u32>) ->
     let width = max_width.unwrap_or(320);
     let bytes = tokio::task::spawn_blocking(move || {
         let cache = THUMBNAILS.get_or_init(|| std::sync::Mutex::new(ThumbnailCache::new()));
-        let mut cache = cache.lock().map_err(|_| "preview cache is poisoned".to_string())?;
-        cache.get_or_capture(window, id, std::time::Instant::now(), || {
-            let frame = if window { capture_window(id) } else { capture_monitor(id as usize) }
-                .map_err(|e| format!("Could not capture the preview: {e}"))?;
-            thumbnail_jpeg(&frame, width)
-        })
+        let key = (window, id, width);
+        let recent = cache.lock().map_err(|_| "preview cache is poisoned".to_string())?.recent(key, std::time::Instant::now());
+        if let Some(bytes) = recent { return Ok::<_, String>(bytes); }
+        // Outside the lock: a program that hangs delays its own preview only.
+        let frame = if window { capture_window(id) } else { capture_monitor(id as usize) }
+            .map_err(|e| format!("Could not capture the preview: {e}"))?;
+        let bytes = thumbnail_jpeg(&frame, width)?;
+        cache.lock().map_err(|_| "preview cache is poisoned".to_string())?.store(key, std::time::Instant::now(), &bytes);
+        Ok(bytes)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -979,6 +1101,72 @@ mod audio_scope_tests {
         }
     }
 
+    /// Without an end to a room change the stop could only wait, still sending.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_ends_the_media_while_a_room_change_is_pending() -> anyhow::Result<()> {
+        struct Moving(u8);
+        impl FrameSource for Moving {
+            fn next_frame(&mut self) -> Result<finch_screen::RawFrame, String> {
+                std::thread::sleep(Duration::from_millis(16));
+                self.0 = self.0.wrapping_add(9);
+                Ok(finch_screen::RawFrame::new(64, 64, finch_screen::PixelFormat::Bgra, bytes::Bytes::from(vec![self.0; 64 * 64 * 4])))
+            }
+        }
+        let server = finch_testbed::server::TestServer::start().await?;
+        let client = finch_testbed::client::TestClient::register(&server, "stoppending").await?;
+        let state = AppState::new();
+        let generation = state.begin_screen_share().unwrap();
+        let sharer = ScreenSharer::start(client.session.connection.clone(), tokio::runtime::Handle::current(),
+            7, client.session.session_peer_id, ShareConfig::default(), Box::new(Moving(0)), |_| {});
+        *state.screen_sharer.lock().unwrap() = Some(sharer);
+        let sent = || { let stats = client.session.connection.stats().frame_tx; stats.datagram + stats.stream };
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(sent() > 5);
+
+        let transition = state.voice_transition.lock().await;
+        let stopping_state = state.clone();
+        let stopping = tokio::spawn(async move { finish_screen_share(&stopping_state, None, |_| {}).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!stopping.is_finished(), "the orderly end still waits for the room");
+        let quiet = sent();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(sent() <= quiet + 1, "new media after stop");
+        drop(transition);
+        assert!(stopping.await?);
+        assert!(state.with_screen_share(generation, || Ok(())).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_share_ends_whenever_the_refusal_arrives() {
+        assert!(is_share_refusal(429, "Wait 9 s; too many screen shares"));
+        assert!(!is_share_refusal(429, "Wait 9 s; too many room joins"));
+        assert!(!is_share_refusal(400, "too many screen shares"));
+        let state = AppState::new();
+        let reservation = state.reserve_screen_attempt(1).unwrap();
+        let ended = std::cell::Cell::new(None);
+        end_refused_share(&state, |generation| ended.set(Some(generation))).await;
+        assert_eq!(ended.get(), Some(reservation.generation()));
+        assert!(state.with_screen_share(reservation.generation(), || Ok(())).is_err(), "start must not finish afterwards");
+        ended.set(None);
+        end_refused_share(&state, |generation| ended.set(Some(generation))).await;
+        assert_eq!(ended.get(), None);
+    }
+
+    #[test]
+    fn a_reused_window_handle_is_not_shared() {
+        assert!(still_owned(Some(7), Some(8)).is_err());
+        for (expected, actual) in [(Some(7), Some(7)), (None, Some(8)), (Some(7), None)] {
+            assert!(still_owned(expected, actual).is_ok());
+        }
+    }
+
+    #[test]
+    fn sound_failures_name_their_cause() {
+        assert_eq!(audio_failure(&AudioSourceKind::AllExceptSelf, "HRESULT".into()), "sound-exclusion-unavailable");
+        assert_eq!(audio_failure(&AudioSourceKind::OnlyProcess(7), "HRESULT".into()), "HRESULT");
+    }
+
     #[test]
     fn fs_048_windows_sharing_a_pid_have_the_same_audio_source() {
         let windows = [(10, 7), (11, 7), (12, 8)];
@@ -1005,6 +1193,8 @@ mod audio_scope_tests {
             (None, "window", Some(7), AudioSourceKind::AllExceptSelf),
             (Some("system"), "window", Some(7), AudioSourceKind::AllExceptSelf),
             (Some("invalid"), "window", Some(7), AudioSourceKind::AllExceptSelf),
+            (Some("device"), "monitor", None, AudioSourceKind::Device),
+            (Some("device"), "window", Some(7), AudioSourceKind::Device),
         ] {
             assert_eq!(scope_to_source(scope, kind, pid), expected);
         }

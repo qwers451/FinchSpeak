@@ -261,7 +261,9 @@ impl ResamplerConverter {
                 self.resample_pos += ratio;
             }
 
-            let consumed = self.resample_pos.floor() as usize;
+            // Above 96 kHz one step can pass the end of the block. The rest of it is skipped
+            // from the next block.
+            let consumed = (self.resample_pos.floor() as usize).min(self.stereo_source_buf.len());
             if consumed > 0 {
                 self.stereo_source_buf.drain(0..consumed);
                 self.resample_pos -= consumed as f64;
@@ -302,7 +304,7 @@ pub enum AudioSourceKind {
     AllExceptSelf,
     /// Only this process tree (sharing one window).
     OnlyProcess(u32),
-    /// The whole output device (fallback).
+    /// The whole output device, voices from FinchSpeak included. Only on explicit request.
     Device,
 }
 
@@ -361,14 +363,6 @@ fn find_device_by_name<H: HostTrait>(host: &H, target_name: &str) -> Option<H::D
     None
 }
 
-fn resolve_source(wanted: &AudioSourceKind, supported: bool) -> AudioSourceKind {
-    if supported {
-        wanted.clone()
-    } else {
-        AudioSourceKind::Device
-    }
-}
-
 /// System audio loopback capturer and Opus encoder.
 ///
 /// Captures output audio via CPAL (WASAPI loopback on Windows), converts it to
@@ -422,24 +416,18 @@ impl ScreenAudioCapturer {
         ) -> Result<Self, LoopbackAudioError>,
         start_device: impl FnOnce(ScreenAudioConfig) -> Result<Self, LoopbackAudioError>,
     ) -> Result<Self, LoopbackAudioError> {
-        // A window restriction is never widened, even on an unsupported OS.
-        let restricted = matches!(config.source, AudioSourceKind::OnlyProcess(_));
-        if restricted && !supported {
+        // What was asked for is never widened: the whole device carries the conversation as well,
+        // so it needs a decision of the person who shares.
+        if config.source == AudioSourceKind::Device {
+            return start_device(config);
+        }
+        if !supported {
             return Err(LoopbackAudioError::Wasapi(
-                "HRESULT 0x80004001: window audio capture is unavailable".into(),
+                "HRESULT 0x80004001: process audio capture is unavailable".into(),
             ));
         }
-        let source = resolve_source(&config.source, supported);
-        if source != AudioSourceKind::Device {
-            match start_process(config.clone(), source) {
-                Ok(capture) => return Ok(capture),
-                Err(error) if restricted => return Err(error),
-                Err(error) => {
-                    tracing::warn!("Process loopback unavailable; using device loopback: {error}")
-                }
-            }
-        }
-        start_device(config)
+        let source = config.source.clone();
+        start_process(config, source)
     }
 
     #[cfg(windows)]
@@ -463,6 +451,7 @@ impl ScreenAudioCapturer {
             CHANNELS,
             cons,
             Arc::clone(&running),
+            process.alive(),
         )?;
         Ok(Self {
             config,
@@ -506,8 +495,12 @@ impl ScreenAudioCapturer {
         let rb = HeapRb::<f32>::new(RINGBUF_CAPACITY);
         let (mut prod, cons) = rb.split();
 
+        // WASAPI streams end with their first error, such as a device that was unplugged.
+        let alive = Arc::new(AtomicBool::new(true));
+        let failed = alive.clone();
         let err_fn = move |err: cpal::StreamError| {
             tracing::error!("CPAL audio loopback stream error: {err}");
+            failed.store(false, Ordering::Release);
         };
 
         let stream = match sample_format {
@@ -553,6 +546,7 @@ impl ScreenAudioCapturer {
             source_channels,
             cons,
             Arc::clone(&running),
+            alive,
         )?;
 
         Ok(Self {
@@ -617,6 +611,7 @@ fn spawn_encoder_thread(
     source_channels: usize,
     mut cons: ringbuf::HeapCons<f32>,
     running: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
 ) -> Result<(std::thread::JoinHandle<()>, Receiver<MediaPacket>), LoopbackAudioError> {
     let (tx, rx) = channel();
     let running_thread = Arc::clone(&running);
@@ -667,6 +662,9 @@ fn spawn_encoder_thread(
                             }
                         }
                     }
+                } else if !alive.load(Ordering::Acquire) {
+                    // The source is gone. Closing the channel tells whoever forwards the sound.
+                    return;
                 } else {
                     // Sleep briefly to avoid busy-spinning when no audio is playing
                     std::thread::sleep(Duration::from_millis(5));
@@ -808,6 +806,37 @@ mod tests {
     }
 
     #[test]
+    fn a_step_past_the_end_of_a_block_is_not_a_panic() {
+        // 192 kHz takes every fourth frame: 512 is the last one inside 514, the next is 516.
+        let mut resampler = ResamplerConverter::new(192_000, 2);
+        resampler.push_raw_samples(&[0.5; 1028]);
+        assert_eq!(resampler.resample_pos, 2.0);
+        assert!(resampler.stereo_source_buf.is_empty());
+        let mut frames = 0;
+        for _ in 0..40 {
+            resampler.push_raw_samples(&[0.5; 1028]);
+            while resampler.pop_frame().is_some() { frames += 1; }
+        }
+        // 41 blocks of 514 at a quarter of the rate.
+        assert_eq!(frames, 41 * 514 / 4 / SAMPLES_PER_CHANNEL);
+        for rate in [8_000, 44_100, 88_200, 96_000, 176_400, 384_000] {
+            let mut resampler = ResamplerConverter::new(rate, 1);
+            for len in [1, 2, 3, 7, 441, 513] { resampler.push_raw_samples(&vec![0.1; len]); }
+        }
+    }
+
+    #[test]
+    fn a_dead_source_closes_the_packet_channel_after_its_last_samples() {
+        let (mut prod, cons) = HeapRb::<f32>::new(RINGBUF_CAPACITY).split();
+        prod.push_slice(&[0.1; STEREO_FRAME_SAMPLES * 3]);
+        let alive = Arc::new(AtomicBool::new(false));
+        let (thread, packets) = spawn_encoder_thread(ScreenAudioConfig::default(), SAMPLE_RATE, CHANNELS, cons,
+            Arc::new(AtomicBool::new(true)), alive).unwrap();
+        thread.join().unwrap();
+        assert_eq!(packets.iter().count(), 3);
+    }
+
+    #[test]
     fn test_device_enumeration() {
         // Enumerate loopback devices without panic
         let _ = list_loopback_devices();
@@ -851,12 +880,37 @@ mod source_tests {
                 |_, _| Err(LoopbackAudioError::Wasapi("activation failed".into())),
                 |config| ScreenAudioCapturer::start_device_on(&NoOutput, config),
             );
+            assert!(matches!(result, Err(LoopbackAudioError::Wasapi(_))));
+        }
+        for device_name in [None, Some("Headset".to_owned())] {
+            let config = ScreenAudioConfig { source: AudioSourceKind::Device, device_name, ..Default::default() };
+            let result = ScreenAudioCapturer::start_device_on(&NoOutput, config);
             assert!(matches!(result, Err(LoopbackAudioError::NoDeviceAvailable)));
+        }
+    }
+
+    /// The device also plays the voices of the room, so nothing but a request for it opens it.
+    #[test]
+    fn sound_without_finchspeak_never_becomes_the_whole_device() {
+        for supported in [true, false] {
+            for source in [AudioSourceKind::AllExceptSelf, AudioSourceKind::OnlyProcess(7), AudioSourceKind::Device] {
+                let (process, device) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+                let result = ScreenAudioCapturer::start_with_sources(
+                    ScreenAudioConfig { source: source.clone(), ..Default::default() },
+                    supported,
+                    |_, _| { process.set(true); Err(LoopbackAudioError::Wasapi("activation failed".into())) },
+                    |_| { device.set(true); Err(LoopbackAudioError::NoDeviceAvailable) },
+                );
+                assert!(result.is_err());
+                let wants_device = source == AudioSourceKind::Device;
+                assert_eq!(device.get(), wants_device, "{source:?} {supported}");
+                assert_eq!(process.get(), supported && !wants_device, "{source:?} {supported}");
+            }
         }
     }
     #[cfg(windows)]
     #[test]
-    fn activation_timeout_still_reaches_device_fallback_before_forwarder_deadline() {
+    fn activation_timeout_leaves_time_inside_the_forwarder_deadline() {
         let (_sender, completed) = std::sync::mpsc::channel();
         let started = std::time::Instant::now();
         let result = ScreenAudioCapturer::start_with_sources(
@@ -868,13 +922,10 @@ mod source_tests {
             },
             |_| Err(LoopbackAudioError::NoDeviceAvailable),
         );
-        assert!(
-            matches!(result, Err(LoopbackAudioError::NoDeviceAvailable)),
-            "device fallback must be attempted"
-        );
+        assert!(matches!(result, Err(LoopbackAudioError::Wasapi(_))));
         assert!(
             started.elapsed() < Duration::from_secs(4),
-            "fallback must leave time inside the forwarder's five-second deadline"
+            "the forwarder waits five seconds for the outcome"
         );
     }
     #[test]
@@ -919,20 +970,6 @@ mod source_tests {
         );
         assert!(result.is_err());
         assert!(!device_called.get());
-    }
-    #[test]
-    fn old_windows_falls_back_to_device_loopback() {
-        assert_eq!(
-            resolve_source(&AudioSourceKind::AllExceptSelf, false),
-            AudioSourceKind::Device
-        );
-    }
-    #[test]
-    fn new_windows_keeps_the_wanted_source() {
-        assert_eq!(
-            resolve_source(&AudioSourceKind::OnlyProcess(7), true),
-            AudioSourceKind::OnlyProcess(7)
-        );
     }
     #[cfg(windows)]
     #[test]

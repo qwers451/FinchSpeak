@@ -1,6 +1,7 @@
-import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
+import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
 import { api } from '../../services/api';
 import { loadScreenSources, screenAudioSource, screenSources, startSharing } from '../../stores/screenStore';
+import { soundExclusionFailed } from '../../stores/screenState';
 import type { MonitorSource, ShareBitrate, WindowSource } from '../../types';
 import { Button, Icon, Modal, Toggle } from '../../ui';
 import { Select } from '../../ui/Select';
@@ -9,7 +10,7 @@ import { formatBitrate, t } from '../../i18n';
 /** Windows names a monitor with a device path in front of DISPLAY1; people call it DISPLAY1. */
 export const monitorName = (name: string) => name.replace(/^\\\\\.\\/, '');
 
-type Picked = { kind: 'monitor' | 'window'; id: number; label: string };
+type Picked = { kind: 'monitor' | 'window'; id: number; label: string; pid?: number };
 
 const FPS_KEY = 'finchspeak.shareFps';
 const SHARE_AUDIO_KEY = 'finchspeak.shareAudio';
@@ -36,6 +37,9 @@ const BITRATES: readonly { kbps: ShareBitrate; profile?: 'Smoothness' | 'Balance
 /** How often a visible tile gets a fresh picture. */
 const PREVIEW_REFRESH_MS = 1000;
 
+/** This many failures in a row mean that the old picture no longer shows what would be shared. */
+const PREVIEW_FAILURES = 2;
+
 /** A live picture of a screen or window, refreshed about once a second while it is on screen. */
 function SourceThumb(props: { kind: 'monitor' | 'window'; id: number; index: number; minimized?: boolean }) {
   // A minimized window has no picture to capture: it shows a placeholder and is not polled.
@@ -53,8 +57,15 @@ function SourceThumb(props: { kind: 'monitor' | 'window'; id: number; index: num
   const [failed, setFailed] = createSignal(false);
   let alive = true;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let tile: HTMLDivElement | undefined;
+  let visible = true;
+  let busy = false;
+  let failures = 0;
 
   const refresh = async () => {
+    if (busy || !visible) return;
+    busy = true;
+    clearTimeout(timer);
     try {
       const bytes = await api.captureThumbnail(props.kind, props.id, 320);
       if (!alive) return;
@@ -62,23 +73,40 @@ function SourceThumb(props: { kind: 'monitor' | 'window'; id: number; index: num
       const previous = url();
       setUrl(next);
       setFailed(false);
+      failures = 0;
       if (previous) URL.revokeObjectURL(previous);
     } catch {
-      if (alive) setFailed(true);
+      if (alive && (!url() || ++failures >= PREVIEW_FAILURES)) {
+        const previous = url();
+        setUrl(null);
+        setFailed(true);
+        if (previous) URL.revokeObjectURL(previous);
+      }
     }
-    if (alive) timer = setTimeout(() => void refresh(), PREVIEW_REFRESH_MS);
+    busy = false;
+    if (alive && visible) timer = setTimeout(() => void refresh(), PREVIEW_REFRESH_MS);
   };
   // Tiles start one after the other so the first second does not capture everything at once.
   timer = setTimeout(() => void refresh(), props.index * 150);
+  // Thirty windows must not be captured every second when six of them can be seen.
+  const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver((entries) => {
+    const shown = entries[entries.length - 1].isIntersecting;
+    if (shown === visible) return;
+    visible = shown;
+    clearTimeout(timer);
+    if (shown) timer = setTimeout(() => void refresh(), 100);
+  }, { rootMargin: '80px' });
+  onMount(() => { if (tile) observer?.observe(tile); });
   onCleanup(() => {
     alive = false;
+    observer?.disconnect();
     clearTimeout(timer);
     const current = url();
     if (current) URL.revokeObjectURL(current);
   });
 
   return (
-    <div class="thumb source-thumb">
+    <div class="thumb source-thumb" ref={tile}>
       <Show when={url()} fallback={<span class={`source-placeholder ${failed() ? 'thumb-fail' : 'skel pulse'}`}>{failed() ? t('No preview') : ''}</span>}>
         <img src={url()!} alt="" draggable={false} />
       </Show>
@@ -92,8 +120,9 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   const [picked, setPicked] = createSignal<Picked | null>(null);
   const [audioChoice, setAudioChoice] = createSignal<boolean>();
   const [loopbackSupported, setLoopbackSupported] = createSignal<boolean>();
-  const withAudio = () => audioChoice() ?? loopbackSupported();
-  const excludesSelf = () => loopbackSupported() === true && screenAudioSource() !== 'device';
+  const excludesSelf = () => loopbackSupported() === true && !soundExclusionFailed() && screenAudioSource() !== 'device';
+  // Sound that includes the voices of the room is never the default.
+  const withAudio = () => loopbackSupported() === undefined ? audioChoice() : audioChoice() ?? excludesSelf();
   const [audioScope, setAudioScope] = createSignal<'system' | 'window'>('system');
   // Grant display capture only for this selection. Never persist the permission.
   const canShareGame = /Windows/i.test(navigator.userAgent);
@@ -174,14 +203,14 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   const start = async () => {
     const choice = selection();
     const audio = withAudio();
-    if (!choice || loading() || audio === undefined || starting()) return;
+    if (!choice || loading() || audio === undefined || loopbackSupported() === undefined || starting()) return;
     const controller = new AbortController();
     pending = controller;
     setStarting(true);
     setError(null);
     const mode = choice.kind === 'window' && game() ? 'game' : choice.kind;
     const label = mode === 'game' ? `${t('Entire display')} · ${choice.label}` : choice.label;
-    const failure = await startSharing(mode, choice.id, audio, label, choice.kind === 'window' && excludesSelf() ? audioScope() : 'system', fps(), bitrate(), controller);
+    const failure = await startSharing(mode, choice.id, audio, label, audio && !excludesSelf() ? 'device' : choice.kind === 'window' && excludesSelf() ? audioScope() : 'system', fps(), bitrate(), controller, choice.pid);
     if (pending !== controller) return;
     pending = undefined;
     setStarting(false);
@@ -195,8 +224,9 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
   const empty = () => !loading() && (tab() === 'monitor' ? monitors().length === 0 : windows().length === 0);
   const isPicked = (kind: 'monitor' | 'window', id: number) => picked()?.kind === kind && picked()?.id === id;
 
-  const pickMonitor = (monitor: MonitorSource) => { setAudioScope('system'); setPicked({ kind: 'monitor', id: monitor.id, label: monitorName(monitor.name) }); };
-  const pickWindow = (window: WindowSource) => { setGame(false); setAudioScope('system'); setPicked({ kind: 'window', id: window.id, label: window.title }); };
+  // The command has gone out with the choices as they were; changing them now would only mislead.
+  const pickMonitor = (monitor: MonitorSource) => { if (starting()) return; setAudioScope('system'); setPicked({ kind: 'monitor', id: monitor.id, label: monitorName(monitor.name) }); };
+  const pickWindow = (window: WindowSource) => { if (starting()) return; setGame(false); setAudioScope('system'); setPicked({ kind: 'window', id: window.id, label: window.title, pid: window.pid ?? undefined }); };
 
   return (
     <Modal open={props.open} onClose={close} title={t('Share your screen')} width="860px">
@@ -259,6 +289,7 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
           <Show when={loading() && monitors().length + windows().length === 0}><span class="skel pulse picker-loading" /></Show>
         </div>
 
+        <fieldset class="share-options" disabled={starting()} aria-busy={starting()}>
         <Show when={canShareGame && selection()?.kind === 'window'}>
           <div class="setrow">
             <div class="col grow">
@@ -313,14 +344,17 @@ export function SharePickerModal(props: { open: boolean; onClose: () => void }) 
         <Show when={withAudio() && !excludesSelf()}>
           <div class="auth-banner amber" role="note">
             <Icon name="warn" />
-            <span class="fs13">{t("This version of Windows cannot leave FinchSpeak out of the sound: people in the room will hear themselves with a delay. Update to Windows 10 2004 or newer.")}</span>
+            <span class="fs13">{soundExclusionFailed()
+              ? t('FinchSpeak could not be left out of the sound: with this switch on, people in the room will hear themselves with a delay.')
+              : t("This version of Windows cannot leave FinchSpeak out of the sound: people in the room will hear themselves with a delay. Update to Windows 10 2004 or newer.")}</span>
           </div>
         </Show>
         <Show when={fps() !== 60}><span class="t3 fs12">{t('Pictures larger than 4K are scaled down before they are sent.')}</span></Show>
+        </fieldset>
 
         <div class="row g8 dialog-actions-primary">
           <Button variant="secondary" onClick={close}>{t('Cancel')}</Button>
-          <Button variant="primary" icon="share" loading={starting()} disabled={loading() || !selection() || withAudio() === undefined} onClick={() => void start()}>{t('Start sharing')}</Button>
+          <Button variant="primary" icon="share" loading={starting()} disabled={loading() || !selection() || withAudio() === undefined || loopbackSupported() === undefined} onClick={() => void start()}>{t('Start sharing')}</Button>
         </div>
       </div>
     </Modal>

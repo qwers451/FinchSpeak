@@ -5,7 +5,7 @@ import { api } from '../services/api';
 import { setAppError } from './notificationStore';
 import { pushToast } from '../ui/toastStore';
 import { describeError } from '../i18n/errors';
-import { resetScreenState, setEndedShare, setWatching } from './screenState';
+import { announcedShares, resetScreenState, setEndedShare, setWatching } from './screenState';
 import { playTone, type Tone } from './tones';
 import { prefs } from './settingsStore';
 import { sessionGuard } from './sessionOwner';
@@ -336,6 +336,14 @@ export function handlePushToTalk(pressed: boolean) {
 let roomRequest = 0;
 export const [joiningVoiceChannelId, setJoiningVoiceChannelId] = createSignal<string | null>(null);
 
+/** Starts and ends of shares are announced only inside a room, so what we saw from outside may be wrong. */
+function askWhoShares(channelId: string) {
+  const peers = participantsForChannel(channelId)
+    .map((person): [string, number] => [person.user_id, person.peer_id]);
+  announcedShares.clear();
+  if (peers.length) void api.probeScreenShares(peers).catch(console.error);
+}
+
 export async function joinVoice(channel: Channel) {
   const request = ++roomRequest;
   const owner = sessionGuard();
@@ -356,6 +364,7 @@ export async function joinVoice(channel: Channel) {
       setEndedShare(null);
     }
     setActiveVoiceChannel(channel);
+    askWhoShares(channel.id);
     feedback('join');
   } catch (err) {
     if (!valid() || err === 'room refused') return;

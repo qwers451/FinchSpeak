@@ -35,7 +35,7 @@ pub(crate) fn wait_for_activation(
         .map_err(|_| failure("ActivateCompleted timed out"))
 }
 
-/// Version gate requested by the client. Activation failure still falls back at runtime.
+/// Version gate requested by the client. Activation can still fail at runtime.
 pub fn process_loopback_supported() -> bool {
     let mut version = OSVERSIONINFOW {
         dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
@@ -111,6 +111,10 @@ impl ProcessLoopback {
                 Err(failure("activation timed out or capture thread closed"))
             }
         }
+    }
+    /// Turns false when capturing ends, also by itself.
+    pub fn alive(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.running)
     }
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);

@@ -16,6 +16,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 # H.264 codec
 openh264 = "0.9"
+# Constants for changing the rate of a running encoder.
+openh264-sys2 = "0.9"
 
 # Audio loopback and Opus encoding
 cpal = "0.15"

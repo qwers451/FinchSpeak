@@ -42,3 +42,6 @@
 .viewer-slot:has(.is-floating) { flex: none; min-height: 0; }
 .viewer.is-floating .viewer-volume { flex-basis: 60px; }
 .viewer.is-floating .viewer-hud.top .tag:not(:first-child) { display: none; }
+
+/* Groups the options of the share dialog so that all of them can be locked while it starts. */
+.share-options { display: contents; }

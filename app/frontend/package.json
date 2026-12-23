@@ -1,7 +1,7 @@
 {
   "name": "finch-frontend",
   "private": true,
-  "version": "1.9.4",
+  "version": "1.9.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
