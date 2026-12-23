@@ -23,13 +23,15 @@ export function ChessPiece(props: Piece) {
   return (
     <svg viewBox="0 0 64 64" class={`chess-piece ${props.color}`} aria-hidden="true"
       fill="currentColor" stroke="var(--piece-edge)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
-      <path d={outlines[props.kind]} />
-      <Show when={props.kind === 'q'}>
-        <circle cx="10" cy="17" r="4" /><circle cx="32" cy="10" r="4" /><circle cx="54" cy="17" r="4" />
-      </Show>
-      <path d={lines[props.kind]} stroke="var(--piece-detail)" fill="none" stroke-width="2.4" />
-      <path d="M14 48Q32 45 50 48l4 7v3H10v-3Z" />
-      <path d="M16 53h32" fill="none" stroke="var(--piece-detail)" stroke-width="1.7" />
+      <g>
+        <path d={outlines[props.kind]} />
+        <Show when={props.kind === 'q'}>
+          <circle cx="10" cy="17" r="4" /><circle cx="32" cy="10" r="4" /><circle cx="54" cy="17" r="4" />
+        </Show>
+        <path d={lines[props.kind]} stroke="var(--piece-detail)" fill="none" stroke-width="2.4" />
+        <path d="M14 48Q32 45 50 48l4 7v3H10v-3Z" />
+        <path d="M16 53h32" fill="none" stroke="var(--piece-detail)" stroke-width="1.7" />
+      </g>
     </svg>
   );
 }

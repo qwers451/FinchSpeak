@@ -54,6 +54,57 @@ async fn room() -> anyhow::Result<(TestServer, TestClient, TestClient, TestClien
 }
 
 #[tokio::test]
+#[ignore = "runs a full minute of real time"]
+async fn flag_fall_is_broadcast_even_if_neither_player_sends_another_command() -> anyhow::Result<()> {
+    let (_server, mut alice, mut bob, _) = room().await?;
+    send(&alice, ActivityCommand::Start { activity: ActivityKind::Chess }).await?;
+    state(&mut alice).await?;
+    send(&alice, ActivityCommand::ChessTime { base_seconds: 60, increment_seconds: 0 }).await?;
+    state(&mut alice).await?;
+    send(&bob, ActivityCommand::ChessSit { color: ChessColor::Black }).await?;
+    state(&mut alice).await?;
+    for client in [&mut alice, &mut bob] {
+        let game = client.expect_control(Duration::from_secs(68), |message| match message {
+            ServerMessage::RoomActivityChanged {
+                state: Some(RoomActivityState { activity: RoomActivity::Chess(chess), .. }), ..
+            } if chess.result.is_some() => Some(chess.clone()),
+            _ => None,
+        }).await?;
+        assert_eq!(game.result.unwrap().winner, Some(ChessColor::Black));
+        assert_eq!(game.clock.unwrap().flagged, Some(ChessColor::White));
+        assert!(game.moves.is_empty() && game.legal.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_timed_game_shares_the_clock_and_freezes_it_on_resignation() -> anyhow::Result<()> {
+    let (_server, mut alice, mut bob, _) = room().await?;
+    for (by_alice, command) in [
+        (true, ActivityCommand::Start { activity: ActivityKind::Chess }),
+        (true, ActivityCommand::ChessTime { base_seconds: 180, increment_seconds: 2 }),
+        (false, ActivityCommand::ChessSit { color: ChessColor::Black }),
+        (true, ActivityCommand::ChessMove { uci: "e2e4".into() }),
+        (false, ActivityCommand::ChessResign),
+    ] {
+        let moving = matches!(command, ActivityCommand::ChessMove { .. });
+        let playing = moving || matches!(command, ActivityCommand::ChessSit { .. });
+        send(if by_alice { &alice } else { &bob }, command).await?;
+        let snapshot = state(&mut alice).await?.unwrap();
+        assert_eq!(snapshot, state(&mut bob).await?.unwrap());
+        let RoomActivity::Chess(game) = snapshot.activity else { panic!("missing chess game") };
+        let clock = game.clock.unwrap();
+        assert_eq!(clock.deadline_ms.is_some(), playing);
+        if moving {
+            assert_eq!(game.turn, ChessColor::Black);
+            assert_eq!(clock.increment_seconds, 2);
+            assert!(clock.white_ms <= 182_000 && clock.white_ms > 0);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_chess_game_is_played_to_mate() -> anyhow::Result<()> {
     let (_server, mut alice, mut bob, mut carol) = room().await?;
     send(&alice, ActivityCommand::Start { activity: ActivityKind::Chess }).await?;

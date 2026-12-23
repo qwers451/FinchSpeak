@@ -308,13 +308,25 @@ export type ChessEnd = 'checkmate' | 'resignation' | 'stalemate' | 'repetition' 
 export type ActivityCommand =
   | { kind: 'start'; activity: ActivityKind }
   | { kind: 'close' | 'chess_stand' | 'chess_resign' | 'chess_draw' | 'chess_decline_draw' | 'chess_rematch' | 'wheel_spin' }
+  | { kind: 'chess_time'; base_seconds: number; increment_seconds: number }
   | { kind: 'chess_sit'; color: ChessColor }
   | { kind: 'chess_move'; uci: string }
   | { kind: 'wheel_set'; options: string[] }
   | { kind: 'melody_start'; rounds: number }
   | { kind: 'melody_answer'; round: number; option: number };
 
+export interface ChessClock {
+  base_seconds: number;
+  increment_seconds: number;
+  white_ms: number;
+  black_ms: number;
+  deadline_ms: number | null;
+  flagged: ChessColor | null;
+  rematch: ChessColor | null;
+}
+
 export interface ChessState {
+  clock?: ChessClock | null;
   white: string | null;
   black: string | null;
   fen: string;

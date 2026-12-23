@@ -94,7 +94,10 @@ export function activity(name: string): RoomActivityState | null {
   const wrap = (state: RoomActivityState['activity']): RoomActivityState => ({ activity_id: 'a-1', started_by: 'u-01', activity: state });
   const options = ['Пицца', 'Суши', 'Очень длинный вариант для проверки', 'Шаурма', 'Борщ'];
   switch (name) {
-    case 'chess': return wrap({ kind: 'chess', ...chess });
+    case 'chess': return wrap({ kind: 'chess', ...chess, clock: {
+      base_seconds: 180, increment_seconds: 2, white_ms: 154000, black_ms: 127000,
+      deadline_ms: Date.now() + 154000, flagged: null, rematch: null,
+    } });
     case 'chess-end': return wrap({ kind: 'chess', ...chess, white: 'u-07', black: 'u-00', legal: [], result: { winner: 'white', reason: 'checkmate' } });
     case 'wheel': return wrap({ kind: 'wheel', options, spin: null });
     case 'wheel-24': return wrap({ kind: 'wheel', options: Array.from({ length: 24 }, (_, i) => `Вариант номер ${i + 1}`), spin: null });

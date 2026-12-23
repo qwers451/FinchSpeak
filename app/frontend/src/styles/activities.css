@@ -40,8 +40,51 @@
 .chess-square.target::after { content: ""; position: absolute; width: 30%; height: 30%; border-radius: 50%; background: rgba(20, 60, 30, .42); }
 .chess-square.target.taken::after { width: 88%; height: 88%; background: none; border: 4px solid rgba(20, 60, 30, .5); box-sizing: border-box; }
 .chess-piece { width: 98%; height: 98%; pointer-events: none; display: block; user-select: none; filter: drop-shadow(0 1.5px 0 #161c2226); }
-.chess-capture { position: absolute; width: 12.5%; height: 12.5%; pointer-events: none; z-index: 2; animation: chess-take 185ms ease-in both; }
-@keyframes chess-take { 30% { opacity: 1; transform: scale(1); } 100% { opacity: 0; transform: scale(.72); } }
+.chess-piece g { transform-origin: 50% 88%; transform-box: view-box; }
+.chess-square.moving:focus-visible { z-index: auto; }
+.chess-square.moving .chess-piece { position: relative; z-index: 3; overflow: visible; }
+.chess-fx { display: contents; pointer-events: none; }
+.chess-capture, .chess-pawn-flight, .chess-hit {
+  position: absolute; width: 12.5%; height: 12.5%; display: grid; place-items: center; pointer-events: none;
+}
+.chess-capture { z-index: 2; }
+.chess-pawn-flight { z-index: 3; }
+.chess-pawn-flight svg { overflow: visible; opacity: 0; }
+.chess-hit { z-index: 4; }
+.chess-hit i { position: absolute; inset: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .chess-square.selected .chess-piece {
+    transition: transform var(--motion-small) var(--ease-out);
+  }
+  :root:not([data-reduce-motion="true"]) .chess-capture {
+    animation: chess-take var(--travel) linear both;
+  }
+  :root:not([data-reduce-motion="true"]) .chess-hit::before {
+    content: ""; position: absolute; inset: 6%; border: 2px solid #fffad8; border-radius: 50%;
+    animation: chess-ring var(--motion-panel) var(--ease-out) calc(var(--travel) * .68) both;
+  }
+  :root:not([data-reduce-motion="true"]) .chess-hit i::after {
+    content: ""; position: absolute; left: 47%; top: 43%; width: 6%; height: 16%;
+    border-radius: 100px; background: #fffdeb; box-shadow: 0 1px 2px #533c2266;
+    animation: chess-spark var(--motion-panel) var(--ease-out) calc(var(--travel) * .68) both;
+  }
+  .chess-hit.crown i:nth-child(odd)::after { background: #ffca44; height: 20%; }
+}
+@keyframes chess-take {
+  0%, 45% { opacity: 1; transform: scale(1); }
+  62% { opacity: 1; transform: rotate(7deg) scale(1.08); }
+  87%, 100% { opacity: 0; transform: rotate(16deg) scale(.68); }
+}
+@keyframes chess-ring {
+  from { opacity: 0; transform: scale(.6); }
+  20% { opacity: .9; }
+  to { opacity: 0; transform: scale(1.45); }
+}
+@keyframes chess-spark {
+  from { opacity: 0; transform: translateY(-170%) scale(.5); }
+  25% { opacity: 1; transform: translateY(-300%) scale(1); }
+  to { opacity: 0; transform: translateY(-430%) scale(.45); }
+}
 .chess-piece.white { color: #fffdf5; --piece-edge: #292d32; --piece-detail: #46474b; }
 .chess-piece.black { color: #30353c; --piece-edge: #161a20; --piece-detail: #d6dbe3; }
 .chess-square.selected .chess-piece { transform: translateY(-4%) scale(1.04); }
@@ -60,6 +103,33 @@
 .chess-promotion .chess-piece { width: 90%; }
 .chess-info { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .chess-seat { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 10px; background: var(--bg-card); border: 1px solid var(--line-soft); border-radius: var(--r-md); min-width: 0; }
+.chess-time { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--text-2); }
+.chess-presets { flex: 1 0 100%; display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.chess-presets button {
+  padding: 0; min-height: 32px; background: var(--bg-card); border-radius: var(--r-sm); border: 1px solid var(--line);
+  color: var(--text); font: 600 13px/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.chess-presets button:first-child { font-size: 20px; }
+.chess-presets button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--yellow) 14%, var(--bg-card)); color: var(--yellow); border-color: currentColor;
+}
+.chess-presets button:focus-visible { outline: 2px solid var(--yellow); outline-offset: 1px; }
+@media (hover: hover) and (pointer: fine) {
+  .chess-presets button:hover { border-color: var(--yellow); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .chess-presets button { transition: transform var(--motion-small) var(--ease-out); }
+  :root:not([data-reduce-motion="true"]) .chess-presets button:active { transform: scale(.95); }
+}
+.chess-time strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.chess-seat .btn.sm:not(.icon-only):has(+ .chess-clock) { padding-inline: 7px; font-size: 12px; }
+.chess-seat:has(.chess-clock) { gap: 6px; padding-inline: 8px; }
+.chess-clock {
+  flex: none; margin-left: auto; padding: 3px 6px; background: var(--bg-deep); border-radius: var(--r-xs);
+  font: 700 16px/1.25 var(--font-ui); font-variant-numeric: tabular-nums; color: var(--text);
+}
+.chess-seat.active .chess-clock { color: var(--yellow); }
+.chess-seat .chess-clock.urgent { color: var(--red); background: color-mix(in srgb, var(--red) 10%, var(--bg-deep)); }
 .chess-seat.active { border-color: var(--yellow); }
 .chess-side { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 1px solid var(--text-3); }
 .chess-side.white { background: #FFFDF6; }

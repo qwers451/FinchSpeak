@@ -3,7 +3,10 @@
 use cozy_chess::util::{display_san_move, display_uci_move, parse_uci_move};
 use cozy_chess::{Board, Color, Move, Piece};
 use finch_protocol::activities::{ChessColor, ChessEnd, ChessResult, ChessState};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+use super::clock::Clock;
 
 use crate::error::ServerError;
 
@@ -22,6 +25,7 @@ pub struct ChessGame {
     last: Option<String>,
     draw_offer: Option<ChessColor>,
     result: Option<ChessResult>,
+    clock: Clock,
 }
 
 fn color(color: Color) -> ChessColor {
@@ -57,7 +61,39 @@ impl ChessGame {
     }
 
     pub fn in_progress(&self) -> bool {
-        self.result.is_none() && !self.moves.is_empty()
+        self.result.is_none() && (!self.moves.is_empty() || self.remaining().is_some())
+    }
+
+    pub fn time_control(&mut self, user: Uuid, base: u16, increment: u8) -> Result<(), ServerError> {
+        if !self.is_player(user) || (self.white.is_some() && self.black.is_some()) {
+            return refuse("Choose the time before your opponent sits down");
+        }
+        if !matches!((base, increment), (0 | 60 | 180 | 300 | 600, 0) | (180, 2) | (300, 3) | (900, 10)) {
+            return refuse("Invalid time control");
+        }
+        self.clock = Clock::new(base, increment);
+        Ok(())
+    }
+
+    pub fn remaining(&self) -> Option<Duration> {
+        self.clock.remaining(Instant::now())
+    }
+
+    pub fn update_clock(&mut self, now: Instant) {
+        let running = self.white.is_some() && self.black.is_some() && self.result.is_none();
+        self.clock.update(color(self.board.side_to_move()), running, now);
+    }
+
+    pub fn expire(&mut self, now: Instant) -> bool {
+        let Some(loser) = self.clock.expire(now) else { return false };
+        let other = !self.board.side_to_move();
+        let pieces = self.board.colors(other) & !self.board.pieces(Piece::King);
+        // A bare king can never deliver mate. A flag then ends the game in a draw.
+        let winner = (!pieces.is_empty()).then_some(loser.other());
+        let reason = if winner.is_some() { ChessEnd::Resignation } else { ChessEnd::InsufficientMaterial };
+        self.result = Some(ChessResult { winner, reason });
+        self.draw_offer = None;
+        true
     }
 
     fn side_of(&self, user: Uuid) -> Option<ChessColor> {
@@ -93,6 +129,9 @@ impl ChessGame {
         if self.in_progress() {
             return refuse("The game has already started");
         }
+        if self.clock.enabled() && self.result.is_some() {
+            return refuse("The game is over");
+        }
         if self.seat(side).is_some_and(|holder| holder != user) {
             return refuse("That seat is taken");
         }
@@ -117,7 +156,13 @@ impl ChessGame {
 
     /// A fresh board; the seats stay.
     fn reset(&mut self) {
-        *self = Self { white: self.white, black: self.black, positions: vec![Board::default()], ..Default::default() };
+        *self = Self {
+            white: self.white,
+            black: self.black,
+            positions: vec![Board::default()],
+            clock: self.clock.fresh(),
+            ..Default::default()
+        };
     }
 
     pub fn play(&mut self, user: Uuid, uci: &str) -> Result<(), ServerError> {
@@ -197,6 +242,12 @@ impl ChessGame {
         if self.result.is_none() {
             return refuse("The game is not over yet");
         }
+        if self.clock.enabled() && let Some(side) = self.side_of(user)
+            && self.clock.rematch != Some(side.other())
+        {
+            self.clock.rematch = Some(side);
+            return Ok(());
+        }
         std::mem::swap(&mut self.white, &mut self.black);
         self.reset();
         Ok(())
@@ -226,6 +277,7 @@ impl ChessGame {
             last: self.last.clone(),
             draw_offer: self.draw_offer,
             result: self.result.clone(),
+            clock: Some(self.clock.snapshot()),
         }
     }
 }
@@ -251,6 +303,58 @@ mod tests {
     fn set(game: &mut ChessGame, fen: &str) {
         game.board = fen.parse().unwrap();
         game.positions = vec![game.board.clone()];
+    }
+
+    #[test]
+    fn timed_game_has_a_fixed_deadline_and_a_confirmed_rematch() {
+        let white = Uuid::new_v4();
+        let black = Uuid::new_v4();
+        let mut game = ChessGame::new(white);
+        assert!(game.time_control(black, 180, 2).is_err());
+        assert!(game.time_control(white, 1, 255).is_err());
+        game.time_control(white, 180, 2).unwrap();
+        let start = Instant::now();
+        game.update_clock(start);
+        assert_eq!(game.remaining(), None);
+        game.sit(black, ChessColor::Black).unwrap();
+        game.update_clock(start);
+        assert!(game.stand(white).is_err());
+        assert!(game.time_control(white, 60, 0).is_err());
+        game.draw(black).unwrap();
+        game.update_clock(start + Duration::from_secs(3));
+        assert!(game.play(white, "a2a6").is_err());
+        game.play(white, "e2e4").unwrap();
+        game.update_clock(start + Duration::from_secs(7));
+        assert_eq!(game.state().clock.unwrap().white_ms, 175_000);
+        assert!(!game.expire(start + Duration::from_millis(186_999)));
+        assert!(game.expire(start + Duration::from_secs(187)));
+        let state = game.state();
+        assert_eq!(state.result.unwrap().winner, Some(ChessColor::White));
+        assert_eq!(state.clock.as_ref().unwrap().black_ms, 0);
+        assert_eq!(state.clock.unwrap().flagged, Some(ChessColor::Black));
+        assert!(state.legal.is_empty());
+        assert!(game.play(black, "e7e5").is_err());
+        assert!(game.sit(white, ChessColor::White).is_err());
+        game.rematch(white).unwrap();
+        game.rematch(white).unwrap();
+        assert!(game.state().result.is_some());
+        game.rematch(black).unwrap();
+        assert_eq!(game.state().white, Some(black));
+        let clock = game.state().clock.unwrap();
+        assert_eq!((clock.white_ms, clock.black_ms), (180_000, 180_000));
+        assert_eq!((clock.rematch, clock.flagged), (None, None));
+    }
+
+    #[test]
+    fn flag_against_a_lone_king_is_a_draw() {
+        let (mut game, _, _) = game();
+        set(&mut game, "4k3/8/8/8/8/8/8/R3K3 w - - 0 1");
+        let now = Instant::now();
+        game.clock = Clock::new(60, 0);
+        game.update_clock(now);
+        assert!(game.expire(now + Duration::from_secs(60)));
+        assert_eq!(game.state().result.unwrap().winner, None);
+        assert_eq!(game.remaining(), None);
     }
 
     #[test]

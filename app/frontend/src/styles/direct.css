@@ -8,7 +8,16 @@
   width: 100%; padding: 10px; border-radius: var(--r-sm); text-align: left;
 }
 .dm-entry { font-size: 14px; font-weight: 600; margin: 4px 0 8px; }
-.dm-entry:hover, .dm-contact:hover { background: var(--bg-hover); }
+@media (hover: hover) and (pointer: fine) {
+  .dm-entry:hover, .dm-contact:hover { background: var(--bg-hover); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) :is(.dm-entry, .dm-contact) {
+    transition: background-color var(--motion-small) var(--ease-out), transform var(--motion-small) var(--ease-out);
+  }
+  :root:not([data-reduce-motion="true"]) :is(.dm-entry, .dm-contact):active { transform: scale(.985); }
+}
+.dm-entry:focus-visible, .dm-contact:focus-visible { outline: 2px solid var(--yellow); outline-offset: -2px; }
 .dm-entry .ic { color: var(--yellow); }
 .dm-contact[aria-pressed="true"] { background: color-mix(in srgb, var(--yellow) 13%, var(--bg-panel)); }
 .dm-count { background: var(--yellow); color: #251c0f; font-size: 11px; font-weight: 800; border-radius: 12px; min-width: 19px; padding: 2px 6px; text-align: center; }

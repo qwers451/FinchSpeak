@@ -2,10 +2,11 @@
 //! The state lives with the room and disappears with it; clients only draw what they are sent.
 
 mod chess;
+mod clock;
 mod melody;
 mod wheel;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use finch_protocol::activities::{ActivityCommand, ActivityKind, RoomActivity, RoomActivityState, WheelState};
 use finch_protocol::messages::ServerMessage;
@@ -41,7 +42,7 @@ struct Active {
 #[derive(Default)]
 pub struct RoomActivities {
     active: Option<Active>,
-    /// Ends the current phase of "Guess the melody".
+    /// Ends a melody phase or a chess turn.
     timer: Option<tokio::task::AbortHandle>,
     /// Bumped with every change, so a timer that fires late does nothing.
     revision: u64,
@@ -196,6 +197,12 @@ fn apply(
         return Ok(());
     }
     let active = slot.active.as_mut().ok_or_else(no_activity)?;
+    // A move can beat a delayed timer task into the lock, but never the deadline.
+    let instant = Instant::now();
+    if let Game::Chess(game) = &mut active.game && game.expire(instant) {
+        slot.cancel_timer();
+        return Ok(());
+    }
     match command {
         ActivityCommand::Close => {
             if !active.may_close(user, staff, people, now) {
@@ -204,6 +211,9 @@ fn apply(
             slot.active = None;
         }
         ActivityCommand::ChessSit { color } => active.chess()?.sit(user, color)?,
+        ActivityCommand::ChessTime { base_seconds, increment_seconds } => {
+            active.chess()?.time_control(user, base_seconds, increment_seconds)?;
+        }
         ActivityCommand::ChessStand => active.chess()?.stand(user)?,
         ActivityCommand::ChessMove { uci } => active.chess()?.play(user, &uci)?,
         ActivityCommand::ChessResign => active.chess()?.resign(user)?,
@@ -221,6 +231,9 @@ fn apply(
             }
         }
         ActivityCommand::Start { .. } => {}
+    }
+    if let Some(Active { game: Game::Chess(game), .. }) = &mut slot.active {
+        game.update_clock(instant);
     }
     slot.cancel_timer();
     Ok(())
@@ -247,17 +260,21 @@ pub async fn send_state(sessions: &SessionManager, peer_id: u32) {
     }
 }
 
-/// "Guess the melody" moves on by the clock: wait for the end of the phase, then begin the next.
+/// Schedule one wakeup per deadline, without broadcasting clock ticks.
 fn arm_timer(sessions: &SessionManager, short: u32) {
     let Some(mut room) = sessions.voice_rooms.get_mut(&short) else { return };
     let slot = &mut room.activities;
-    let Some(Active { game: Game::Melody(game), .. }) = &slot.active else { return };
-    let Some(wait) = game.remaining(now_ms()) else { return };
+    let Some(active) = &slot.active else { return };
+    let Some(wait) = (match &active.game {
+        Game::Chess(game) => game.remaining(),
+        Game::Melody(game) => game.remaining(now_ms()).map(Duration::from_millis),
+        Game::Wheel(_) => None,
+    }) else { return };
     slot.cancel_timer();
     let revision = slot.revision;
     let sessions = sessions.clone();
     let timer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(wait)).await;
+        tokio::time::sleep(wait).await;
         let _order = sessions.activity_order.lock().await;
         {
             let Some(mut room) = sessions.voice_rooms.get_mut(&short) else { return };
@@ -267,8 +284,12 @@ fn arm_timer(sessions: &SessionManager, short: u32) {
             }
             // This task is the timer: forget it, so that changing the slot does not abort it.
             slot.timer = None;
-            let Some(Active { game: Game::Melody(game), .. }) = &mut slot.active else { return };
-            game.advance(now_ms());
+            let Some(active) = &mut slot.active else { return };
+            match &mut active.game {
+                Game::Chess(game) => { game.expire(Instant::now()); }
+                Game::Melody(game) => game.advance(now_ms()),
+                Game::Wheel(_) => return,
+            }
         }
         publish(&sessions, short).await;
         arm_timer(&sessions, short);

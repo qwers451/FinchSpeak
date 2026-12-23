@@ -5,8 +5,10 @@ import { personName } from '../../stores/ringStore';
 import { sendActivity } from '../../stores/roomActivityStore';
 import type { ChessColor, ChessEnd, ChessState } from '../../types';
 import { Avatar, Button } from '../../ui';
+import { PlayerTime, TimeControl } from './ChessClock';
 import { ChessPiece } from './ChessPiece';
-import { isDark, movePaths, moveRows, piecesOf, squaresFor, targetsOf, type Piece, type PieceKind } from './chessBoard';
+import { isDark, moveRows, piecesOf, squaresFor, targetsOf, type PieceKind } from './chessBoard';
+import { planMotion, playMotion, type ChessMotion } from './chessMotion';
 
 const BOARDS = ['Meadow', 'Walnut', 'Lagoon', 'Dusk'] as const;
 type Board = typeof BOARDS[number];
@@ -31,18 +33,26 @@ export function ChessView(props: { state: ChessState }) {
     setTheme(name);
     try { localStorage.setItem(BOARD_KEY, name); } catch { /* Current board still works. */ }
   };
-  const [captured, setCaptured] = createSignal<{ square: string; piece: Piece }>();
-  let fade: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(fade));
+  const [flight, setFlight] = createSignal<ChessMotion>();
+  let cleanup: (() => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function stopMotion() {
+    clearTimeout(timer);
+    cleanup?.();
+    cleanup = undefined;
+    setFlight(undefined);
+  }
+  onCleanup(stopMotion);
   let board!: HTMLDivElement;
   let sheet: HTMLOListElement | undefined;
 
   const me = () => currentUser()?.id;
   const mySide = (): ChessColor | null => (props.state.white === me() ? 'white' : props.state.black === me() ? 'black' : null);
   const pieces = createMemo(() => piecesOf(props.state.fen));
-  const bottom = (): ChessColor => ((mySide() === 'black') !== flipped() ? 'black' : 'white');
+  const bottom = createMemo<ChessColor>(() => (mySide() === 'black') !== flipped() ? 'black' : 'white');
   const squares = createMemo(() => squaresFor(bottom()));
   const started = () => props.state.moves.length > 0;
+  const timed = () => !!props.state.clock?.base_seconds;
   const running = () => !props.state.result && !!props.state.white && !!props.state.black;
   const myTurn = () => running() && mySide() === props.state.turn;
   const targets = createMemo(() => { const from = selected(); return from && myTurn() ? targetsOf(props.state.legal, from) : []; });
@@ -50,41 +60,34 @@ export function ChessView(props: { state: ChessState }) {
 
   // A new position: whatever I had picked up is stale.
   createEffect(on(() => [props.state.fen, props.state.moves.length] as const, ([fen, count], previous) => {
-    if (previous?.[0] === fen) return;
-    clearTimeout(fade);
-    setCaptured(undefined);
+    if (previous?.[0] === fen) {
+      if (!myTurn()) { setSelected(null); setPromoting(null); }
+      return;
+    }
+    stopMotion();
     if (previous && count === previous[1] + 1 && props.state.last
       && document.documentElement.dataset.reduceMotion !== 'true'
       && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-      const paths = movePaths(previous[0], props.state.last);
-      // The captured pawn in en passant is beside the moving pawn, not on the destination.
-      const before = piecesOf(previous[0]);
-      const lost = Object.keys(before).find(square => before[square].color !== before[paths[0]?.from]?.color
-        && pieces()[square]?.color !== before[square].color);
-      if (paths.length && lost) {
-        setCaptured({ square: lost, piece: before[lost] });
-        fade = setTimeout(() => setCaptured(undefined), 190);
+      const move = planMotion(previous[0], fen, props.state.last);
+      if (move) {
+        setFlight(move);
+        queueMicrotask(() => {
+          if (!board?.isConnected || flight() !== move) return;
+          cleanup = playMotion(board, move);
+          timer = setTimeout(stopMotion, move.duration + 160);
+        });
       }
-      queueMicrotask(() => {
-        if (!board?.isConnected || props.state.fen !== fen) return;
-        for (const { from, to } of paths) {
-          const start = board.querySelector<HTMLElement>(`[data-square="${from}"]`);
-          const end = board.querySelector<HTMLElement>(`[data-square="${to}"]`);
-          const piece = end?.querySelector('svg');
-          if (!start || !end || !piece?.animate) continue;
-          const x = start.offsetLeft - end.offsetLeft;
-          const y = start.offsetTop - end.offsetTop;
-          piece.getAnimations?.().forEach(animation => animation.cancel());
-          piece.animate([{ transform: `translate(${x}px,${y}px)` }, { transform: 'translate(0,0)' }],
-            { duration: 195, easing: 'cubic-bezier(.2,.7,.2,1)' });
-          end.animate([{ zIndex: '3' }, { zIndex: '3' }], { duration: 195 });
-        }
-      });
     }
     setSelected(null);
     setPromoting(null);
     queueMicrotask(() => { if (sheet) sheet.scrollTop = sheet.scrollHeight; });
   }));
+
+  createEffect(on(bottom, stopMotion, { defer: true }));
+  const location = (square: string) => {
+    const pos = squares().indexOf(square);
+    return { left: (pos % 8) * 12.5 + '%', top: Math.floor(pos / 8) * 12.5 + '%' };
+  };
 
   const play = (uci: string) => { setSelected(null); setPromoting(null); void sendActivity({ kind: 'chess_move', uci }); };
 
@@ -126,11 +129,14 @@ export function ChessView(props: { state: ChessState }) {
           {(id) => (<>
             <Avatar name={personName(id())} id={id()} size={24} />
             <span class="grow trunc fs13">{personName(id())}</span>
-            <Show when={id() === me() && !started()}>
+            <Show when={id() === me() && (props.state.result || (!started() && !props.state.clock?.deadline_ms))}>
               <Button size="sm" variant="ghost" iconOnly icon="x" label={t('Stand up')} onClick={() => void sendActivity({ kind: 'chess_stand' })} />
             </Show>
           </>)}
         </Show>
+        <Show when={timed() && props.state.clock}>{clock =>
+          <PlayerTime clock={clock()} side={seat.color} turn={props.state.turn} />
+        }</Show>
       </div>
     );
   };
@@ -146,6 +152,7 @@ export function ChessView(props: { state: ChessState }) {
                 type="button"
                 class="chess-square"
                 classList={{
+                  moving: flight()?.paths.some(path => path.to === square),
                   dark: isDark(square), selected: selected() === square, target: targets().includes(square), taken: targets().includes(square) && !!piece(),
                   last: !!props.state.last && (props.state.last.startsWith(square) || props.state.last.slice(2, 4) === square), check: checked() === square,
                 }}
@@ -160,13 +167,27 @@ export function ChessView(props: { state: ChessState }) {
               </button>
             );
           }}</For>
-          <Show when={captured()} keyed>{taken => {
-            const position = () => squares().indexOf(taken.square);
-            return <span class="chess-capture" aria-hidden="true"
-              style={{ left: (position() % 8) * 12.5 + '%', top: Math.floor(position() / 8) * 12.5 + '%' }}>
-              <ChessPiece {...taken.piece} />
-            </span>;
-          }}</Show>
+          <Show when={flight()} keyed>{move => (
+            <div class="chess-fx" aria-hidden="true" style={{ '--travel': move.duration + 'ms' }}>
+              <Show when={move.captured}>{taken => (
+                <span class="chess-capture" style={location(taken().square)}>
+                  <ChessPiece {...taken().piece} />
+                </span>
+              )}</Show>
+              <Show when={move.promotion}>{pawn => (
+                <span class="chess-pawn-flight" style={location(move.landing)}>
+                  <ChessPiece {...pawn()} />
+                </span>
+              )}</Show>
+              <Show when={move.captured || move.promotion || props.state.check}>
+                <span class="chess-hit" classList={{ crown: !!move.promotion }} style={location(move.landing)}>
+                  <For each={[0, 60, 120, 180, 240, 300]}>{angle =>
+                    <i style={{ transform: `rotate(${angle}deg)` }} />
+                  }</For>
+                </span>
+              </Show>
+            </div>
+          )}</Show>
         </div>
         <Show when={promoting()}>{(move) => (
           <div class="chess-promotion" role="group" aria-label={t('Promote the pawn to')}>
@@ -186,10 +207,13 @@ export function ChessView(props: { state: ChessState }) {
               aria-pressed={theme() === name} onClick={() => chooseTheme(name)} />
           )}</For>
         </div>
+        <Show when={props.state.clock}>{clock =>
+          <TimeControl clock={clock()} editable={!!mySide() && (!props.state.white || !props.state.black)} />
+        }</Show>
         <Seat color={bottom() === 'white' ? 'black' : 'white'} />
         <div class="chess-status" role="status">
           <strong>{status()}</strong>
-          <Show when={props.state.result}>{(result) => <span class="t3 fs12">{t(ENDS[result().reason])}</span>}</Show>
+          <Show when={props.state.result}>{(result) => <span class="t3 fs12">{t(props.state.clock?.flagged ? (result().winner ? 'Time expired' : 'Time expired without mating material') : ENDS[result().reason])}</span>}</Show>
         </div>
         <ol class="chess-moves" ref={sheet} aria-label={t('Moves')}>
           <For each={moveRows(props.state.moves)}>{(row) => <li><span class="t3">{row.number}.</span><span>{row.white}</span><span>{row.black}</span></li>}</For>
@@ -213,7 +237,10 @@ export function ChessView(props: { state: ChessState }) {
         </Show>
         <div class="activity-actions">
           <Show when={mySide() && props.state.result}>
-            <Button size="sm" variant="primary" icon="refresh" onClick={() => void sendActivity({ kind: 'chess_rematch' })}>{t('Rematch')}</Button>
+            <Button size="sm" variant="primary" icon="refresh" disabled={props.state.clock?.rematch === mySide()}
+              onClick={() => void sendActivity({ kind: 'chess_rematch' })}>
+              {t(props.state.clock?.rematch ? (props.state.clock.rematch === mySide() ? 'Rematch offered' : 'Accept rematch') : 'Rematch')}
+            </Button>
           </Show>
           <Button size="sm" variant="ghost" onClick={() => setFlipped(!flipped())}>{t('Flip the board')}</Button>
         </div>

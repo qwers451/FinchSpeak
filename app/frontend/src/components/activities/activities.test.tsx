@@ -10,6 +10,8 @@ import { setActiveVoiceChannel } from '../../stores/voiceStore';
 import { toasts } from '../../ui/toastStore';
 import type { RoomActivityState } from '../../types';
 import { ActivityWindow } from './ActivityWindow';
+import { clockText } from './ChessClock';
+import { planMotion } from './chessMotion';
 import { movePaths, moveRows, piecesOf, squaresFor, targetsOf } from './chessBoard';
 import { restingAngle } from './WheelView';
 
@@ -53,6 +55,64 @@ it('reads a position and the moves of a piece', () => {
   expect(moveRows(['e4', 'e5', 'Nf3'])).toEqual([{ number: 1, white: 'e4', black: 'e5' }, { number: 2, white: 'Nf3', black: undefined }]);
 });
 
+it('keeps clocks readable near zero and only ticks for the active player', () => {
+  expect([0, 1, 9900, 10000, 60000, 901000].map(clockText)).toEqual(['0:00.0', '0:00.1', '0:09.9', '0:10', '1:00', '15:01']);
+  vi.useFakeTimers();
+  try {
+    const state = activity('chess')!;
+    if (state.activity.kind !== 'chess') throw new Error('Missing fixture');
+    const clock = { ...state.activity.clock!, deadline_ms: Date.now() + 10100 };
+    show({ ...state, activity: { ...state.activity, clock } });
+    const time = (side: string) => document.querySelector(`.chess-clock[data-side="${side}"]`)!;
+    expect(time('white').textContent).toBe('0:11');
+    expect(time('black').textContent).toBe('2:07');
+    expect(document.querySelector('.chess-presets')).toBeNull();
+    vi.advanceTimersByTime(400);
+    expect(time('white').textContent).toBe('0:09.7');
+    expect(time('white').classList.contains('urgent')).toBe(true);
+    vi.advanceTimersByTime(12000);
+    expect(time('white').textContent).toBe('0:00.0');
+    expect(time('black').textContent).toBe('2:07');
+    show({ ...state, activity: { ...state.activity, clock: { ...clock, flagged: 'white', deadline_ms: null, white_ms: 0 },
+      result: { winner: 'black', reason: 'resignation' }, legal: [] } });
+    expect(document.querySelector('.chess-status')?.textContent).toContain(t('Time expired'));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('lets the seated player choose the time before the opponent joins', () => {
+  const state = activity('chess')!;
+  if (state.activity.kind !== 'chess') throw new Error('Missing fixture');
+  const lobby = { ...state.activity, moves: [], black: null, legal: [], clock: { ...state.activity.clock!, deadline_ms: null } };
+  show({ ...state, activity: lobby });
+  expect(document.querySelectorAll('.chess-presets button')).toHaveLength(8);
+  expect(document.querySelector('.chess-presets [aria-pressed="true"]')?.textContent).toBe('3+2');
+  button('5+3')!.click();
+  expect(api.roomActivity).toHaveBeenCalledWith({ kind: 'chess_time', base_seconds: 300, increment_seconds: 3 });
+  show({ ...state, activity: { ...lobby, clock: undefined } });
+  expect(document.querySelector('.chess-time')).toBeNull();
+});
+
+it('skips arcade effects when reduced motion is requested', async () => {
+  const state = activity('chess')!;
+  if (state.activity.kind !== 'chess') throw new Error('Missing fixture');
+  const root = document.documentElement;
+  const previous = root.dataset.reduceMotion;
+  root.dataset.reduceMotion = 'true';
+  try {
+    show(state);
+    show({ ...state, activity: { ...state.activity, last: 'f3e5', moves: [...state.activity.moves, 'Nxe5'],
+      fen: state.activity.fen.replace('/4p3/', '/4N3/').replace('/5N2/', '/8/') } });
+    await Promise.resolve();
+    expect(document.querySelector('.chess-fx')).toBeNull();
+    expect(square('e5').querySelector('svg.white')).toBeTruthy();
+  } finally {
+    if (previous == null) delete root.dataset.reduceMotion;
+    else root.dataset.reduceMotion = previous;
+  }
+});
+
 it('starts the game that was picked', () => {
   document.querySelector<HTMLButtonElement>('.activity-choice')!.click();
   expect(api.roomActivity).toHaveBeenCalledWith({ kind: 'start', activity: 'chess' });
@@ -61,6 +121,18 @@ it('starts the game that was picked', () => {
 it('plans both pieces on castling and one on promotion', () => {
   expect(movePaths('8/8/8/8/8/8/8/4K2R', 'e1g1')).toEqual([{ from: 'e1', to: 'g1' }, { from: 'h1', to: 'f1' }]);
   expect(movePaths('8/1P6/8/8/8/8/8/8', 'b7b8q')).toEqual([{ from: 'b7', to: 'b8' }]);
+});
+
+it('tracks the real capture square, promotions and the second castling piece', () => {
+  const ep = planMotion('8/8/8/3pP3/8/8/8/8', '8/8/3P4/8/8/8/8/8', 'e5d6');
+  expect(ep?.captured?.square).toBe('d5');
+  expect(ep?.landing).toBe('d6');
+  const crown = planMotion('r7/1P6/8/8/8/8/8/8', 'N7/8/8/8/8/8/8/8', 'b7a8n');
+  expect(crown?.promotion).toEqual({ kind: 'p', color: 'white' });
+  expect(crown?.captured?.piece.kind).toBe('r');
+  expect(crown?.jump).toBe(false);
+  expect(planMotion('8/8/8/8/8/8/8/4K2R', '8/8/8/8/8/8/8/5RK1', 'e1g1')?.paths[1])
+    .toEqual({ from: 'h1', to: 'f1' });
 });
 
 it('uses original vector pieces and saves a personal board color', () => {
@@ -90,6 +162,11 @@ it('animates a server-confirmed move, never the initial position', async () => {
     await Promise.resolve();
     expect(animate.mock.instances).toContain(square('e5').querySelector('svg'));
     expect(document.querySelector('.chess-capture svg.black')).toBeTruthy();
+    expect(document.querySelectorAll('.chess-hit i')).toHaveLength(6);
+    expect(animate.mock.instances).toContain(square('e5').querySelector('svg g'));
+    expect(animate.mock.calls[1][0][1].transform).toContain('translateY(-39%)');
+    button(t('Flip the board'))!.click();
+    expect(document.querySelector('.chess-fx')).toBeNull();
   } finally {
     if (prior) Object.defineProperty(Element.prototype, 'animate', prior);
     else Reflect.deleteProperty(Element.prototype, 'animate');

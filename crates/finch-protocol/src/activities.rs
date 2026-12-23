@@ -55,6 +55,7 @@ pub enum ActivityCommand {
     /// Take a seat (or change sides) before the first move.
     ChessSit { color: ChessColor },
     ChessStand,
+    ChessTime { base_seconds: u16, increment_seconds: u8 },
     /// A move in UCI notation: `e2e4`, `e7e8q`; castling is the king's move, `e1g1`.
     ChessMove { uci: String },
     ChessResign,
@@ -89,6 +90,19 @@ pub struct ChessResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChessClock {
+    pub base_seconds: u16,
+    pub increment_seconds: u8,
+    pub white_ms: u64,
+    pub black_ms: u64,
+    /// Estimated server wall time for display. The server adjudicates with a monotonic clock.
+    pub deadline_ms: Option<u64>,
+    /// A time forfeit uses the existing loss code for compatibility with older clients.
+    pub flagged: Option<ChessColor>,
+    pub rematch: Option<ChessColor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChessState {
     pub white: Option<Uuid>,
     pub black: Option<Uuid>,
@@ -103,6 +117,8 @@ pub struct ChessState {
     pub last: Option<String>,
     pub draw_offer: Option<ChessColor>,
     pub result: Option<ChessResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<ChessClock>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
