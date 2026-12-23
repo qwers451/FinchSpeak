@@ -3,9 +3,10 @@ import { t } from '../i18n';
 import { api } from '../services/api';
 import { appError, setAppError } from './notificationStore';
 import { endedShare, screenAudioSource, isSharing, loadScreenSources, screenAudioKey, screenSources, sharingInfo, startSharing, stopSharing, stopWatching, watchShare, watching } from './screenStore';
-import { shareStats } from './screenState';
+import { setSoundExclusionFailed, shareStats, soundExclusionFailed, stoppingShare } from './screenState';
 import { sessionHandlers, resetSessionState } from './sessionStore';
-import { allVoiceParticipants, setVoiceParticipants } from './voiceStore';
+import { allVoiceParticipants, joinVoice, setVoiceParticipants } from './voiceStore';
+import type { Channel } from '../types';
 import { clearToasts, toasts } from '../ui/toastStore';
 
 beforeEach(() => {
@@ -231,9 +232,9 @@ it('FS-043 handles an early audio failure only for the generation that started',
 it('AUD-018 the screen sound is requested only when asked for, and failures are shown', async () => {
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(7);
   await startSharing('monitor', 1);
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30, undefined, expect.any(Number), null, undefined);
   await startSharing('monitor', 1, true);
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, true, 'system', 30, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, true, 'system', 30, undefined, expect.any(Number), null, undefined);
   sessionHandlers['screen-audio-failed']({ generation: 7, reason: 'no output device' });
   expect(appError()).toContain('no output device');
 });
@@ -325,7 +326,7 @@ it('a room-changed end of our current share stops it without an error message', 
 it('a 60 FPS share that the computer cannot keep up with falls back to 30 and says so', async () => {
   const start = vi.spyOn(api, 'startScreenShare').mockResolvedValue(10);
   await startSharing('monitor', 1, false, 'DISPLAY1', 'system', 60);
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60, undefined, expect.any(Number), null, undefined);
   expect(sharingInfo()?.fps).toBe(60);
   sessionHandlers['screen-share-fps-fallback']({ generation: 10, fps: 30 });
   expect(sharingInfo()?.fps).toBe(30);
@@ -350,4 +351,82 @@ it('the live statistics of our share are kept, and stopping the share clears the
   expect(shareStats()).toBeNull();
   expect(sharingInfo()?.fps).toBe(60);
   expect(toasts()).toHaveLength(0);
+});
+
+it('our share counts as running until the native side confirms the stop', async () => {
+  vi.spyOn(api, 'startScreenShare').mockResolvedValue(50);
+  await startSharing('monitor', 1);
+  let confirm!: () => void;
+  const stop = vi.spyOn(api, 'stopScreenShare').mockImplementation(() => new Promise<void>((resolve) => { confirm = resolve; }));
+  const stopping = stopSharing();
+  void stopSharing();
+  expect(stop).toHaveBeenCalledTimes(1);
+  expect(isSharing()).toBe(true);
+  expect(stoppingShare()).toBe(true);
+  confirm();
+  await stopping;
+  expect(isSharing()).toBe(false);
+  expect(stoppingShare()).toBe(false);
+});
+
+it('a failed stop keeps the indicator and says so', async () => {
+  vi.spyOn(api, 'startScreenShare').mockResolvedValue(51);
+  await startSharing('monitor', 1);
+  vi.spyOn(api, 'stopScreenShare').mockRejectedValue('ipc failed');
+  await stopSharing();
+  expect(isSharing()).toBe(true);
+  expect(stoppingShare()).toBe(false);
+  expect(appError()).toContain('ipc failed');
+});
+
+it('a refusal ends the share even when it comes late', async () => {
+  vi.spyOn(api, 'startScreenShare').mockResolvedValue(52);
+  const stop = vi.spyOn(api, 'stopScreenShare').mockResolvedValue();
+  await startSharing('monitor', 1);
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+  sessionHandlers['server-error']({ code: 429, message: 'Wait 3 s; too many screen shares' });
+  expect(isSharing()).toBe(false);
+  expect(stop).toHaveBeenCalled();
+  const message = appError();
+  sessionHandlers['screen-share-ended']({ generation: 52, reason: 'refused' });
+  expect(appError()).toBe(message);
+});
+
+it('sound that cannot leave FinchSpeak out is not shared, and the person learns why', async () => {
+  vi.spyOn(api, 'startScreenShare').mockResolvedValue(53);
+  await startSharing('monitor', 1, true);
+  sessionHandlers['screen-audio-failed']({ generation: 53, reason: 'sound-exclusion-unavailable' });
+  expect(isSharing()).toBe(true);
+  expect(sharingInfo()?.audio).toBe(false);
+  expect(soundExclusionFailed()).toBe(true);
+  expect(appError()).toContain('could not leave FinchSpeak out');
+  setSoundExclusionFailed(false);
+});
+
+it('learns who shares when entering a room, unless fresher news has come', async () => {
+  const probe = vi.spyOn(api, 'probeScreenShares').mockResolvedValue();
+  vi.spyOn(api, 'joinVoiceChannel').mockResolvedValue(undefined);
+  sessionHandlers['screen-share-started']({ user_id: 'alice', peer_id: 20, width: 1, height: 1, fps: 30 });
+  await joinVoice({ id: 'room', short_id: 1, name: 'Room', channel_type: 'voice' } as Channel);
+  expect(probe).toHaveBeenCalledWith([['alice', 20], ['bob', 21]]);
+  const live = () => allVoiceParticipants().filter((p) => p.is_sharing).map((p) => p.peer_id);
+  // Alice stopped while we were outside; Bob started then.
+  sessionHandlers['screen-share-state']({ peer_id: 20, sharing: false });
+  sessionHandlers['screen-share-state']({ peer_id: 21, sharing: true });
+  expect(live()).toEqual([21]);
+  sessionHandlers['screen-share-stopped']({ peer_id: 21 });
+  sessionHandlers['screen-share-state']({ peer_id: 21, sharing: true });
+  expect(live()).toEqual([]);
+});
+
+it('subscribes again when video messages no longer arrive', async () => {
+  const subscribe = vi.spyOn(api, 'subscribeScreenShare').mockResolvedValue();
+  await watchShare('alice', 20);
+  sessionHandlers['screen-viewer-stuck']({ peer_id: 21 });
+  await Promise.resolve();
+  expect(subscribe).toHaveBeenCalledTimes(1);
+  sessionHandlers['screen-viewer-stuck']({ peer_id: 20 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(subscribe).toHaveBeenCalledTimes(2);
+  expect(watching()).toEqual({ user_id: 'alice', peer_id: 20 });
 });

@@ -9,15 +9,18 @@ import { screenAudioKey, setVolume, volumeFor } from '../../stores/volumeStore';
 import { Button, Icon, Slider, pushToast } from '../../ui';
 import { ENDED_AUTOCLOSE_MS, ViewerMachine, type ViewerSnapshot } from './viewerState';
 import { formatBitrate, formatNumber, t, unit } from '../../i18n';
-import { parseVideoChunk } from './videoChunk';
+import { h264Codec, parseVideoChunk } from './videoChunk';
 
-// Constrained Baseline, level 5.1: OpenH264 picks the real level itself and the SPS in the
-// stream is authoritative, but a low level here makes some decoders refuse 1080p and above.
+// Constrained Baseline, level 5.1, until the first key frame names the real profile and level.
+// A low level here makes some decoders refuse 1080p and above.
 const CODEC = 'avc1.42C033';
 /** The HUD fades out after this long without the mouse moving. */
 const HUD_HIDE_MS = 3000;
-/** Match the bounded native IPC burst. A dropped delta requires a fresh IDR. */
-const MAX_DECODE_QUEUE = 8;
+/** A queue this long is a burst when it empties quickly, and a decoder that falls behind when it stays. */
+const LONG_DECODE_QUEUE = 8;
+const LONG_QUEUE_MS = 250;
+/** More than the longest chain the native side releases at once. */
+const MAX_DECODE_QUEUE = 72;
 
 const INITIAL: ViewerSnapshot = { status: 'connecting', endReason: null, fps: 0, bitrateKbps: 0, width: 0, height: 0, wantKeyFrame: false };
 
@@ -42,6 +45,8 @@ function Viewer(props: { peerId: number; userId: string }) {
   let closed = false;
   let waitingForKey = true;
   let lastTimestamp = 0;
+  let codec = CODEC;
+  let queueLongSince: number | undefined;
   const machine = new ViewerMachine(performance.now());
   const [view, setView] = createSignal<ViewerSnapshot>(INITIAL);
   const [hud, setHud] = createSignal(true);
@@ -133,7 +138,28 @@ function Viewer(props: { peerId: number; userId: string }) {
         askForKeyFrame();
       },
     });
-    decoder.configure({ codec: CODEC, optimizeForLatency: true });
+    decoder.configure({ codec, optimizeForLatency: true });
+  };
+
+  /** Whether the decoder has been behind for longer than a burst takes. */
+  const decoderBehind = () => {
+    const queued = decoder?.decodeQueueSize ?? 0;
+    if (queued < LONG_DECODE_QUEUE) { queueLongSince = undefined; return false; }
+    queueLongSince ??= performance.now();
+    return queued >= MAX_DECODE_QUEUE || performance.now() - queueLongSince >= LONG_QUEUE_MS;
+  };
+
+  /** Tell the decoder about another profile. A key frame starts over anyway, so nothing is lost. */
+  const followProfile = (data: Uint8Array) => {
+    const actual = h264Codec(data);
+    if (!actual || actual === codec || !decoder || decoder.state !== 'configured') return;
+    codec = actual;
+    try {
+      decoder.configure({ codec, optimizeForLatency: true });
+    } catch (err) {
+      console.error('VideoDecoder.configure', codec, err);
+      codec = CODEC;
+    }
   };
 
   const showHud = () => {
@@ -202,11 +228,13 @@ function Viewer(props: { peerId: number; userId: string }) {
         machine.chunk(chunk.data.byteLength);
         if (!decoder || decoder.state !== 'configured') return;
         if (pageHidden()) { waitingForKey = true; return; }
-        if (decoder.decodeQueueSize >= MAX_DECODE_QUEUE) {
+        if (decoderBehind()) {
+          queueLongSince = undefined;
           resyncDecoder(!chunk.isKey);
           if (!chunk.isKey || !decoder || decoder.state !== 'configured') return;
         }
         if (waitingForKey && !chunk.isKey) return;
+        if (chunk.isKey) followProfile(chunk.data);
         // Real time in microseconds; it must strictly increase for the decoder.
         const now = chunk.timestamp !== undefined ? chunk.timestamp * 1000 : Math.round(performance.now() * 1000);
         const timestamp = now > lastTimestamp ? now : lastTimestamp + 1;
@@ -309,7 +337,7 @@ function Viewer(props: { peerId: number; userId: string }) {
   };
 
   const copyDetails = () => {
-    void navigator.clipboard?.writeText(`FinchSpeak viewer\ncodec: ${CODEC}\nVideoDecoder: ${typeof (window as unknown as { VideoDecoder?: unknown }).VideoDecoder}\nagent: ${navigator.userAgent}`);
+    void navigator.clipboard?.writeText(`FinchSpeak viewer\ncodec: ${codec}\nVideoDecoder: ${typeof (window as unknown as { VideoDecoder?: unknown }).VideoDecoder}\nagent: ${navigator.userAgent}`);
     pushToast({ kind: 'success', title: t('Details copied') });
   };
 

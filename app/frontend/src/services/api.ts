@@ -566,10 +566,15 @@ export const api = {
     return { monitors: [], windows: [] };
   },
 
-  startScreenShare: async (kind: 'monitor' | 'window' | 'game', id: number, withAudio = false, audioScope: 'system' | 'window' = 'system', fps: 30 | 60 = 30, bitrateKbps: import('../types').ShareBitrate | undefined, attemptId: number, expectedSession: number | null): Promise<number | void> => {
+  startScreenShare: async (kind: 'monitor' | 'window' | 'game', id: number, withAudio = false, audioScope: import('../types').ShareAudioScope = 'system', fps: 30 | 60 = 30, bitrateKbps: import('../types').ShareBitrate | undefined, attemptId: number, expectedSession: number | null, expectedPid?: number): Promise<number | void> => {
     if (isTauri()) {
-      return invoke('start_screen_share', { kind, id, withAudio, audioScope, fps, bitrateKbps, attemptId, expectedSession });
+      return invoke('start_screen_share', { kind, id, withAudio, audioScope, fps, bitrateKbps, attemptId, expectedSession, expectedPid });
     }
+  },
+
+  /** Ask who shares in the room we are in; each answer comes as a `screen-share-state` event. */
+  probeScreenShares: async (peers: [userId: string, peerId: number][]): Promise<void> => {
+    if (isTauri()) await invoke('probe_screen_shares', { peers });
   },
 
   cancelScreenShare: async (attemptId: number): Promise<void> => {

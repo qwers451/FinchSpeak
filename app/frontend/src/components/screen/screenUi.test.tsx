@@ -182,7 +182,7 @@ it('the Windows tab lists windows with their app, and starting shares exactly th
   button('Start sharing').click();
   await flush();
   await flush();
-  expect(start).toHaveBeenCalledWith('window', 9, false, 'system', 30, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenCalledWith('window', 9, false, 'system', 30, undefined, expect.any(Number), null, undefined);
   expect(closed).toHaveBeenCalled();
 });
 
@@ -201,7 +201,7 @@ it('unsupported Windows warns that viewers hear themselves, and sound is passed 
   button('Start sharing').click();
   await flush();
   await flush();
-  expect(start).toHaveBeenCalledWith('monitor', 1, true, 'system', 30, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenCalledWith('monitor', 1, true, 'device', 30, undefined, expect.any(Number), null, undefined);
 });
 
 it('a capture that fails stays in the dialog with the reason, and Cancel does not share anything', async () => {
@@ -251,7 +251,7 @@ it('a minimized window is listed with a Minimized placeholder instead of a pictu
   await flush();
   await flush();
   expect(api.captureThumbnail).not.toHaveBeenCalledWith('window', 12, 320);
-  expect(start).toHaveBeenCalledWith('window', 12, false, 'system', 30, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenCalledWith('window', 12, false, 'system', 30, undefined, expect.any(Number), null, undefined);
 });
 
 const fpsButton = (value: string) =>
@@ -265,13 +265,13 @@ it('shares at 30 FPS by default, and a chosen 60 is sent and remembered', async 
   button('Start sharing').click();
   await flush();
   await flush();
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 30, undefined, expect.any(Number), null, undefined);
   fpsButton('60').click();
   await flush();
   button('Start sharing').click();
   await flush();
   await flush();
-  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenLastCalledWith('monitor', 1, false, 'system', 60, undefined, expect.any(Number), null, undefined);
   expect(localStorage.getItem('finchspeak.shareFps')).toBe('60');
 });
 
@@ -298,6 +298,64 @@ it('the sharer plate shows the set frame rate, then the measured rate and bitrat
 });
 
 // ---- sharer plate (E2)
+
+it('locks the choices once the start command has gone out', async () => {
+  vi.spyOn(api, 'processLoopbackSupported').mockResolvedValue(true);
+  let answer!: () => void;
+  const start = vi.spyOn(api, 'startScreenShare').mockImplementation(() => new Promise<void>((resolve) => { answer = resolve; }));
+  mount(() => <SharePickerModal open onClose={() => {}} />);
+  await flush();
+  const options = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')];
+  options()[0].click();
+  button('Start sharing').click();
+  options()[1].click();
+  expect(options().map((option) => option.getAttribute('aria-selected'))).toEqual(['true', 'false']);
+  expect(document.querySelector<HTMLFieldSetElement>('.share-options')!.disabled).toBe(true);
+  expect(document.querySelector('.share-options')!.contains(shareAudioToggle())).toBe(true);
+  expect(start).toHaveBeenCalledTimes(1);
+  answer();
+});
+
+it('captures previews only while they can be seen, and drops one that no longer works', async () => {
+  vi.useFakeTimers();
+  let seen!: (entries: { isIntersecting: boolean }[]) => void;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(callback: typeof seen) { seen = callback; }
+    observe() {}
+    disconnect() {}
+  });
+  vi.mocked(api.listScreenSources).mockResolvedValue({ monitors: [sources.monitors[0]], windows: [] });
+  mount(() => <SharePickerModal open onClose={() => {}} />);
+  await vi.advanceTimersByTimeAsync(2_500);
+  const captured = () => vi.mocked(api.captureThumbnail).mock.calls.length;
+  expect(captured()).toBeGreaterThanOrEqual(2);
+  seen([{ isIntersecting: false }]);
+  const before = captured();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(captured()).toBe(before);
+  vi.mocked(api.captureThumbnail).mockRejectedValue('gone');
+  seen([{ isIntersecting: true }]);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(captured()).toBe(before + 1);
+  expect(document.querySelector('.source-thumb img')).not.toBeNull();
+  await vi.advanceTimersByTimeAsync(1_100);
+  expect(document.querySelector('.source-thumb img')).toBeNull();
+  expect(document.querySelector('.source-thumb')!.textContent).toContain('No preview');
+});
+
+it('the plate says when nothing useful is captured and when nobody watches', async () => {
+  setIsSharing(true);
+  setSharingInfo({ label: 'Game', audio: false, fps: 60 });
+  const host = mount(() => <SharerPill />);
+  const stats = { sent_fps: 0, captured_fps: 0, encode_ms: 0, bitrate_kbps: 0, target_fps: 60 };
+  setShareStats({ ...stats, watched: true, picture: 'waiting' });
+  expect(host.textContent).toContain('Nothing has been captured yet');
+  setShareStats({ ...stats, watched: true, picture: 'black' });
+  expect(host.textContent).toContain('The captured picture is black');
+  setShareStats({ ...stats, watched: false, picture: 'live' });
+  expect(host.querySelector('.auth-banner')).toBeNull();
+  expect(host.textContent).toContain('nobody is watching yet');
+});
 
 it('while you share, a plate says what and offers to stop', async () => {
   const stop = vi.spyOn(api, 'stopScreenShare').mockResolvedValue();
@@ -328,7 +386,7 @@ it.each([2000, 4000, 6000, 8000, 10000, 12000])('passes %i kbps to the encoder i
   document.querySelector<HTMLElement>('[role="option"]')!.click();
   button('Start sharing').click();
   await flush();
-  expect(start).toHaveBeenCalledWith('monitor', 1, false, 'system', 60, rate, expect.any(Number), null);
+  expect(start).toHaveBeenCalledWith('monitor', 1, false, 'system', 60, rate, expect.any(Number), null, undefined);
 });
 
 it('separates measured capture, encoding and delivery in sender diagnostics', () => {
@@ -402,7 +460,8 @@ it('FS-037 subscribes with a ready receiver and decodes an immediate first IDR',
   expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
 });
 
-it('retains a short decode burst and resets once on sustained overload', async () => {
+it('decodes a long burst but resets once when the decoder stays behind', async () => {
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(1_000);
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
   vi.stubGlobal('__TAURI_INTERNALS__', {});
   vi.stubGlobal('EncodedVideoChunk', class {});
@@ -420,15 +479,42 @@ it('retains a short decode burst and resets once on sustained overload', async (
   await flush();
   const [, args] = core.invoke.mock.calls[0] as unknown as [string, { onFrame: { onmessage(data: ArrayBuffer): void } }];
   const send = (key: boolean) => args.onFrame.onmessage(new Uint8Array([Number(key), 42]).buffer);
-  for (let i = 0; i < 8; i++) send(i === 0);
-  expect(decode).toHaveBeenCalledTimes(8);
+  // A late key frame releases itself and everything that waited for it.
+  for (let i = 0; i < 40; i++) send(i === 0);
+  expect(decode).toHaveBeenCalledTimes(40);
   expect(core.invoke).not.toHaveBeenCalledWith('request_idr_keyframe', expect.anything());
+  clock.mockReturnValue(1_300);
   send(false);
   send(false);
-  expect(decode).toHaveBeenCalledTimes(8);
-  expect(core.invoke).toHaveBeenCalledWith('request_idr_keyframe', { targetPeerId: 5 });
+  expect(decode).toHaveBeenCalledTimes(40);
+  const asked = () => (core.invoke.mock.calls as unknown[][]).filter(([name]) => name === 'request_idr_keyframe').length;
+  expect(asked()).toBe(1);
   send(true);
-  expect(decode).toHaveBeenCalledTimes(9);
+  expect(decode).toHaveBeenCalledTimes(41);
+});
+
+it('follows the H.264 profile named by the stream', async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('EncodedVideoChunk', class {});
+  const codecs: string[] = [];
+  vi.stubGlobal('VideoDecoder', class {
+    static isConfigSupported = async () => ({ supported: true });
+    state = 'configured';
+    decodeQueueSize = 0;
+    configure(config: { codec: string }) { codecs.push(config.codec); }
+    close() {}
+    decode() {}
+  });
+  mount(() => <ViewerPanel />);
+  await watchShare('carol', 5);
+  await flush();
+  const [, args] = core.invoke.mock.calls[0] as unknown as [string, { onFrame: { onmessage(data: ArrayBuffer): void } }];
+  const key = (profile: number) => args.onFrame.onmessage(new Uint8Array([1, 0, 0, 0, 1, 0x67, profile, 0, 0x2a, 1, 2, 3, 0, 0, 1, 0x65, 9]).buffer);
+  key(0x64);
+  key(0x64);
+  key(0x4d);
+  expect(codecs).toEqual(['avc1.42C033', 'avc1.64002A', 'avc1.4D002A']);
 });
 
 it.each([3, 8])('presents the latest three pictures of a %i-frame burst and resumes after idle', async count => {
@@ -634,7 +720,7 @@ it('process loopback shares sound by default without an amber warning', async ()
   document.querySelector<HTMLElement>('[role="option"]')!.click();
   button('Start sharing').click();
   await flush();
-  expect(start).toHaveBeenCalledWith('monitor', 1, true, 'system', 60, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenCalledWith('monitor', 1, true, 'system', 60, undefined, expect.any(Number), null, undefined);
 });
 
 it('stores an explicit choice to turn off the default audio', async () => {
@@ -710,7 +796,7 @@ it('FS-048 explains process-tree audio in English and Russian before sharing', a
   expect(document.body.textContent).not.toContain('Everything your computer plays goes out with the picture');
   button('Start sharing').click();
   await flush();
-  expect(start).toHaveBeenCalledWith('window', 9, true, 'window', 30, undefined, expect.any(Number), null);
+  expect(start).toHaveBeenCalledWith('window', 9, true, 'window', 30, undefined, expect.any(Number), null, undefined);
 });
 
 it('does not offer window scope on unsupported Windows', async () => {

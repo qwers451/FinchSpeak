@@ -155,7 +155,12 @@ export interface WindowSource {
   width: number;
   height: number;
   is_minimized?: boolean;
+  /** The program that owns the window, to notice a reused window handle. */
+  pid?: number | null;
 }
+
+/** `device` is everything the speakers play, voices of the room included. */
+export type ShareAudioScope = 'system' | 'window' | 'device';
 
 export type ShareBitrate = 2000 | 4000 | 6000 | 8000 | 10000 | 12000;
 
@@ -408,7 +413,16 @@ export interface SessionEvents {
     generation: number; captured_fps: number; sent_fps: number; encode_ms: number; bitrate_kbps: number; target_fps: number;
     fresh_frames?: number; attempted_frames?: number; skipped_frames?: number;
     encoded_fps?: number; width?: number; height?: number; target_bitrate_kbps?: number; dropped_frames?: number;
+    /** Pictures replaced by a newer one before the encoder was free. */
+    replaced_frames?: number;
+    /** Somebody watches; without viewers no video is sent. */
+    watched?: boolean;
+    picture?: 'waiting' | 'black' | 'live';
   };
+  /** Answer to `probe_screen_shares`: whether that person shares a screen now. */
+  'screen-share-state': { peer_id: number; sharing: boolean };
+  /** Video messages no longer reach this page; only a new subscription helps. */
+  'screen-viewer-stuck': { peer_id: number };
   'screen-viewer-stats': { peer_id: number; received_fps: number; dropped_frames: number; keyframe_requests: number; bitrate_kbps: number };
   /** The computer could not keep up with 60 FPS; the share went on at 30. */
   'screen-share-fps-fallback': { generation: number; fps: number };
