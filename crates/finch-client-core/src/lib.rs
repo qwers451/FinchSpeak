@@ -11,6 +11,7 @@
 //! - [`error`] — Client error type
 
 pub mod api;
+mod congestion;
 pub mod error;
 pub mod screen;
 pub mod session;

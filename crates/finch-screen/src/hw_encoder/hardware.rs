@@ -178,8 +178,8 @@ const CALM_KEY_SECONDS: u32 = 2;
 fn key_interval(fps: u8, since_refresh: Option<u32>) -> u32 {
     let rate = u32::from(fps.max(1));
     match since_refresh {
-        Some(frames) if frames < 2 * rate => u32::from(gop(fps)),
-        Some(frames) if frames < 6 * rate => rate.div_ceil(2),
+        Some(frames) if frames < 5 * rate => u32::from(gop(fps)),
+        Some(frames) if frames < 20 * rate => rate.div_ceil(2),
         _ => CALM_KEY_SECONDS * rate,
     }
 }
@@ -647,16 +647,16 @@ mod tests {
         let software = H264VideoEncoder::with_config(config).unwrap();
         let mut encoder = Accelerated::new(path, "h264_nvenc", Keys::OnDemand, software);
         let mut process = None;
-        let keys = keys_of(&mut encoder, 700, |n, encoder| {
+        let keys = keys_of(&mut encoder, 1700, |n, encoder| {
             if n == 1 { process = encoder.worker.as_ref().map(|w| w.child.id()); }
             if n == 150 { encoder.request_refresh(); }
             if n == 152 { encoder.request_refresh(); }
         });
         assert_eq!(encoder.worker.as_ref().map(|w| w.child.id()), process, "the process was replaced");
         assert_eq!(keys[..5], [0, 120, 150, 160, 170], "{keys:?}");
-        // Two seconds of short intervals, four of half a second, then calm again.
+        // Five seconds of short intervals, fifteen of half a second, then calm again.
         assert!(keys.windows(2).any(|k| k[1] - k[0] == 30), "{keys:?}");
-        assert!(keys.last().is_some_and(|last| *last >= 520), "{keys:?}");
+        assert_eq!(keys[keys.len() - 1] - keys[keys.len() - 2], 120, "{keys:?}");
 
         // Both hand-over paths start with a key frame of real pixels.
         let next = encoder.prepare_upgrade(VideoEncoderConfig { bitrate_bps: 2_000_000, ..config }).unwrap();
@@ -672,9 +672,9 @@ mod tests {
     fn key_interval_is_short_only_after_a_refresh() {
         assert_eq!(key_interval(60, None), 120);
         assert_eq!(key_interval(60, Some(0)), 10);
-        assert_eq!(key_interval(60, Some(119)), 10);
-        assert_eq!(key_interval(60, Some(120)), 30);
-        assert_eq!(key_interval(60, Some(360)), 120);
+        assert_eq!(key_interval(60, Some(299)), 10);
+        assert_eq!(key_interval(60, Some(300)), 30);
+        assert_eq!(key_interval(60, Some(1200)), 120);
         assert_eq!(key_interval(30, Some(0)), 8);
         assert_eq!(key_interval(0, None), 2);
     }

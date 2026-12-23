@@ -1542,11 +1542,16 @@ fn next_encode_deadline(next: Instant, now: Instant, interval: Duration) -> Inst
     if now.saturating_duration_since(due) >= interval { now } else { due }
 }
 
-/// Video datagrams leave this much of the send buffer free. Quinn makes room by discarding the
-/// oldest datagrams, which would include the voice of the person who shares.
-const VOICE_RESERVE: usize = 16 * 1024;
-/// How often the server is asked whether anybody watches.
+/// How many bytes may wait for the uplink with a picture of a share at `rate`: about 120 ms of it.
+/// Older video is of no use. Beyond its buffer Quinn makes room by discarding the oldest datagrams,
+/// which would include the voice of the person who shares.
+fn queue_limit(rate: u32) -> usize {
+    (rate as usize / 8 * 12 / 100).clamp(48 * 1024, crate::tofu::DATAGRAM_SEND_BUFFER - 32 * 1024)
+}
+/// How often the server is asked whether anybody watches: seldom while somebody does, because it
+/// then briefly keeps a place for the body of the key frame.
 const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const PROBE_INTERVAL_WATCHED: Duration = Duration::from_secs(6);
 /// Pictures must be black for this long before the sharer is told.
 const BLACK_FOR: Duration = Duration::from_secs(3);
 
@@ -1928,8 +1933,10 @@ impl ScreenSharer {
                                     });
                                 }
                                 Ok(OutgoingVideo::Delta(_)) if broken => stats.dropped += 1,
-                                Ok(OutgoingVideo::Delta(datagrams)) if connection.datagram_send_buffer_space()
-                                    < datagrams.iter().map(Bytes::len).sum::<usize>() + VOICE_RESERVE =>
+                                Ok(OutgoingVideo::Delta(datagrams)) if crate::tofu::DATAGRAM_SEND_BUFFER
+                                    .saturating_sub(connection.datagram_send_buffer_space())
+                                    + datagrams.iter().map(Bytes::len).sum::<usize>()
+                                    > queue_limit(packetizer.bitrate_bps().unwrap_or_default()) =>
                                 {
                                     // Better no picture than one that pushes out queued voice.
                                     stats.dropped += 1;
@@ -1970,7 +1977,9 @@ impl ScreenSharer {
                         if connection.close_reason().is_some() {
                             break "connection closed".to_string();
                         }
-                        if last_probe.elapsed() >= PROBE_INTERVAL {
+                        let watched = viewers.watched.load(Ordering::SeqCst);
+                        let confirmed = watched && viewers.requests.load(Ordering::SeqCst) > 0;
+                        if last_probe.elapsed() >= if confirmed { PROBE_INTERVAL_WATCHED } else { PROBE_INTERVAL } {
                             last_probe = Instant::now();
                             let (audience, connection) = (viewers.clone(), connection.clone());
                             let requests = audience.requests.load(Ordering::SeqCst);
