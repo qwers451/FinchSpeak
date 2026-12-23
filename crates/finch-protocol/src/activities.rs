@@ -7,6 +7,32 @@ use uuid::Uuid;
 
 use crate::models::Playing;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DoubleAction {
+    Configure { interview: bool, rounds: u8 },
+    Ready { persona: Persona },
+    Preview { persona: Persona },
+    Leave,
+    Start,
+    Write { text: String },
+    Pick { index: u8 },
+    Ask { text: String },
+    Reply { text: String, index: u8 },
+    Guess { bot: bool },
+    Vote { story: u8, step: u8 },
+    Again,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Persona {
+    pub style: u8,
+    pub wit: u8,
+    pub length: u8,
+    pub grammar: u8,
+    pub note: String,
+}
+
 /// What became of a call. `Ringing` is the only state that is not final.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +53,7 @@ pub enum RingStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ActivityKind {
     Chess,
+    Double,
     Wheel,
     Melody,
 }
@@ -54,6 +81,7 @@ pub enum ActivityCommand {
     Close,
     /// Take a seat (or change sides) before the first move.
     ChessSit { color: ChessColor },
+    Double { activity_id: Uuid, round: u8, action: DoubleAction },
     ChessStand,
     ChessTime { base_seconds: u16, increment_seconds: u8 },
     /// A move in UCI notation: `e2e4`, `e7e8q`; castling is the king's move, `e1g1`.
@@ -179,6 +207,7 @@ pub struct MelodyState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoomActivity {
+    Double { view: serde_json::Value },
     Chess(ChessState),
     Wheel(WheelState),
     Melody(MelodyState),

@@ -19,6 +19,7 @@ pub const CLIENT_LEVEL_1_8_3: u16 = 183;
 
 /// First client release with calls that ring and room activities.
 pub const CLIENT_LEVEL_1_9: u16 = 190;
+pub const CLIENT_LEVEL_1_10: u16 = 200;
 pub mod e2ee;
 pub mod media;
 pub mod messages;

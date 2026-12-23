@@ -225,6 +225,13 @@ async fn direct_api(state: &AppState, owner: &str, generation: u64) -> Result<Ap
 }
 
 #[tauri::command]
+pub async fn double_config(state: State<'_, AppState>, owner: String, generation: u64, request: serde_json::Value)
+    -> Result<serde_json::Value, String>
+{
+    direct_api(&state, &owner, generation).await?.double_config(&request).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn direct_inbox(state: State<'_, AppState>, owner: String, generation: u64)
     -> Result<Vec<finch_protocol::models::DirectThread>, String>
 {

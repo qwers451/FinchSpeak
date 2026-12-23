@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "finch-app"
-version = "1.9.6"
+version = "1.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "finch-audio"
-version = "1.9.6"
+version = "1.10.0"
 dependencies = [
  "audiopus",
  "bytes",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "finch-client-core"
-version = "1.9.6"
+version = "1.10.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1795,12 +1795,13 @@ dependencies = [
 
 [[package]]
 name = "finch-protocol"
-version = "1.9.6"
+version = "1.10.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
  "rmp-serde",
  "serde",
+ "serde_json",
  "socket2",
  "thiserror 2.0.21",
  "uuid",
@@ -1808,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "finch-screen"
-version = "1.9.6"
+version = "1.10.0"
 dependencies = [
  "audiopus",
  "bytes",
@@ -1828,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "finch-server"
-version = "1.9.6"
+version = "1.10.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1868,7 +1869,7 @@ dependencies = [
 
 [[package]]
 name = "finch-testbed"
-version = "1.9.6"
+version = "1.10.0"
 dependencies = [
  "anyhow",
  "bytes",

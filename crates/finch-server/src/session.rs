@@ -97,6 +97,7 @@ pub struct SessionManager {
     /// Calls that are ringing now.
     pub(crate) rings: Arc<Mutex<Vec<crate::ring::Ring>>>,
     /// Held while a room activity changes and is sent, so states arrive in order.
+    pub(crate) doubles: Arc<std::sync::OnceLock<crate::api::double_ai::Provider>>,
     pub(crate) activity_order: Arc<tokio::sync::Mutex<()>>,
     /// Sign-in deadline and unauthenticated slots, set with the limits; unset means the defaults.
     preauth: Arc<std::sync::OnceLock<crate::limits::PreAuth>>,
@@ -144,6 +145,7 @@ impl SessionManager {
             media_config: Arc::new(std::sync::OnceLock::new()),
             media_budgets: Arc::new(DashMap::new()),
             rings: Arc::new(Mutex::new(Vec::new())),
+            doubles: Default::default(),
             activity_order: Arc::new(tokio::sync::Mutex::new(())),
             preauth: Arc::new(std::sync::OnceLock::new()),
         }

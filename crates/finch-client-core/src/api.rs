@@ -780,6 +780,11 @@ impl ApiClient {
         parse_json(self.send(req).await?).await
     }
 
+    pub async fn double_config(&self, request: &serde_json::Value) -> Result<serde_json::Value, ClientError> {
+        let req = self.authorized(self.http.post(self.url("/api/admin/doubles"))).json(request);
+        parse_json(self.send(req).await?).await
+    }
+
     pub async fn direct_inbox(&self) -> Result<Vec<finch_protocol::models::DirectThread>, ClientError> {
         let req = self.authorized(self.http.get(self.url("/api/direct")));
         parse_json(self.send(req).await?).await

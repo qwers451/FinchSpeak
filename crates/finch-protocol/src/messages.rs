@@ -425,6 +425,9 @@ impl ServerMessage {
             | Self::ScreenSubscriptionConfirmed { .. } => crate::CLIENT_LEVEL_1_8_3,
             Self::ActivityChanged { .. } | Self::MusicState { .. } => crate::CLIENT_LEVEL_1_5,
             Self::FlockCall { .. } | Self::SoundPlayed { .. } => crate::CLIENT_LEVEL_1_7,
+            Self::RoomActivityChanged { state: Some(crate::activities::RoomActivityState {
+                activity: crate::activities::RoomActivity::Double { .. }, ..
+            }), .. } => crate::CLIENT_LEVEL_1_10,
             Self::IncomingRing { .. } | Self::RingChanged { .. } | Self::RoomActivityChanged { .. } => crate::CLIENT_LEVEL_1_9,
             _ => 0,
         }

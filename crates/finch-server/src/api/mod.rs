@@ -1,6 +1,7 @@
 //! REST API router configuration.
 
 pub mod admin;
+pub(crate) mod double_ai;
 pub mod auth;
 pub mod avatars;
 pub mod join_sounds;
@@ -86,6 +87,7 @@ pub fn create_router(pool: SqlitePool, mut config: ServerConfig, sessions: Sessi
     let upload_limit = files::upload_body_limit(config.storage.max_file_size_mb);
     let music_upload_limit = config.music.max_track_mb.saturating_mul(crate::music::MIB).saturating_add(64 * 1024).min(usize::MAX as u64) as usize;
     sessions.music.get_or_init(|| std::sync::Arc::new(crate::music::MusicService::new(pool.clone(), &config)));
+    sessions.doubles.get_or_init(|| double_ai::Provider::new(pool.clone(), &config.auth.jwt_secret));
     sessions.soundboard.get_or_init(|| config.soundboard.clone());
     health::mark_started();
     let monitor = crate::health::HealthMonitor::start(pool.clone(), &config, sessions.clone());
@@ -132,6 +134,7 @@ pub fn create_router(pool: SqlitePool, mut config: ServerConfig, sessions: Sessi
         .route("/api/admin/users/{id}/password-reset", post(admin::reset_password_handler))
         .route("/api/admin/users/{id}/voice", post(admin::moderate_voice_handler))
         .route("/api/admin/audit", get(admin::audit_handler))
+        .route("/api/admin/doubles", post(double_ai::admin))
         .route("/api/admin/server", get(admin::overview_handler))
         .route("/api/admin/health", get(admin::health_handler).layer(axum::Extension(monitor)))
         .route("/api/admin/registration", axum::routing::put(admin::set_registration_handler))

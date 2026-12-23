@@ -283,6 +283,7 @@ pub fn run() {
             commands::chat::upload_file,
             commands::chat::download_file,
             commands::chat::download_file_with_progress,
+            commands::chat::double_config,
             commands::chat::direct_inbox,
             commands::chat::direct_history,
             commands::chat::direct_send,

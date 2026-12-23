@@ -4,6 +4,11 @@ export type TranslationParams = Record<string, string | number>;
 
 /** Russian UI copy keyed by its English source. User and server supplied strings stay untouched. */
 export const ru: Readonly<Record<string, string>> = {
+  'Double Act': 'Подмена', 'Game AI': 'ИИ для игр',
+  'Spot the human behind a story or a private interview.': 'Вычисли человека в цепочке историй или личном допросе.',
+  'Ask an administrator to connect the AI provider': 'Попросите администратора подключить ИИ для игр.',
+  'Daily AI limit reached': 'Дневной лимит ИИ исчерпан.',
+  'This action is no longer available': 'Время этого действия истекло.',
   'Board color': 'Доска', 'Meadow': 'Луг', 'Walnut': 'Орех', 'Lagoon': 'Лагуна', 'Dusk': 'Сумерки',
   'Direct messages': 'Личные сообщения', 'Write privately': 'Написать лично',
   'Find a member': 'Поиск участника', 'Pick a member to start a conversation': 'Выберите собеседника',

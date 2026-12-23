@@ -13,7 +13,7 @@ import { activeVoiceChannel } from './voiceStore';
 
 // The activity of the voice room I am in. The server owns it; this keeps the last state it sent.
 
-export const ACTIVITY_NAMES: Record<ActivityKind, string> = { chess: 'Chess', wheel: 'Wheel of fortune', melody: 'Guess the melody' };
+export const ACTIVITY_NAMES: Record<ActivityKind, string> = { double: 'Double Act', chess: 'Chess', wheel: 'Wheel of fortune', melody: 'Guess the melody' };
 
 type Snapshot = { channelId: string; state: RoomActivityState | null; /** Server clock minus mine. */ offset: number };
 const [snapshot, setSnapshot] = createSignal<Snapshot | null>(null);

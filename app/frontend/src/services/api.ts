@@ -45,7 +45,17 @@ async function direct<T>(owner: string, command: string, args: Record<string, un
   return res.status === 204 ? undefined as T : res.json();
 }
 
+export interface DoubleProvider { configured: boolean; model: string | null; endpoint: string | null; used: number; limit: number }
+
 export const api = {
+  doubleConfig: async (owner: string, generation: number | null, request: Record<string, unknown>): Promise<DoubleProvider> => {
+    if (isTauri()) return invoke('double_config', { owner, generation, request });
+    if (!browserToken || owner !== browserUser?.id || generation !== nativeSessionGeneration()) throw new Error('Session changed');
+    const res = await fetch(browserServerUrl + '/api/admin/doubles', { method: 'POST', cache: 'no-store',
+      headers: { Authorization: 'Bearer ' + browserToken, 'Content-Type': 'application/json' }, body: JSON.stringify(request) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  },
   directInbox: (owner: string) => direct<DirectThread[]>(owner, 'direct_inbox', {}, ''),
   directHistory: (owner: string, peer: string, before?: number) =>
     direct<DirectMessage[]>(owner, 'direct_history', { peer, before }, '/' + encodeURIComponent(peer) + (before ? '?before=' + before : '')),
@@ -150,7 +160,7 @@ export const api = {
     const response = await fetch(`${browserServerUrl}/api/state`, { headers: { Authorization: `Bearer ${browserToken}` } });
     if (!response.ok) return null;
     const state: { features?: string[] } = await response.json();
-    return (state.features ?? []).filter((name) => ['member_activity', 'game_stats', 'long_chat_messages', 'winter_tree', 'direct_messages'].includes(name));
+    return (state.features ?? []).filter((name) => ['member_activity', 'game_stats', 'long_chat_messages', 'winter_tree', 'direct_messages', 'double_game'].includes(name));
   },
 
   memberActivity: async (period: ActivityPeriod): Promise<MemberActivitySummary[]> => {

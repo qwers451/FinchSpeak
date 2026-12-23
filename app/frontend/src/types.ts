@@ -307,11 +307,12 @@ export interface RingChanged {
   status: RingStatus;
 }
 
-export type ActivityKind = 'chess' | 'wheel' | 'melody';
+export type ActivityKind = 'chess' | 'wheel' | 'melody' | 'double';
 export type ChessColor = 'white' | 'black';
 export type ChessEnd = 'checkmate' | 'resignation' | 'stalemate' | 'repetition' | 'fifty_moves' | 'insufficient_material' | 'agreement';
 export type ActivityCommand =
   | { kind: 'start'; activity: ActivityKind }
+  | { kind: 'double'; activity_id: string; round: number; action: { kind: string; [field: string]: unknown } }
   | { kind: 'close' | 'chess_stand' | 'chess_resign' | 'chess_draw' | 'chess_decline_draw' | 'chess_rematch' | 'wheel_spin' }
   | { kind: 'chess_time'; base_seconds: number; increment_seconds: number }
   | { kind: 'chess_sit'; color: ChessColor }
@@ -362,7 +363,7 @@ export interface MelodyState {
 export interface RoomActivityState {
   activity_id: string;
   started_by: string;
-  activity: ({ kind: 'chess' } & ChessState) | ({ kind: 'wheel' } & WheelState) | ({ kind: 'melody' } & MelodyState);
+  activity: { kind: 'double'; view: import('./components/activities/doubleTypes').DoubleView } | ({ kind: 'chess' } & ChessState) | ({ kind: 'wheel' } & WheelState) | ({ kind: 'melody' } & MelodyState);
 }
 export interface RoomActivityEvent { channel_id: string; state: RoomActivityState | null; server_ms: number }
 

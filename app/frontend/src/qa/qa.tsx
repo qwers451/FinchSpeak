@@ -37,7 +37,7 @@ function setup(screen: string) {
   setCurrentUser(fx.users[0]);
   setKnownUsers(fx.users);
   setChannels(fx.channels);
-  setServerFeatures(['music', 'soundboard', 'flock', 'ring', 'room-activities']);
+  setServerFeatures(['music', 'soundboard', 'flock', 'ring', 'room-activities', 'double_game']);
   setConnectionStatus('connected');
   setLocalPeerId(1);
 

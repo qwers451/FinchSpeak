@@ -64,9 +64,9 @@ toml = "0.8"
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
 cozy-chess = "0.3.4"
 
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
-# launch_test talks to the TLS REST listener
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

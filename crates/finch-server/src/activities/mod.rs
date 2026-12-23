@@ -2,6 +2,7 @@
 //! The state lives with the room and disappears with it; clients only draw what they are sent.
 
 mod chess;
+mod double;
 mod clock;
 mod melody;
 mod wheel;
@@ -27,6 +28,7 @@ fn random_below(len: usize) -> usize {
 }
 
 enum Game {
+    Double(Box<double::Game>),
     Chess(Box<chess::ChessGame>),
     Wheel(WheelState),
     Melody(melody::MelodyGame),
@@ -62,11 +64,12 @@ impl RoomActivities {
         self.active = None;
     }
 
-    fn state(&self) -> Option<RoomActivityState> {
+    fn state(&self, viewer: Uuid) -> Option<RoomActivityState> {
         self.active.as_ref().map(|active| RoomActivityState {
             activity_id: active.id,
             started_by: active.started_by,
             activity: match &active.game {
+                Game::Double(game) => RoomActivity::Double { view: game.view(viewer) },
                 Game::Chess(game) => RoomActivity::Chess(game.state()),
                 Game::Wheel(wheel) => RoomActivity::Wheel(wheel.clone()),
                 Game::Melody(game) => RoomActivity::Melody(game.state()),
@@ -107,6 +110,7 @@ impl Active {
     /// starter has left; one that has ended (or not begun) by anybody.
     fn may_close(&self, user: Uuid, staff: bool, room: &[Uuid], now: u64) -> bool {
         let (running, player) = match &self.game {
+            Game::Double(_) => (true, false),
             Game::Chess(game) => (game.in_progress(), game.is_player(user)),
             Game::Wheel(wheel) => (wheel::spinning(wheel, now), false),
             Game::Melody(game) => (game.in_progress(), false),
@@ -144,6 +148,11 @@ pub async fn command(sessions: &SessionManager, peer_id: u32, command: ActivityC
     sessions
         .allow_action(user, "room_activity", COMMANDS_PER_WINDOW, COMMAND_WINDOW)
         .map_err(ServerError::TooManyRequests)?;
+    if matches!(&command, ActivityCommand::Double {
+        action: finch_protocol::activities::DoubleAction::Start | finch_protocol::activities::DoubleAction::Preview { .. }, ..
+    }) {
+        sessions.doubles.get().ok_or_else(no_activity)?.available().await?;
+    }
     // One command at a time: the room receives the states in the order they were made.
     let _order = sessions.activity_order.lock().await;
     let tracks = if matches!(command, ActivityCommand::MelodyStart { .. }) {
@@ -188,6 +197,7 @@ fn apply(
             return Err(ServerError::BadRequest("Another activity is already running".into()));
         }
         let game = match activity {
+            ActivityKind::Double => Game::Double(Box::new(double::Game::new())),
             ActivityKind::Chess => Game::Chess(Box::new(chess::ChessGame::new(user))),
             ActivityKind::Wheel => Game::Wheel(WheelState::default()),
             ActivityKind::Melody => Game::Melody(melody::MelodyGame::default()),
@@ -209,6 +219,11 @@ fn apply(
                 return Err(ServerError::Forbidden);
             }
             slot.active = None;
+        }
+        ActivityCommand::Double { activity_id, round, action } => {
+            let Game::Double(game) = &mut active.game else { return Err(no_activity()) };
+            if activity_id != active.id { return Err(no_activity()); }
+            game.act(user, user == active.started_by, people, round, action, now)?;
         }
         ActivityCommand::ChessSit { color } => active.chess()?.sit(user, color)?,
         ActivityCommand::ChessTime { base_seconds, increment_seconds } => {
@@ -239,14 +254,22 @@ fn apply(
     Ok(())
 }
 
-fn message(sessions: &SessionManager, short: u32) -> Option<ServerMessage> {
+fn message(sessions: &SessionManager, short: u32, viewer: Uuid) -> Option<ServerMessage> {
     let channel_id = sessions.short_to_channel.get(&short).map(|channel| *channel)?;
-    let state = sessions.voice_rooms.get(&short).map(|room| room.activities.state())?;
+    let state = sessions.voice_rooms.get(&short).map(|room| room.activities.state(viewer))?;
     Some(ServerMessage::RoomActivityChanged { channel_id, state, server_ms: now_ms() })
 }
 
 async fn publish(sessions: &SessionManager, short: u32) {
-    if let Some(message) = message(sessions, short) {
+    let personal = sessions.voice_rooms.get(&short)
+        .is_some_and(|r| matches!(r.activities.active.as_ref().map(|a| &a.game), Some(Game::Double(_))));
+    if personal {
+        let recipients: Vec<_> = sessions.sessions.iter().filter(|s| s.current_voice_channel == Some(short))
+            .map(|s| (*s.key(), s.user_id)).collect();
+        for (peer, user) in recipients {
+            if let Some(msg) = message(sessions, short, user) { sessions.send_control_to_peer(peer, &msg); }
+        }
+    } else if let Some(message) = message(sessions, short, Uuid::nil()) {
         sessions.broadcast_voice(short, message, None).await;
     }
 }
@@ -254,18 +277,41 @@ async fn publish(sessions: &SessionManager, short: u32) {
 /// Tell someone who has just joined what the room is playing.
 pub async fn send_state(sessions: &SessionManager, peer_id: u32) {
     let _order = sessions.activity_order.lock().await;
-    let short = sessions.sessions.get(&peer_id).and_then(|session| session.current_voice_channel);
-    if let Some(message) = short.and_then(|short| message(sessions, short)) {
+    let viewer = sessions.sessions.get(&peer_id).and_then(|s| Some((s.current_voice_channel?, s.user_id)));
+    if let Some(message) = viewer.and_then(|(short, user)| message(sessions, short, user)) {
         sessions.send_control_to_peer(peer_id, &message);
     }
+}
+
+// The provider never runs under a room or ordering lock. Activity and request IDs
+// fence responses from closed games, previous questions and expired turns.
+fn dispatch(sessions: SessionManager, short: u32, activity: Uuid, job: double::Job) {
+    tokio::spawn(async move {
+        let Some(provider) = sessions.doubles.get() else { return };
+        let pause = tokio::time::Instant::now() + Duration::from_millis(1100 + random_below(1500) as u64);
+        let answer = provider.answer(job.messages).await.ok();
+        if job.chat { tokio::time::sleep_until(pause).await; }
+        let _order = sessions.activity_order.lock().await;
+        {
+            let Some(mut room) = sessions.voice_rooms.get_mut(&short) else { return };
+            let Some(Active { id, game: Game::Double(game), .. }) = &mut room.activities.active else { return };
+            if *id != activity || !game.complete(job.id, answer, now_ms()) { return; }
+        }
+        publish(&sessions, short).await;
+        arm_timer(&sessions, short);
+    });
 }
 
 /// Schedule one wakeup per deadline, without broadcasting clock ticks.
 fn arm_timer(sessions: &SessionManager, short: u32) {
     let Some(mut room) = sessions.voice_rooms.get_mut(&short) else { return };
     let slot = &mut room.activities;
+    if let Some(Active { id, game: Game::Double(game), .. }) = &mut slot.active {
+        for job in std::mem::take(&mut game.jobs) { dispatch(sessions.clone(), short, *id, job); }
+    }
     let Some(active) = &slot.active else { return };
     let Some(wait) = (match &active.game {
+        Game::Double(game) => game.remaining(now_ms()).map(Duration::from_millis),
         Game::Chess(game) => game.remaining(),
         Game::Melody(game) => game.remaining(now_ms()).map(Duration::from_millis),
         Game::Wheel(_) => None,
@@ -287,6 +333,7 @@ fn arm_timer(sessions: &SessionManager, short: u32) {
             let Some(active) = &mut slot.active else { return };
             match &mut active.game {
                 Game::Chess(game) => { game.expire(Instant::now()); }
+                Game::Double(game) => game.advance(now_ms()),
                 Game::Melody(game) => game.advance(now_ms()),
                 Game::Wheel(_) => return,
             }
