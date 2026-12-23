@@ -6,7 +6,7 @@ use ring::{aead, hmac, rand::{SecureRandom, SystemRandom}};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 use tokio::sync::Semaphore;
 use crate::{error::ServerError, music::queue::now_ms, permissions::{Permission, require}};
 use super::auth::{ArcSharedState, AuthUser};
@@ -50,6 +50,50 @@ fn endpoint(input: &str) -> Result<String, ServerError> {
         return Err(bad("Use HTTPS or a local API address"));
     }
     Ok(url.as_str().trim_end_matches('/').trim_end_matches("/chat/completions").to_string())
+}
+
+// Native roots are only added to requests for GigaChat's exact HTTPS origin.
+ // Keep the existing WebPKI trust policy for every other provider, and never
+ // accept an invalid certificate or follow redirects.
+fn is_gigachat_origin(endpoint: &str) -> bool {
+    Url::parse(endpoint).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("api.giga.chat")
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn gigachat_roots() -> &'static [reqwest::Certificate] {
+    static ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let native = rustls_native_certs::load_native_certs();
+        if !native.errors.is_empty() {
+            tracing::warn!("Some native CA certificates could not be loaded for GigaChat");
+        }
+        let mut validated = rustls::RootCertStore::empty();
+        native.certs.into_iter().filter_map(|der| {
+            if validated.add(der.clone()).is_err() {
+                return None;
+            }
+            reqwest::Certificate::from_der(der.as_ref()).ok()
+        }).collect()
+    })
+}
+
+fn provider_client(endpoint: &str) -> Result<reqwest::Client, ServerError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(10));
+    if is_gigachat_origin(endpoint) {
+        // System roots (or the operator's SSL_CERT_FILE/SSL_CERT_DIR) can
+        // include the official Russian CA. WebPKI roots remain available.
+        for cert in gigachat_roots() {
+            builder = builder.add_root_certificate(cert.clone());
+        }
+    }
+    builder.build().map_err(|_| bad("AI unavailable"))
 }
 
 impl Provider {
@@ -110,8 +154,7 @@ impl Provider {
     async fn request(&self, cfg: &Config, messages: Value) -> Result<String, ServerError> {
         let _permit = self.slots.try_acquire().map_err(|_| bad("AI busy"))?;
         let key = self.open(cfg)?;
-        let client = reqwest::Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(10))
-            .build().map_err(|_| bad("AI unavailable"))?;
+        let client = provider_client(&cfg.endpoint)?;
         self.reserve(cfg.daily_limit).await?;
         let mut builder = client.post(format!("{}/chat/completions", cfg.endpoint));
         if !key.is_empty() { builder = builder.bearer_auth(&key); }
@@ -171,4 +214,32 @@ pub(crate) async fn admin(auth: AuthUser, State(state): State<ArcSharedState>, J
         "limit":cfg.as_ref().map_or(500, |c| c.daily_limit),
         "endpoint":cfg.as_ref().map(|c| &c.endpoint), "model":cfg.as_ref().map(|c| &c.model)});
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(data)))
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::is_gigachat_origin;
+
+    #[test]
+    fn native_roots_are_scoped_to_exact_gigachat_https_origin() {
+        for url in [
+            "https://api.giga.chat/v1",
+            "https://api.giga.chat:443/api/v1",
+        ] {
+            assert!(is_gigachat_origin(url), "{url}");
+        }
+        for url in [
+            "http://api.giga.chat/v1",
+            "https://api.giga.chat:9443/v1",
+            "https://api.giga.chat.evil.example/v1",
+            "https://evil.example/api.giga.chat/v1",
+            "https://api.giga.chat@evil.example/v1",
+            "https://user@api.giga.chat/v1",
+            "https://api.openai.com/v1",
+            "https://openrouter.ai/api/v1",
+            "http://localhost:11434/v1",
+        ] {
+            assert!(!is_gigachat_origin(url), "{url}");
+        }
+    }
 }

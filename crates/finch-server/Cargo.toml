@@ -65,6 +65,7 @@ sysinfo = { version = "0.33", default-features = false, features = ["system", "d
 cozy-chess = "0.3.4"
 
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
